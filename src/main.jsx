@@ -1,0 +1,298 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import './style.css';
+
+const paths = {
+  search: 'm21 21-4.5-4.5M19 10.5a8.5 8.5 0 1 1-17 0 8.5 8.5 0 0 1 17 0',
+  arrow: 'M4 12h16m-6-6 6 6-6 6',
+  computer: 'M3 4h18v13H3zM8 21h8m-4-4v4',
+  close: 'm6 6 12 12M6 18 18 6',
+  check: 'm5 12 4 4L19 6',
+  inbox: 'M4 4h16l2 12v4H2v-4L4 4Zm-2 12h6l2 3h4l2-3h6',
+  film: 'M3 3h18v18H3zM7 3v18M17 3v18M3 8h4m-4 8h4M17 8h4m-4 8h4',
+  tv: 'M3 7h18v14H3zM8 2l4 5 4-5',
+  download: 'M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5',
+};
+function Icon({ name, size = 20, ...props }) { return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}><path d={paths[name]} /></svg>; }
+const keyOf = item => `${item.kind}-${item.id}`;
+const seasonLabel = season => season.number === 0 ? 'Specials' : season.number != null ? `Season ${season.number}` : season.name || 'Unnumbered season';
+const requestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, '0')).join('');
+
+function Dialog({ children, onClose, label, wide = false }) {
+  const ref = useRef();
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    const previous = document.activeElement;
+    const old = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    ref.current?.querySelector('button, input')?.focus();
+    function key(e) {
+      if (e.key === 'Escape') closeRef.current();
+      if (e.key === 'Tab') {
+        const els = [...ref.current.querySelectorAll('button, input, select, a[href]')].filter(el => !el.disabled);
+        const first = els[0], last = els.at(-1);
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
+      }
+    }
+    document.addEventListener('keydown', key);
+    return () => { document.body.style.overflow = old; document.removeEventListener('keydown', key); previous?.focus(); };
+  }, []);
+  return <div className="overlay" onClick={e => { if (e.target === e.currentTarget) onClose(); }}><section ref={ref} className={`dialog ${wide ? 'detail-dialog' : ''}`} role="dialog" aria-modal="true" aria-label={label}><button className="close icon-button" onClick={onClose} aria-label="Close dialog"><Icon name="close" /></button>{children}</section></div>;
+}
+
+function Poster({ item }) {
+  const [failed, setFailed] = useState(false);
+  return item.poster && !failed ? <img src={item.poster} alt="" loading="lazy" onError={() => setFailed(true)} /> : <div className="poster-fallback"><Icon name={item.kind === 'tv' ? 'tv' : 'film'} size={40}/><span>{item.title}</span></div>;
+}
+
+const bytes = value => {
+  const n = Math.max(0, Number(value) || 0);
+  const unit = Math.min(3, Math.floor(Math.log2(n || 1) / 10));
+  return `${(n / 1024 ** unit).toFixed(unit ? 1 : 0)} ${['B', 'KB', 'MB', 'GB'][unit]}`;
+};
+const remaining = seconds => {
+  if (!(seconds > 0)) return '—';
+  const minutes = Math.ceil(seconds / 60);
+  return minutes < 60 ? `${minutes} min` : minutes < 1440 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${Math.floor(minutes / 1440)}d ${Math.floor(minutes % 1440 / 60)}h`;
+};
+function DelugePage({ api, code, configured }) {
+  const [items, setItems] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [updated, setUpdated] = useState(null);
+  const [refresh, setRefresh] = useState(0);
+  const [filter, setFilter] = useState('all');
+  useEffect(() => {
+    if (!configured) { setLoading(false); return; }
+    const controller = new AbortController();
+    let timer;
+    async function load() {
+      setLoading(true);
+      try {
+        let offset = 0, total = 0, all = [];
+        do {
+          const data = await api(`/deluge/torrents?offset=${offset}`, { signal: controller.signal });
+          all.push(...data.items); total = data.total; offset += data.items.length;
+          if (!data.items.length) break;
+        } while (offset < total);
+        if (!controller.signal.aborted) {
+          setItems([...new Map(all.map(t => [t.torrent_id, t])).values()]);
+          setError(''); setUpdated(new Date());
+        }
+      } catch (err) { if (!controller.signal.aborted) setError(err.message); }
+      finally {
+        if (!controller.signal.aborted) { setLoading(false); timer = setTimeout(load, 10000); }
+      }
+    }
+    load();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [code, configured, refresh]);
+  const active = t => Number(t.download_payload_rate) > 0 || Number(t.upload_payload_rate) > 0;
+  const visible = items.filter(t => filter === 'all' || (filter === 'active' ? active(t) : t.state === filter));
+  return <section className="torrents-page">
+    {!configured ? <div className="empty"><Icon name="download" size={32}/><h3>Connect Deluge to get started.</h3><p>Set TORRENT_API_TOKEN in your computer’s .env file and restart Couch Cue.</p></div> : <>
+      <div className="torrent-summary"><div><span>Torrents</span><strong>{items.length}</strong></div><div><span>Transferring</span><strong>{items.filter(active).length}</strong></div><div><span>Download speed</span><strong>{bytes(items.reduce((sum, t) => sum + (Number(t.download_payload_rate) || 0), 0))}/s</strong></div><div><span>Upload speed</span><strong>{bytes(items.reduce((sum, t) => sum + (Number(t.upload_payload_rate) || 0), 0))}/s</strong></div></div>
+      <div className="torrent-toolbar"><label className="sort">Show <select aria-label="Filter torrents" value={filter} onChange={e => setFilter(e.target.value)}>{[['all','All torrents'],['active','Actively transferring'],['Downloading','Downloading'],['Seeding','Seeding'],['Paused','Paused'],['Queued','Queued'],['Error','Error']].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label><button className="secondary" disabled={loading} onClick={() => setRefresh(r => r + 1)}>{loading ? 'Updating…' : 'Refresh'}<Icon name="arrow" size={16}/></button></div>
+      <p className="torrent-updated" role="status">{error ? 'Updates unavailable. Displayed values may be out of date.' : updated ? `Updated ${updated.toLocaleTimeString()} · Refreshes every 10 seconds` : 'Connecting to Deluge…'}</p>
+      {error && <div className="notice error" role="alert">{error} <button onClick={() => setRefresh(r => r + 1)}>Try again</button></div>}
+      <div className="torrent-list" aria-busy={loading}>{visible.map(t => {
+        const progress = Math.min(100, Math.max(0, Number(t.progress) || 0));
+        return <article className="torrent-card" key={t.torrent_id}><div className="torrent-title"><h2>{t.name || 'Waiting for metadata…'}</h2><span className={`torrent-state ${t.state === 'Error' ? 'torrent-state-error' : ''}`}>{t.state || 'Unknown'}</span></div><div className="torrent-progress-label"><span>{bytes(t.total_done)} of {bytes(t.total_wanted)}</span><strong>{progress.toFixed(1)}%</strong></div><progress max="100" value={progress} aria-label={`${t.name || 'Torrent'} progress`}/><dl><div><dt>Download</dt><dd>↓ {bytes(t.download_payload_rate)}/s</dd></div><div><dt>Upload</dt><dd>↑ {bytes(t.upload_payload_rate)}/s</dd></div><div><dt>Time left</dt><dd>{t.state === 'Downloading' ? remaining(t.eta) : '—'}</dd></div><div><dt>Seeds / Peers</dt><dd>{t.num_seeds ?? '—'} / {t.num_peers ?? '—'}</dd></div></dl></article>;
+      })}</div>
+      {!loading && !error && visible.length === 0 && <div className="empty"><Icon name="download" size={32}/><h3>{items.length ? 'No torrents match this filter.' : 'Your Deluge queue is empty.'}</h3><p>{items.length ? 'Choose another filter to see more torrents.' : 'Send a movie to Deluge from Discover to see it here.'}</p></div>}
+    </>}
+  </section>;
+}
+
+function App() {
+  const [code, setCode] = useState(() => sessionStorage.getItem('couch-code') || '');
+  const [codeInput, setCodeInput] = useState('');
+  const [pairOpen, setPairOpen] = useState(false);
+  const [pairError, setPairError] = useState('');
+  const [pairing, setPairing] = useState(false);
+  const [computer, setComputer] = useState('');
+  const [view, setView] = useState('discover');
+  const [query, setQuery] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [kind, setKind] = useState('all');
+  const [sort, setSort] = useState('popular');
+  const [items, setItems] = useState([]);
+  const [page, setPage] = useState(1);
+  const [more, setMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [warnings, setWarnings] = useState([]);
+  const [selected, setSelected] = useState(null);
+  const [seasons, setSeasons] = useState([]);
+  const [seasonId, setSeasonId] = useState('');
+  const [seasonsLoading, setSeasonsLoading] = useState(false);
+  const [seasonError, setSeasonError] = useState('');
+  const [seasonRetry, setSeasonRetry] = useState(0);
+  const [sending, setSending] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [sendError, setSendError] = useState('');
+  const [sendWarning, setSendWarning] = useState('');
+  const [delugeConfigured, setDelugeConfigured] = useState(false);
+  const [torrents, setTorrents] = useState([]);
+  const [torrentHash, setTorrentHash] = useState('');
+  const [torrentsLoading, setTorrentsLoading] = useState(false);
+  const [torrentError, setTorrentError] = useState('');
+  const [torrentRetry, setTorrentRetry] = useState(0);
+  const [delugeSending, setDelugeSending] = useState(false);
+  const [delugeSent, setDelugeSent] = useState('');
+  const [delugeError, setDelugeError] = useState('');
+  const [tvMagnet, setTvMagnet] = useState('');
+  const [refresh, setRefresh] = useState(0);
+  const [inbox, setInbox] = useState([]);
+  const sendId = useRef('');
+  const searchRef = useRef();
+
+  async function api(path, options = {}, pairingCode = code) {
+    const response = await fetch(`/api${path}`, { ...options, headers: { 'Content-Type': 'application/json', 'X-Pairing-Code': pairingCode, ...options.headers } });
+    const data = await response.json();
+    if (!response.ok) {
+      if (response.status === 401) { setComputer(''); setPairOpen(true); }
+      throw new Error(data.error || 'Something went wrong. Please try again.');
+    }
+    return data;
+  }
+  useEffect(() => {
+    if (!code) return;
+    api('/status').then(data => { setComputer(data.name); setDelugeConfigured(data.delugeConfigured); }).catch(() => setComputer(''));
+  }, [code, refresh]);
+
+  useEffect(() => {
+    if (!code || !computer || view === 'torrents') return;
+    const controller = new AbortController();
+    setLoading(true); setError('');
+    if (page === 1) { setItems([]); setWarnings([]); }
+    const url = view === 'inbox' ? '/inbox' : `/search?${new URLSearchParams({ q: searchQuery, kind, sort, page })}`;
+    api(url, { signal: controller.signal }).then(data => {
+      if (view === 'inbox') setInbox(data.items);
+      else {
+        setItems(previous => page === 1 ? data.items : [...new Map([...previous, ...data.items].map(item => [keyOf(item), item])).values()]);
+        setMore(data.hasMore); setWarnings(data.warnings || []);
+      }
+    }).catch(err => { if (err.name !== 'AbortError') setError(err.message); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [code, computer, view, searchQuery, kind, sort, page, refresh]);
+
+  useEffect(() => {
+    if (selected?.kind !== 'tv') return;
+    const controller = new AbortController();
+    setSeasonsLoading(true); setSeasonError('');
+    api(`/seasons?showId=${encodeURIComponent(selected.id)}`, { signal: controller.signal }).then(data => {
+      setSeasons(data.items);
+    }).catch(err => { if (err.name !== 'AbortError') setSeasonError(err.message); }).finally(() => {
+      if (!controller.signal.aborted) setSeasonsLoading(false);
+    });
+    return () => controller.abort();
+  }, [selected?.id, selected?.kind, code, seasonRetry]);
+
+  async function pair(e) {
+    e.preventDefault(); setPairError(''); setPairing(true);
+    try {
+      const value = codeInput.trim();
+      const data = await api('/status', {}, value);
+      setDelugeConfigured(data.delugeConfigured);
+      sessionStorage.setItem('couch-code', value); setCode(value); setComputer(data.name); setPairOpen(false); setCodeInput('');
+    } catch (err) { setPairError(err.message); }
+    finally { setPairing(false); }
+  }
+  useEffect(() => {
+    if (selected?.kind !== 'movie') return;
+    const controller = new AbortController();
+    setTorrentsLoading(true); setTorrentError(''); setTorrents([]); setTorrentHash('');
+    async function load() {
+      const data = await api(`/torrents?${new URLSearchParams({ movieId: selected.id })}`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setTorrents(data.items); setTorrentHash(data.items[0]?.hash || '');
+    }
+    load().catch(err => { if (err.name !== 'AbortError') setTorrentError(err.message); }).finally(() => {
+      if (!controller.signal.aborted) setTorrentsLoading(false);
+    });
+    return () => controller.abort();
+  }, [selected?.id, selected?.kind, code, torrentRetry]);
+
+  async function sendToDeluge() {
+    setDelugeSending(true); setDelugeError('');
+    try {
+      const result = await api('/deluge', { method: 'POST', body: JSON.stringify({ kind: selected.kind, id: selected.id, ...(selected.kind === 'movie' ? { hash: torrentHash } : { magnetUri: tvMagnet.trim(), ...(seasonId ? { seasonId } : {}) }) }) });
+      setDelugeSent(result.duplicate ? 'Already in Deluge.' : 'Added to Deluge.');
+    } catch (err) { setDelugeError(err.message); }
+    finally { setDelugeSending(false); }
+  }
+  function openItem(item) { setSelected(item); setTorrents([]); setTorrentHash(''); setTorrentError(''); setTorrentsLoading(item.kind === 'movie'); setDelugeSent(''); setDelugeError(''); setTvMagnet(''); setSeasons([]); setSeasonId(item.season?.id || ''); setSeasonError(''); setSeasonsLoading(item.kind === 'tv'); setSent(false); setSendError(''); setSendWarning(''); sendId.current = requestId(); }
+
+  function changeSeason(value) { setSeasonId(value); setTorrents([]); setTorrentHash(''); setTorrentsLoading(false); setTvMagnet(''); setDelugeSent(''); setDelugeError(''); setSent(false); setSendError(''); setSendWarning(''); sendId.current = requestId(); }
+  async function send() {
+    setSending(true); setSendError('');
+    try {
+      const result = await api('/selections', { method: 'POST', body: JSON.stringify({ kind: selected.kind, id: selected.id, requestId: sendId.current, ...(selected.kind === 'tv' && seasonId ? { seasonId } : {}) }) });
+      setSent(true); setSendWarning(result.handlerWarning || '');
+    } catch (err) { setSendError(err.message); }
+    finally { setSending(false); }
+  }
+  function changeView(value) { setView(value); setPage(1); setError(''); }
+  const list = view === 'inbox' ? inbox : items;
+
+  return <>
+    <header className="header"><a href="/" className="brand" aria-label="Couch Cue home"><span className="brand-icon"><Icon name="film" size={23}/></span>Couch<span className="brand-light">Cue</span><span className="brand-dot">®</span></a><nav aria-label="Main navigation"><button className={view === 'discover' ? 'nav-active' : ''} onClick={() => changeView('discover')}>Discover</button><button className={view === 'inbox' ? 'nav-active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox" size={17}/>Sent to computer</button><button className={view === 'torrents' ? 'nav-active' : ''} onClick={() => changeView('torrents')}><Icon name="download" size={17}/>Torrents</button></nav><button className={`connection ${computer ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button></header>
+    <main>
+      {view === 'torrents' && code && computer ? <DelugePage api={api} code={code} configured={delugeConfigured}/> : <>
+      {view === 'discover' ? <>
+        <form className="search" onSubmit={e => { e.preventDefault(); setSearchQuery(query.trim()); setPage(1); setRefresh(r => r + 1); }}><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="Search movies and TV shows…" aria-label="Search movies and TV shows" maxLength={200}/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); setSearchQuery(''); setPage(1); }}><Icon name="close" size={17}/></button>}<button className="search-submit" aria-label="Search">Search<Icon name="arrow" size={18}/></button></form>
+        <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['all','Everything'],['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => { setKind(value); setPage(1); }}>{label}</button>)}</div><label className="sort"><span>Sort by</span><select aria-label="Sort results" value={sort} onChange={e => { setSort(e.target.value); setPage(1); }}><option value="popular">Catalog order</option><option value="rating">Top rated</option><option value="newest">Newest release</option></select></label></div>
+        <div className="section-heading"><h2>{searchQuery ? `Results for “${searchQuery}”` : 'Make a night of it'}<span>{searchQuery ? 'FIND YOUR MATCH' : 'PICK SOMETHING GOOD'}</span></h2><span className="catalog-note">Movies & series, all in one place.</span></div>
+      </> : <div><button className="text-button" onClick={() => setRefresh(r => r + 1)}>Refresh inbox <Icon name="arrow" size={16}/></button></div>}
+      {!code || !computer ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Meet your movie-night remote.</h3><p>Pair with the Python server on your computer<br/>to explore the catalog and send your picks.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Connect your computer <Icon name="arrow" size={18}/></button></div> : <>
+        {warnings.length > 0 && <div className="notice" role="status">{warnings.join(' ')} <button onClick={() => setRefresh(r => r + 1)}>Retry</button></div>}
+        {error && <div className="notice error" role="alert">{error} <button onClick={() => setRefresh(r => r + 1)}>Try again</button></div>}
+        <div className="grid" aria-busy={loading}>{list.map((item, index) => <button key={item.receiptId || keyOf(item)} className="card" onClick={() => openItem(item)} style={{ '--i': Math.min(index, 10) }}><div className="poster"><Poster item={item}/><span className="type-pill">{item.kind === 'tv' ? 'SERIES' : 'FILM'}</span>{item.rating > 0 && <span className="rating"><span>★</span> {Number(item.rating).toFixed(1)}</span>}<span className="poster-action">{view === 'inbox' ? 'View selection' : 'Take a closer look'}<Icon name="arrow" size={17}/></span></div><div className="card-meta"><h3>{item.title}</h3><p>{item.year || 'Year unknown'}<span>·</span>{item.genres?.[0] || (item.kind === 'tv' ? 'TV series' : 'Movie')}</p>{item.season && <small className="inbox-season">{seasonLabel(item.season)}</small>}{view === 'inbox' && <small>Sent {new Date(item.receivedAt).toLocaleString()}</small>}</div></button>)}{loading && page === 1 && Array.from({length: 6}, (_, i) => <div className="skeleton" key={`sk-${i}`}><div/><span/><span/></div>)}</div>
+        {!loading && !error && list.length === 0 && <div className="empty"><Icon name={view === 'inbox' ? 'inbox' : 'search'} size={32}/><h3>{view === 'inbox' ? 'Your next movie night starts here.' : 'No titles found.'}</h3><p>{view === 'inbox' ? 'Choose a title in Discover and send it to your computer.' : 'Try another title or switch between movies and TV shows.'}</p></div>}
+        {view === 'discover' && more && !error && <div className="load-more"><button className="secondary" disabled={loading} onClick={() => setPage(p => p + 1)}>{loading ? 'Finding more…' : 'Explore more'}<Icon name="arrow" size={18}/></button></div>}
+      </>}
+      </>}
+      <section className="how-it-works"><div className="how-title"><Icon name="computer" size={25}/><h3>Small screen.<br/>Big plans.</h3></div><p><b>01</b> Find your next watch.</p><p><b>02</b> Send it to your computer.</p><p><b>03</b> Settle into the couch.</p></section>
+    </main>
+    <footer><span className="footer-brand">CouchCue<span> — A little less browsing. A little more watching.</span></span><span>Movie data: <a href="https://yts.gg/api" target="_blank" rel="noreferrer">YTS</a> · TV data: <a href="https://www.tvmaze.com" target="_blank" rel="noreferrer">TVmaze</a> (<a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noreferrer">CC BY-SA</a>)</span></footer>
+    <div className="mobile-nav"><button className={view === 'discover' ? 'active' : ''} onClick={() => { changeView('discover'); window.scrollTo({top: 0, behavior: 'smooth'}); }}><Icon name="search"/>Discover</button><button className={view === 'inbox' ? 'active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox"/>Sent picks</button><button className={view === 'torrents' ? 'active' : ''} onClick={() => changeView('torrents')}><Icon name="download"/>Torrents</button><button onClick={() => { setPairError(''); setPairOpen(true); }}><Icon name="computer"/>{computer ? 'Connected' : 'Connect'}</button></div>
+
+    {pairOpen && <Dialog onClose={() => setPairOpen(false)} label="Connect your computer"><span className="dialog-symbol"><Icon name="computer" size={32}/></span><div className="eyebrow">PHONE, MEET COMPUTER</div><h2>{computer ? 'You’re connected.' : 'A perfect pairing.'}</h2><p>Open this app on your phone using the Wi-Fi address printed by <code>npm start</code>. Keep both devices on the same network.</p>{computer && <div className="paired-note"><span className="status-dot"/> Connected to <b>{computer}</b></div>}<form onSubmit={pair}><label htmlFor="pair-code">Pairing code</label><input id="pair-code" autoComplete="off" autoCapitalize="none" spellCheck="false" value={codeInput} onChange={e => setCodeInput(e.target.value)} placeholder="Code shown in your computer’s terminal" required/><small>The code is saved for this browser session.</small>{pairError && <p className="error-text" role="alert">{pairError}</p>}<button className="primary full" disabled={pairing}>{pairing ? 'Connecting…' : 'Connect computer'}<Icon name="arrow" size={18}/></button></form>{computer && <button className="disconnect" onClick={() => { sessionStorage.removeItem('couch-code'); setCode(''); setComputer(''); setItems([]); setInbox([]); setPairOpen(false); }}>Disconnect this browser</button>}</Dialog>}
+    {selected && <Dialog wide label={selected.title} onClose={() => { if (!sending && !delugeSending) setSelected(null); }}><div className="detail-poster"><Poster item={selected}/></div><div className="detail-content"><div className="eyebrow">{selected.kind === 'tv' ? 'TELEVISION SERIES' : 'FEATURE FILM'}</div><h2>{selected.title}</h2><div className="detail-meta">{selected.year || 'Year unknown'}{selected.runtime > 0 && <> · {selected.runtime} min{selected.kind === 'tv' ? ' / episode' : ''}</>}{selected.rating > 0 && <span className="detail-rating">★ {Number(selected.rating).toFixed(1)}</span>}</div><div className="genre-list">{selected.genres?.map(g => <span key={g}>{g}</span>)}</div><p className="synopsis">{selected.summary || 'The catalog hasn’t added a synopsis for this title yet.'}</p>{selected.imdbId && <a className="imdb-link" href={`https://www.imdb.com/title/${selected.imdbId}/`} target="_blank" rel="noreferrer">View on IMDb ↗</a>}{selected.kind === 'tv' && <div className="season-picker">
+  <label htmlFor="season-select">Choose a season</label>
+  <select id="season-select" value={seasonId} disabled={seasonsLoading || sending || delugeSending} onChange={e => changeSeason(e.target.value)}>
+    <option value="">All seasons</option>
+    {seasonId && !seasons.some(s => s.id === seasonId) && <option value={seasonId}>{selected.season ? seasonLabel(selected.season) : 'Selected season'}</option>}
+    {seasons.map(season => <option key={season.id} value={season.id}>{seasonLabel(season)}{season.episodeCount != null ? ` · ${season.episodeCount} episodes` : ''}</option>)}
+  </select>
+  {seasonsLoading && <small role="status">Loading seasons…</small>}
+  {seasonError && <div className="error-text" role="alert">Could not load seasons. <button className="season-retry" onClick={() => setSeasonRetry(r => r + 1)}>Try again</button></div>}
+  {!seasonsLoading && !seasonError && seasons.length === 0 && <small>No individual seasons are listed for this show yet.</small>}
+</div>}<section className="deluge-box" aria-label="Send to Deluge">
+  <h3>Send to Deluge</h3>
+  {selected.kind === 'movie' && <div className="season-picker">
+    <label htmlFor="torrent-select">Choose a version</label>
+    <select id="torrent-select" value={torrentHash} disabled={torrentsLoading || delugeSending || !torrents.length} onChange={e => { setTorrentHash(e.target.value); setTvMagnet(''); setDelugeSent(''); setDelugeError(''); }}>
+      {!torrents.length && <option value="">{torrentsLoading ? 'Loading versions…' : 'No versions available'}</option>}
+      {torrents.map(t => <option key={t.hash} value={t.hash}>{selected.kind === 'tv' ? `${t.title} · ${bytes(t.sizeBytes)}` : [t.quality, t.type, t.size].filter(Boolean).join(' · ') || t.hash.slice(0, 8)}{t.seeds != null ? ' · ' + t.seeds + ' seeds' : ''}</option>)}
+    </select>
+    {torrentsLoading && <small role="status">Loading available versions…</small>}
+    {torrentError && <p className="error-text" role="alert">{torrentError} <button className="season-retry" onClick={() => setTorrentRetry(r => r + 1)}>Try again</button></p>}
+    {!torrentsLoading && !torrentError && !torrents.length && <small>No magnet links are available for this movie.</small>}
+  </div>}
+  {selected.kind === 'tv' && <div className="season-picker">
+    <label htmlFor="tv-magnet">TV magnet link</label>
+    <input id="tv-magnet" type="text" value={tvMagnet} maxLength={3500} placeholder="magnet:?xt=urn:btih:…" autoComplete="off" spellCheck="false" disabled={delugeSending} onChange={e => { setTvMagnet(e.target.value); setDelugeSent(''); setDelugeError(''); }}/>
+    <small>Deluge adds the full torrent linked here.</small>
+  </div>}
+  <button className="primary full" disabled={!delugeConfigured || delugeSending || Boolean(delugeSent) || (selected.kind === 'movie' ? !torrentHash || torrentsLoading : !tvMagnet.trim() || seasonsLoading || Boolean(seasonId && !seasons.some(s => s.id === seasonId)))} onClick={sendToDeluge}><Icon name={delugeSent ? 'check' : 'arrow'} size={18}/>{delugeSending ? 'Sending to Deluge…' : delugeSent || 'Send to Deluge'}</button>
+  <small>{delugeConfigured ? 'Adds this version using Deluge’s download settings.' : 'Configure TorrentAPI on your computer. See README → Send to Deluge.'}</small>
+  {delugeSent && <p className="deluge-status" role="status">{delugeSent}</p>}
+  {delugeError && <p className="error-text" role="alert">{delugeError}</p>}
+</section><div className="send-box"><button className="secondary full" disabled={sending || sent || delugeSending || (selected.kind === 'tv' && (seasonsLoading || (seasonId && !seasons.some(s => s.id === seasonId))))} onClick={send}><Icon name={sent ? 'check' : 'inbox'} size={19}/>{sent ? 'Saved to inbox.' : sending ? 'Saving…' : 'Save to inbox'}</button><small>Saves this selection on your computer for later.</small>{sendError && <p className="error-text" role="alert">{sendError}</p>}{sendWarning && <p className="error-text" role="status">{sendWarning}</p>}</div></div></Dialog>}
+  </>;
+}
+createRoot(document.getElementById('root')).render(<App/>);
