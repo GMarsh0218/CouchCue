@@ -12,6 +12,19 @@ It marks `https://yts.gg/api/v2/` as the old base. TV shows and seasons use TVma
 
 Requires Node.js 20+ and Python 3.10+.
 
+For a fresh checkout, clone the repository into the `CouchCue` folder:
+
+```powershell
+git clone https://github.com/GMarsh0218/CouchCue.git CouchCue
+cd CouchCue
+```
+
+If you already renamed `Movie search app` to `CouchCue`, open a terminal in the
+renamed folder. The launchers resolve paths from their own location, so no code
+or `.env` changes are needed for the folder rename.
+
+From the `CouchCue` folder, run:
+
 ```powershell
 npm install
 npm run build
