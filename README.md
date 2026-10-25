@@ -10,6 +10,27 @@ It marks `https://yts.gg/api/v2/` as the old base. TV shows and seasons use TVma
 
 ## Start on your computer
 
+### Windows system tray app
+
+Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\Build-Tray.ps1` once,
+then double-click **Couch Cue.exe** in this folder. It starts the server hidden
+and lives in the Windows system tray (the icons by the clock, sometimes under
+the up arrow). Click its film/play icon to open a small box with a QR code and your
+connect code. Scan the QR with your phone camera to open the app, then enter the
+code in **Connect computer**. Your phone and PC must be on the same Wi-Fi/home
+network. QR generation happens locally. The code is selectable for copying.
+Closing the box keeps Couch Cue running.
+Right-click the tray icon and choose **Quit Couch Cue** to stop it.
+
+Opening the executable again shows the same box without starting another server.
+Stop any terminal-launched Couch Cue server before starting the tray app. Keep the
+executable in this folder with the Python files, `dist`, `.env`, and `data`.
+It uses the same saved settings and code. Python 3.10+ is still required; Node.js
+is needed to build, but not to run the tray app. Re-run the build script after
+updating the app, with the tray app closed. This launcher does not automatically
+start with Windows; you can add a shortcut to it to your Windows Startup folder
+if desired. The terminal launchers below remain available for development.
+
 Requires Node.js 20+ and Python 3.10+.
 
 For a fresh checkout, clone the repository into the `CouchCue` folder:
