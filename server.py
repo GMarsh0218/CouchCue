@@ -464,7 +464,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(502, {'error': 'Could not verify this title or reach Deluge. Please retry.' if path == '/api/deluge' else 'Could not save settings or complete this request. Please retry.'})
 
 
-def main(argv=None):
+def main(argv=None, on_ready=None):
     parser = argparse.ArgumentParser(description='Start Couch Cue on your local network.')
     parser.add_argument('--pairing-code', help='Save a custom pairing code containing one or more letters or numbers.')
     args = parser.parse_args(argv)
@@ -496,6 +496,8 @@ def main(argv=None):
             print(f'Phone on the same Wi-Fi: http://{ip}:{port}', flush=True)
     print(f'Pairing code: {PAIRING_CODE}\nSelections are saved in data/inbox.sqlite3. Ctrl+C stops the server.\n', flush=True)
     try:
+        if on_ready is not None:
+            on_ready(port)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
