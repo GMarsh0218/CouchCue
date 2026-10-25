@@ -13,3 +13,8 @@ main > .search{margin-top:28px}
 .season-picker{margin:14px 0 20px}.season-picker label{display:block;font-size:12px;font-weight:600;margin-bottom:8px}.season-picker select,.season-picker input{display:block;width:100%;min-width:0;min-height:46px;padding:10px 12px;border:1px solid #cbd2bf;border-radius:5px;background:#fff;color:var(--green);font-size:12px}.season-picker small{display:block;margin-top:7px}.season-retry{background:transparent;text-decoration:underline;padding:4px;font-size:12px}.card .inbox-season{font-weight:650;color:var(--green)}
 
 
+
+/* Navigation is unavailable until a computer connection is verified. */
+.header nav button:disabled,.mobile-nav button:disabled{color:#a3a59f;opacity:.55;cursor:not-allowed}
+.header nav button:disabled:after{display:none}
+.connect-empty{margin-top:28px}
