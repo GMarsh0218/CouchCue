@@ -84,7 +84,7 @@ class TorrentAPITests(unittest.TestCase):
         result = deluge_client.list_torrents(offset=100)
         self.assertEqual(result['total'], 101)
         self.assertEqual(result['items'][0]['progress'], 32.5)
-        self.assertNotIn('download_location', result['items'][0])
+        self.assertEqual(result['items'][0]['download_location'], 'private path')
         self.assertEqual(self.calls[0][:3], ('GET', '/proxy/v1/torrents?limit=100&offset=100', 'Bearer test-token'))
 
     def test_empty_and_malformed_lists(self):
@@ -154,3 +154,82 @@ class TorrentAPITests(unittest.TestCase):
             with self.assertRaisesRegex(deluge_client.DelugeError, 'TORRENT_API_TOKEN'):
                 deluge_client.send_magnet(self.torrent)
         self.assertEqual(self.calls, [])
+
+
+class RelocationTests(unittest.TestCase):
+    def setUp(self):
+        self.torrent_id = 'ab' * 20
+        self.destination = r'C:\Media\Movies'
+        self.env = patch.dict(os.environ, {'TORRENT_API_URL': 'http://127.0.0.1:8190',
+                                          'TORRENT_API_SHARED_FILESYSTEM': ''})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_remote_move_requires_shared_filesystem_opt_in_before_http(self):
+        for url in ('http://192.168.1.20:8190', 'https://deluge.example.test', 'http://[2001:db8::1]:8190'):
+            with self.subTest(url=url), patch.dict(os.environ, {'TORRENT_API_URL': url}), patch.object(deluge_client, '_api_request') as factory:
+                self.assertFalse(deluge_client.shared_filesystem())
+                with self.assertRaisesRegex(deluge_client.DelugeError, 'TORRENT_API_SHARED_FILESYSTEM=true'):
+                    deluge_client.relocate_torrent(self.torrent_id, self.destination)
+                factory.assert_not_called()
+
+    def test_remote_move_with_explicit_shared_mount_attestation(self):
+        with patch.dict(os.environ, {'TORRENT_API_URL': 'https://deluge.example.test',
+                                     'TORRENT_API_SHARED_FILESYSTEM': 'true'}), patch.object(deluge_client, '_api_request') as factory:
+            self.assertTrue(deluge_client.shared_filesystem())
+            factory.return_value.side_effect = [(200, {'torrent_id': self.torrent_id, 'is_finished': True}),
+                                                (202, {'torrent_id': self.torrent_id, 'status': 'move_requested'})]
+            self.assertIn('Move requested', deluge_client.relocate_torrent(self.torrent_id, self.destination)['message'])
+
+    def test_loopback_defaults_and_explicit_disabling(self):
+        for url in ('http://localhost:8190', 'http://127.0.0.1:8190', 'http://127.1.2.3:8190', 'http://[::1]:8190'):
+            with self.subTest(url=url), patch.dict(os.environ, {'TORRENT_API_URL': url}):
+                self.assertTrue(deluge_client.shared_filesystem())
+        for value in ('false', '1', 'yes'):
+            with self.subTest(value=value), patch.dict(os.environ, {'TORRENT_API_SHARED_FILESYSTEM': value}), patch.object(deluge_client, '_api_request') as factory:
+                with self.assertRaises(deluge_client.DelugeError):
+                    deluge_client.relocate_torrent(self.torrent_id, self.destination)
+                factory.assert_not_called()
+
+    def test_remote_list_and_add_remain_available_without_move_opt_in(self):
+        with patch.dict(os.environ, {'TORRENT_API_URL': 'https://deluge.example.test',
+                                     'TORRENT_API_TOKEN': 'test-token'}), patch.object(deluge_client, '_api_request') as factory:
+            factory.return_value.return_value = 200, {'torrents': [], 'total': 0}
+            self.assertEqual(deluge_client.list_torrents()['items'], [])
+            factory.return_value.side_effect = [(404, None), (201, {'torrent_id': self.torrent_id})]
+            self.assertFalse(deluge_client.send_magnet({'hash': self.torrent_id, 'magnetUri': 'magnet:?xt=urn:btih:' + self.torrent_id})['duplicate'])
+
+    def test_completed_move_and_already_there(self):
+        for status, state in ((202, 'move_requested'), (200, 'already_there')):
+            with self.subTest(state=state), patch.object(deluge_client, '_api_request') as factory:
+                request = factory.return_value
+                request.side_effect = [(200, {'torrent_id': self.torrent_id, 'is_finished': True}),
+                                       (status, {'torrent_id': self.torrent_id, 'status': state})]
+                result = deluge_client.relocate_torrent(self.torrent_id.upper(), self.destination)
+                self.assertIn('message', result)
+                self.assertEqual(request.call_args.args, ('POST', '/torrents/' + self.torrent_id + '/move', {'destination': self.destination}))
+
+    def test_incomplete_download_sets_completion_folder(self):
+        with patch.object(deluge_client, '_api_request') as factory:
+            request = factory.return_value
+            request.side_effect = [(200, {'torrent_id': self.torrent_id, 'is_finished': False}),
+                                   (200, {'torrent_id': self.torrent_id, 'move_completed': True, 'move_completed_path': self.destination})]
+            self.assertIn('when the download finishes', deluge_client.relocate_torrent(self.torrent_id, self.destination)['message'])
+            self.assertEqual(request.call_args.args, ('PATCH', '/torrents/' + self.torrent_id, {'move_completed_path': self.destination}))
+
+    def test_missing_moving_and_invalid_status_never_modify_torrent(self):
+        for status, body in ((404, None), (200, {}), (200, {'torrent_id': self.torrent_id, 'moving': True}),
+                             (200, {'torrent_id': self.torrent_id})):
+            with self.subTest(body=body), patch.object(deluge_client, '_api_request') as factory:
+                factory.return_value.return_value = status, body
+                with self.assertRaises(deluge_client.DelugeError):
+                    deluge_client.relocate_torrent(self.torrent_id, self.destination)
+                self.assertEqual(factory.return_value.call_count, 1)
+
+    def test_conflicts_and_unconfirmed_responses_are_not_success(self):
+        for finished, response in ((True, (409, None)), (True, (202, {})), (False, (409, None)),
+                                   (False, (200, {'torrent_id': self.torrent_id, 'move_completed': False}))):
+            with self.subTest(response=response), patch.object(deluge_client, '_api_request') as factory:
+                factory.return_value.side_effect = [(200, {'torrent_id': self.torrent_id, 'is_finished': finished}), response]
+                with self.assertRaises(deluge_client.DelugeError):
+                    deluge_client.relocate_torrent(self.torrent_id, self.destination)

@@ -19,9 +19,11 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as HTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 from on_selection import on_selection
 from magnets import movie_torrents, tv_magnet
-from deluge_client import configured as deluge_configured, send_magnet, list_torrents, DelugeError
+from deluge_client import (configured as deluge_configured, send_magnet, list_torrents,
+                           relocate_torrent, shared_filesystem, require_shared_filesystem, DelugeError)
 from env_config import load_env
 
 ROOT = Path(__file__).resolve().parent
@@ -34,6 +36,9 @@ CACHE_LOCK = threading.Lock()
 FAILURES = {}
 DB_LOCK = threading.Lock()
 PAIRING_CODE = ''
+# Allow validated Unicode fields even when JSON uses surrogate-pair escapes.
+POST_BODY_LIMITS = {'/api/selections': 4096, '/api/deluge': 48 * 1024,
+                    '/api/options': 64 * 1024, '/api/deluge/move': 32 * 1024}
 
 
 class ThreadingHTTPServer(HTTPServer):
@@ -77,6 +82,55 @@ def init_storage(pairing_code=None):
     PAIRING_CODE = pairing_code
     with database() as db:
         db.execute('CREATE TABLE IF NOT EXISTS selections (id TEXT PRIMARY KEY, created TEXT, payload TEXT)')
+        columns = {row[1] for row in db.execute('PRAGMA table_info(selections)')}
+        if 'handler_status' not in columns:
+            db.execute("ALTER TABLE selections ADD COLUMN handler_status TEXT NOT NULL DEFAULT 'unknown'")
+        if 'handler_warning' not in columns:
+            db.execute('ALTER TABLE selections ADD COLUMN handler_warning TEXT')
+        db.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)')
+
+
+def media_folders():
+    with database() as db:
+        rows = dict(db.execute('SELECT key,value FROM settings'))
+    return {key: rows.get(key, '') for key in ('tvFolder', 'moviesFolder')}
+
+
+def checked_folder(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 2048:
+        raise ValueError('Select an existing folder on the server PC.')
+    path = Path(value)
+    if not path.is_absolute() or not path.is_dir():
+        raise ValueError('Select an existing absolute folder on the server PC.')
+    return str(path.resolve())
+
+
+def save_media_folders(payload):
+    values = {key: checked_folder(payload[key]) if payload.get(key) else ''
+              for key in ('tvFolder', 'moviesFolder')}
+    with DB_LOCK, database() as db:
+        db.executemany('INSERT OR REPLACE INTO settings VALUES (?,?)', values.items())
+    return values
+
+
+def browse_folders(value):
+    if not value:
+        roots = ([Path(f'{drive}:/') for drive in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+                  if Path(f'{drive}:/').is_dir()] if os.name == 'nt' else [Path('/')])
+        return {'path': '', 'parent': None, 'items': [{'name': str(p), 'path': str(p)} for p in roots]}
+    path = Path(checked_folder(value))
+    try:
+        children = []
+        for child in path.iterdir():
+            try:
+                if child.is_dir():
+                    children.append({'name': child.name, 'path': str(child)})
+            except OSError:
+                continue
+    except OSError:
+        raise ValueError('This folder cannot be browsed. Check PC permissions.') from None
+    return {'path': str(path), 'parent': str(path.parent) if path.parent != path else '',
+            'items': sorted(children, key=lambda item: item['name'].casefold())}
 
 
 def remote_json(url):
@@ -132,7 +186,13 @@ def shows(query, page, sort):
             return [], False
         data = [r['show'] for r in remote_json('https://api.tvmaze.com/search/shows?' + urlencode({'q': query}))]
     else:
-        data = remote_json('https://api.tvmaze.com/shows?' + urlencode({'page': page - 1}))
+        try:
+            data = remote_json('https://api.tvmaze.com/shows?' + urlencode({'page': page - 1}))
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+            error.close()
+            return [], False
     if sort == 'rating' or not query:
         data.sort(key=lambda s: (s.get('rating') or {}).get('average') or 0, reverse=True)
     if sort == 'newest':
@@ -169,7 +229,7 @@ def search(query, kind, page, sort):
         merged.sort(key=lambda x: x.get('rating') or 0, reverse=True)
     elif sort == 'newest':
         merged.sort(key=lambda x: int(x.get('year') or 0), reverse=True)
-    return {'items': merged, 'hasMore': has_more, 'warnings': warnings}
+    return {'items': merged, 'hasMore': has_more, 'warnings': warnings, 'pageComplete': not warnings}
 
 
 def details(kind, item_id):
@@ -191,23 +251,36 @@ def show_seasons(show_id):
              'endDate': s.get('endDate')} for s in seasons]
 
 
+def handler_outcome(status, warning):
+    result = {'handlerStatus': status}
+    if warning:
+        result['handlerWarning'] = warning
+    elif status == 'pending':
+        result['handlerWarning'] = 'Saved on your computer; the custom Python handler has not confirmed completion.'
+    return result
+
+
 def receive_selection(item, request_id):
     """Persist once per request ID. Hooks run after durable receipt, not on retries."""
     now = datetime.now(timezone.utc).isoformat()
     with DB_LOCK, database() as db:
-        prior = db.execute('SELECT payload FROM selections WHERE id=?', (request_id,)).fetchone()
+        prior = db.execute('SELECT payload,handler_status,handler_warning FROM selections WHERE id=?', (request_id,)).fetchone()
         if prior:
             old = json.loads(prior[0])
             if (old['id'], old['kind'], (old.get('season') or {}).get('id')) != (item['id'], item['kind'], (item.get('season') or {}).get('id')):
                 raise ValueError('Request ID was already used for another title or season')
-            return {'receiptId': request_id, 'duplicate': True}
-        db.execute('INSERT INTO selections VALUES (?,?,?)', (request_id, now, json.dumps(item)))
+            return {'receiptId': request_id, 'duplicate': True, **handler_outcome(prior[1], prior[2])}
+        db.execute("INSERT INTO selections (id,created,payload,handler_status) VALUES (?,?,?,'pending')", (request_id, now, json.dumps(item)))
+    status, warning = 'succeeded', None
     try:
         on_selection({**item, 'receiptId': request_id, 'receivedAt': now})
     except Exception as error:
         print(f'Selection saved; custom handler failed: {error}', flush=True)
-        return {'receiptId': request_id, 'handlerWarning': 'Saved on your computer, but the custom Python handler failed.'}
-    return {'receiptId': request_id}
+        status = 'failed'
+        warning = 'Saved on your computer, but the custom Python handler failed.'
+    with DB_LOCK, database() as db:
+        db.execute('UPDATE selections SET handler_status=?,handler_warning=? WHERE id=?', (status, warning, request_id))
+    return {'receiptId': request_id, **handler_outcome(status, warning)}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -252,7 +325,13 @@ class Handler(BaseHTTPRequestHandler):
             args = parse_qs(parsed.query)
             try:
                 if parsed.path == '/api/status':
-                    return self.json_response(200, {'name': socket.gethostname(), 'online': True, 'delugeConfigured': deluge_configured()})
+                    return self.json_response(200, {'name': socket.gethostname(), 'online': True,
+                                                   'delugeConfigured': deluge_configured(),
+                                                   'torrentMoveEnabled': deluge_configured() and shared_filesystem()})
+                if parsed.path == '/api/options':
+                    return self.json_response(200, media_folders())
+                if parsed.path == '/api/folders':
+                    return self.json_response(200, browse_folders(args.get('path', [''])[0]))
                 if parsed.path == '/api/torrents':
                     item_id = args.get('movieId', [''])[0]
                     if not re.fullmatch(r'[0-9]{1,12}', item_id):
@@ -278,8 +357,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json_response(200, search(args.get('q', [''])[0][:200], kind, page, args.get('sort', ['popular'])[0]))
                 if parsed.path == '/api/inbox':
                     with database() as db:
-                        rows = db.execute('SELECT id,created,payload FROM selections ORDER BY created DESC LIMIT 50').fetchall()
-                    return self.json_response(200, {'items': [{**json.loads(r[2]), 'receiptId': r[0], 'receivedAt': r[1]} for r in rows]})
+                        rows = db.execute('SELECT id,created,payload,handler_status,handler_warning FROM selections ORDER BY created DESC LIMIT 50').fetchall()
+                    return self.json_response(200, {'items': [{**json.loads(r[2]), 'receiptId': r[0], 'receivedAt': r[1], **handler_outcome(r[3], r[4])} for r in rows]})
                 return self.json_response(404, {'error': 'Endpoint not found'})
             except DelugeError as error:
                 return self.json_response(502, {'error': str(error)})
@@ -306,17 +385,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
-        if path not in ('/api/selections', '/api/deluge'):
+        if path not in ('/api/selections', '/api/deluge', '/api/options', '/api/deluge/move'):
             return self.json_response(404, {'error': 'Endpoint not found'})
         if not self.authorized():
             return
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            if not 0 < length <= 4096:
+            if length > POST_BODY_LIMITS[path]:
+                return self.json_response(413, {'error': 'Request body is too large.'})
+            if length <= 0:
                 raise ValueError('Invalid request size')
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload, dict):
                 raise ValueError('Expected an object')
+            if path == '/api/options':
+                return self.json_response(200, save_media_folders(payload))
+            if path == '/api/deluge/move':
+                torrent_id = payload.get('torrentId')
+                if not isinstance(torrent_id, str) or not re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', torrent_id):
+                    raise ValueError('Select a valid torrent.')
+                key = payload.get('folder')
+                if key not in ('tvFolder', 'moviesFolder', 'custom'):
+                    raise ValueError('Select a destination folder.')
+                require_shared_filesystem()
+                destination = checked_folder(payload.get('destination') if key == 'custom' else media_folders()[key])
+                return self.json_response(200, relocate_torrent(torrent_id, destination))
             kind = payload.get('kind')
             item_id = str(payload.get('id', ''))
             request_id = str(payload.get('requestId', ''))
@@ -368,7 +461,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(400, {'error': str(error)})
         except Exception as error:
             print(f'Handoff error: {error}', flush=True)
-            self.json_response(502, {'error': 'Could not verify this title or reach Deluge. Please retry.' if path == '/api/deluge' else 'Could not verify and save this title. Please retry.'})
+            self.json_response(502, {'error': 'Could not verify this title or reach Deluge. Please retry.' if path == '/api/deluge' else 'Could not save settings or complete this request. Please retry.'})
 
 
 def main(argv=None):
@@ -381,7 +474,12 @@ def main(argv=None):
             pairing_code_value(pairing_code)
     except ValueError as error:
         parser.error(str(error))
-    port = int(os.environ.get('PORT', '8000'))
+    try:
+        port = int(os.environ.get('PORT', '8000'))
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        parser.error('PORT must be an integer between 1 and 65535.')
     try:
         server = ThreadingHTTPServer(('0.0.0.0', port), Handler)
     except OSError:

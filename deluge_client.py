@@ -1,5 +1,6 @@
 """Server-only Deluge TorrentAPI client (standard library)."""
 import json
+import ipaddress
 import os
 import threading
 from urllib.error import HTTPError
@@ -15,6 +16,29 @@ class DelugeError(Exception):
 
 def configured():
     return bool(os.environ.get('TORRENT_API_TOKEN'))
+
+
+def shared_filesystem():
+    """Whether PC paths may be forwarded unchanged to the Deluge daemon."""
+    opt_in = os.environ.get('TORRENT_API_SHARED_FILESYSTEM', '').strip().lower()
+    if opt_in:
+        return opt_in == 'true'
+    try:
+        host = urlparse(os.environ.get('TORRENT_API_URL', 'http://127.0.0.1:8190')).hostname
+        if host == 'localhost':
+            return True
+        return ipaddress.ip_address(host or '').is_loopback
+    except ValueError:
+        return False
+
+
+def require_shared_filesystem():
+    if not shared_filesystem():
+        raise DelugeError(
+            'Folder moves require Couch Cue and Deluge to see the same absolute paths. '
+            'For a remote daemon, configure matching shared mounts, set '
+            'TORRENT_API_SHARED_FILESYSTEM=true, and restart Couch Cue. '
+            'Listing and adding torrents remain available.')
 
 
 def send_magnet(torrent):
@@ -83,7 +107,8 @@ def list_torrents(limit=100, offset=0):
                    for t in result['torrents'])):
         raise DelugeError('TorrentAPI returned an unexpected torrent list. Check the plugin version.')
     fields = ('torrent_id', 'name', 'state', 'progress', 'download_payload_rate',
-              'upload_payload_rate', 'eta', 'total_wanted', 'total_done', 'num_peers', 'num_seeds')
+              'upload_payload_rate', 'eta', 'total_wanted', 'total_done', 'num_peers', 'num_seeds',
+              'is_finished', 'moving', 'moving_to', 'download_location', 'move_completed', 'move_completed_path')
     return {'items': [{key: t.get(key) for key in fields} for t in result['torrents']],
             'total': result['total'], 'limit': limit, 'offset': offset}
 
@@ -110,3 +135,33 @@ def _send_api_magnet(torrent):
     if status != 201 or not isinstance(result, dict) or result.get('torrent_id') != torrent_id:
         raise DelugeError('TorrentAPI did not confirm adding the torrent. Check Deluge before retrying.')
     return {'torrentId': torrent_id, 'duplicate': False}
+
+
+def relocate_torrent(torrent_id, destination):
+    """Move completed data through Deluge, or set its completion destination."""
+    require_shared_filesystem()
+    request = _api_request()
+    torrent_id = torrent_id.lower()
+    endpoint = '/torrents/' + torrent_id
+    with SEND_LOCK:
+        status, torrent = request('GET', endpoint)
+        if status == 404:
+            raise DelugeError('This torrent is no longer in Deluge. Refresh the list.')
+        if status != 200 or not isinstance(torrent, dict) or torrent.get('torrent_id') != torrent_id:
+            raise DelugeError('TorrentAPI returned an unexpected torrent status.')
+        if torrent.get('moving'):
+            raise DelugeError('A move is already in progress. Wait for it to finish.')
+        if not isinstance(torrent.get('is_finished'), bool):
+            raise DelugeError('TorrentAPI did not report download completion. Check the plugin version.')
+        if torrent['is_finished']:
+            status, result = request('POST', endpoint + '/move', {'destination': destination})
+            if (status not in (200, 202) or not isinstance(result, dict)
+                    or result.get('torrent_id') != torrent_id
+                    or result.get('status') not in ('already_there', 'move_requested')):
+                raise DelugeError('Deluge could not start the move. Refresh and check folder permissions; a move may already be in progress.')
+            return {'message': 'Already in this folder.' if result['status'] == 'already_there' else 'Move requested. Deluge is moving the files.'}
+        status, result = request('PATCH', endpoint, {'move_completed_path': destination})
+        if (status != 200 or not isinstance(result, dict) or result.get('torrent_id') != torrent_id
+                or result.get('move_completed') is not True or result.get('move_completed_path') != destination):
+            raise DelugeError('Deluge did not confirm the completion folder. Refresh and try again; the download may have just finished.')
+        return {'message': 'Folder saved. Deluge will move the files when the download finishes.'}

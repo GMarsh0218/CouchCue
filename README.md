@@ -134,7 +134,11 @@ For an individual TV season, the payload also includes `season`, an object with
 selections omit `season`. Python verifies that the season belongs to the show.
 The durable inbox is `data/inbox.sqlite3`; a retried request ID does not repeat
 the hook. A hook failure leaves the selection saved and is shown in the UI and
-terminal. Hook delivery isn't a durable worker queue: a process crash after saving
+terminal. Processing outcomes and warnings are stored with each receipt, returned
+on retries, and included in the inbox. Existing receipts retain an `unknown`
+outcome because their earlier hook results were not recorded. New receipts stay
+`pending` until the hook reports success or failure.
+Hook delivery isn't a durable worker queue: a process crash after saving
 but before calling the hook can leave a saved title unprocessed. Add your own
 worker if you need reliable background processing.
 
@@ -254,3 +258,41 @@ home Wi-Fi is unencrypted; use an HTTPS VPN/tunnel with appropriate access contr
 if you later need remote access. Do not forward port 8000 publicly. Poster images
 and optional Google Fonts load from external servers; system font and missing
 poster fallbacks are included.
+
+
+## Download folders and moving torrents
+
+Open **Options** to choose a **TV Show folder** and **Movies folder**. **Browse PC**
+lists drives and folders on the computer running Couch Cue, even on your phone.
+You can also enter an existing absolute PC path, including a network share.
+Click **Save options**. Both paths are stored in `data/inbox.sqlite3` on the server,
+shared by paired devices, and survive browser resets and server restarts.
+
+On **Torrents**, choose **Move download**, then Movies, TV Show, or **Another folder**.
+Completed downloads move through Deluge so it can continue tracking and seeding
+those files. For unfinished downloads, **Move when finished** saves a completion
+folder in Deluge. Moves are asynchronous; watch the folder and moving status as
+the list refreshes. The destination must exist, be writable by Deluge, and be
+within TorrentAPI's `allowed_paths` when configured. These settings do not change
+where new torrents initially download.
+
+The folder browser and destination checks use the Couch Cue server's filesystem.
+They cannot browse or validate folders on a separate Deluge computer. Moves are
+enabled by default for loopback TorrentAPI addresses (`localhost`, `127.0.0.1`,
+or `::1`). For a remote daemon, listing and adding torrents still work, but moves
+are disabled unless you explicitly set this server setting and restart:
+
+```dotenv
+TORRENT_API_SHARED_FILESYSTEM=true
+```
+
+Set this only after mounting the same shared data at the **same absolute paths**
+for both Couch Cue and Deluge. For example, `C:\Media` on Windows and `/media` on
+Linux are different paths even if they share storage; Couch Cue does not translate
+paths. The Deluge account must have write access and TorrentAPI must allow the
+destination. This setting attests to your shared mount configuration; local
+folder validation does not prove the remote daemon can access it. Loopback
+proxies and containers also need matching mounts; set the flag to `false` if
+they use a different filesystem namespace. Leaving it blank restores the default
+based on the API address. The flag affects relocation and completion folders,
+and leaves torrent listing, adding, and Deluge's initial download defaults intact.
