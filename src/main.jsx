@@ -148,6 +148,11 @@ function App() {
   const [inbox, setInbox] = useState([]);
   const sendId = useRef('');
   const searchRef = useRef();
+  const connected = Boolean(code && computer);
+
+  useEffect(() => {
+    if (!connected) { setSelected(null); setView('discover'); }
+  }, [connected]);
 
   async function api(path, options = {}, pairingCode = code) {
     const response = await fetch(`/api${path}`, { ...options, headers: { 'Content-Type': 'application/json', 'X-Pairing-Code': pairingCode, ...options.headers } });
@@ -160,7 +165,17 @@ function App() {
   }
   useEffect(() => {
     if (!code) return;
-    api('/status').then(data => { setComputer(data.name); setDelugeConfigured(data.delugeConfigured); }).catch(() => setComputer(''));
+    let active = true;
+    const controller = new AbortController();
+    async function checkConnection() {
+      try {
+        const data = await api('/status', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) });
+        if (active) { setComputer(data.name); setDelugeConfigured(data.delugeConfigured); }
+      } catch { if (active) setComputer(''); }
+    }
+    checkConnection();
+    const timer = setInterval(checkConnection, 10000);
+    return () => { active = false; controller.abort(); clearInterval(timer); };
   }, [code, refresh]);
 
   useEffect(() => {
@@ -235,33 +250,33 @@ function App() {
     } catch (err) { setSendError(err.message); }
     finally { setSending(false); }
   }
-  function changeView(value) { setView(value); setPage(1); setError(''); }
+  function changeView(value) { if (!connected) return; setView(value); setPage(1); setError(''); }
   const list = view === 'inbox' ? inbox : items;
 
   return <>
-    <header className="header"><a href="/" className="brand" aria-label="Couch Cue home"><span className="brand-icon"><Icon name="film" size={23}/></span>Couch<span className="brand-light">Cue</span><span className="brand-dot">®</span></a><nav aria-label="Main navigation"><button className={view === 'discover' ? 'nav-active' : ''} onClick={() => changeView('discover')}>Discover</button><button className={view === 'inbox' ? 'nav-active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox" size={17}/>Sent to computer</button><button className={view === 'torrents' ? 'nav-active' : ''} onClick={() => changeView('torrents')}><Icon name="download" size={17}/>Torrents</button></nav><button className={`connection ${computer ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button></header>
+    <header className="header"><a href={connected ? "/" : undefined} className="brand" aria-label="Couch Cue home"><span className="brand-icon"><Icon name="film" size={23}/></span>Couch<span className="brand-light">Cue</span><span className="brand-dot">®</span></a><nav aria-label="Main navigation"><button disabled={!connected} className={view === 'discover' ? 'nav-active' : ''} onClick={() => changeView('discover')}>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'nav-active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox" size={17}/>Sent to computer</button><button disabled={!connected} className={view === 'torrents' ? 'nav-active' : ''} onClick={() => changeView('torrents')}><Icon name="download" size={17}/>Torrents</button></nav><button className={`connection ${computer ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button></header>
     <main>
-      {view === 'torrents' && code && computer ? <DelugePage api={api} code={code} configured={delugeConfigured}/> : <>
+      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Meet your movie-night remote.</h3><p>Connect your computer to explore the catalog and send your picks.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Connect your computer <Icon name="arrow" size={18}/></button></div> : view === 'torrents' ? <DelugePage api={api} code={code} configured={delugeConfigured}/> : <>
       {view === 'discover' ? <>
         <form className="search" onSubmit={e => { e.preventDefault(); setSearchQuery(query.trim()); setPage(1); setRefresh(r => r + 1); }}><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="Search movies and TV shows…" aria-label="Search movies and TV shows" maxLength={200}/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); setSearchQuery(''); setPage(1); }}><Icon name="close" size={17}/></button>}<button className="search-submit" aria-label="Search">Search<Icon name="arrow" size={18}/></button></form>
         <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['all','Everything'],['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => { setKind(value); setPage(1); }}>{label}</button>)}</div><label className="sort"><span>Sort by</span><select aria-label="Sort results" value={sort} onChange={e => { setSort(e.target.value); setPage(1); }}><option value="popular">Catalog order</option><option value="rating">Top rated</option><option value="newest">Newest release</option></select></label></div>
         <div className="section-heading"><h2>{searchQuery ? `Results for “${searchQuery}”` : 'Make a night of it'}<span>{searchQuery ? 'FIND YOUR MATCH' : 'PICK SOMETHING GOOD'}</span></h2><span className="catalog-note">Movies & series, all in one place.</span></div>
       </> : <div><button className="text-button" onClick={() => setRefresh(r => r + 1)}>Refresh inbox <Icon name="arrow" size={16}/></button></div>}
-      {!code || !computer ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Meet your movie-night remote.</h3><p>Pair with the Python server on your computer<br/>to explore the catalog and send your picks.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Connect your computer <Icon name="arrow" size={18}/></button></div> : <>
+      <>
         {warnings.length > 0 && <div className="notice" role="status">{warnings.join(' ')} <button onClick={() => setRefresh(r => r + 1)}>Retry</button></div>}
         {error && <div className="notice error" role="alert">{error} <button onClick={() => setRefresh(r => r + 1)}>Try again</button></div>}
         <div className="grid" aria-busy={loading}>{list.map((item, index) => <button key={item.receiptId || keyOf(item)} className="card" onClick={() => openItem(item)} style={{ '--i': Math.min(index, 10) }}><div className="poster"><Poster item={item}/><span className="type-pill">{item.kind === 'tv' ? 'SERIES' : 'FILM'}</span>{item.rating > 0 && <span className="rating"><span>★</span> {Number(item.rating).toFixed(1)}</span>}<span className="poster-action">{view === 'inbox' ? 'View selection' : 'Take a closer look'}<Icon name="arrow" size={17}/></span></div><div className="card-meta"><h3>{item.title}</h3><p>{item.year || 'Year unknown'}<span>·</span>{item.genres?.[0] || (item.kind === 'tv' ? 'TV series' : 'Movie')}</p>{item.season && <small className="inbox-season">{seasonLabel(item.season)}</small>}{view === 'inbox' && <small>Sent {new Date(item.receivedAt).toLocaleString()}</small>}</div></button>)}{loading && page === 1 && Array.from({length: 6}, (_, i) => <div className="skeleton" key={`sk-${i}`}><div/><span/><span/></div>)}</div>
         {!loading && !error && list.length === 0 && <div className="empty"><Icon name={view === 'inbox' ? 'inbox' : 'search'} size={32}/><h3>{view === 'inbox' ? 'Your next movie night starts here.' : 'No titles found.'}</h3><p>{view === 'inbox' ? 'Choose a title in Discover and send it to your computer.' : 'Try another title or switch between movies and TV shows.'}</p></div>}
         {view === 'discover' && more && !error && <div className="load-more"><button className="secondary" disabled={loading} onClick={() => setPage(p => p + 1)}>{loading ? 'Finding more…' : 'Explore more'}<Icon name="arrow" size={18}/></button></div>}
-      </>}
+      </>
       </>}
       <section className="how-it-works"><div className="how-title"><Icon name="computer" size={25}/><h3>Small screen.<br/>Big plans.</h3></div><p><b>01</b> Find your next watch.</p><p><b>02</b> Send it to your computer.</p><p><b>03</b> Settle into the couch.</p></section>
     </main>
     <footer><span className="footer-brand">CouchCue<span> — A little less browsing. A little more watching.</span></span><span>Movie data: <a href="https://yts.gg/api" target="_blank" rel="noreferrer">YTS</a> · TV data: <a href="https://www.tvmaze.com" target="_blank" rel="noreferrer">TVmaze</a> (<a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noreferrer">CC BY-SA</a>)</span></footer>
-    <div className="mobile-nav"><button className={view === 'discover' ? 'active' : ''} onClick={() => { changeView('discover'); window.scrollTo({top: 0, behavior: 'smooth'}); }}><Icon name="search"/>Discover</button><button className={view === 'inbox' ? 'active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox"/>Sent picks</button><button className={view === 'torrents' ? 'active' : ''} onClick={() => changeView('torrents')}><Icon name="download"/>Torrents</button><button onClick={() => { setPairError(''); setPairOpen(true); }}><Icon name="computer"/>{computer ? 'Connected' : 'Connect'}</button></div>
+    <div className="mobile-nav"><button disabled={!connected} className={view === 'discover' ? 'active' : ''} onClick={() => { changeView('discover'); window.scrollTo({top: 0, behavior: 'smooth'}); }}><Icon name="search"/>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox"/>Sent picks</button><button disabled={!connected} className={view === 'torrents' ? 'active' : ''} onClick={() => changeView('torrents')}><Icon name="download"/>Torrents</button><button onClick={() => { setPairError(''); setPairOpen(true); }}><Icon name="computer"/>{computer ? 'Connected' : 'Connect'}</button></div>
 
     {pairOpen && <Dialog onClose={() => setPairOpen(false)} label="Connect your computer"><span className="dialog-symbol"><Icon name="computer" size={32}/></span><div className="eyebrow">PHONE, MEET COMPUTER</div><h2>{computer ? 'You’re connected.' : 'A perfect pairing.'}</h2><p>Open this app on your phone using the Wi-Fi address printed by <code>npm start</code>. Keep both devices on the same network.</p>{computer && <div className="paired-note"><span className="status-dot"/> Connected to <b>{computer}</b></div>}<form onSubmit={pair}><label htmlFor="pair-code">Pairing code</label><input id="pair-code" autoComplete="off" autoCapitalize="none" spellCheck="false" value={codeInput} onChange={e => setCodeInput(e.target.value)} placeholder="Code shown in your computer’s terminal" required/><small>The code is saved for this browser session.</small>{pairError && <p className="error-text" role="alert">{pairError}</p>}<button className="primary full" disabled={pairing}>{pairing ? 'Connecting…' : 'Connect computer'}<Icon name="arrow" size={18}/></button></form>{computer && <button className="disconnect" onClick={() => { sessionStorage.removeItem('couch-code'); setCode(''); setComputer(''); setItems([]); setInbox([]); setPairOpen(false); }}>Disconnect this browser</button>}</Dialog>}
-    {selected && <Dialog wide label={selected.title} onClose={() => { if (!sending && !delugeSending) setSelected(null); }}><div className="detail-poster"><Poster item={selected}/></div><div className="detail-content"><div className="eyebrow">{selected.kind === 'tv' ? 'TELEVISION SERIES' : 'FEATURE FILM'}</div><h2>{selected.title}</h2><div className="detail-meta">{selected.year || 'Year unknown'}{selected.runtime > 0 && <> · {selected.runtime} min{selected.kind === 'tv' ? ' / episode' : ''}</>}{selected.rating > 0 && <span className="detail-rating">★ {Number(selected.rating).toFixed(1)}</span>}</div><div className="genre-list">{selected.genres?.map(g => <span key={g}>{g}</span>)}</div><p className="synopsis">{selected.summary || 'The catalog hasn’t added a synopsis for this title yet.'}</p>{selected.imdbId && <a className="imdb-link" href={`https://www.imdb.com/title/${selected.imdbId}/`} target="_blank" rel="noreferrer">View on IMDb ↗</a>}{selected.kind === 'tv' && <div className="season-picker">
+    {connected && selected && <Dialog wide label={selected.title} onClose={() => { if (!sending && !delugeSending) setSelected(null); }}><div className="detail-poster"><Poster item={selected}/></div><div className="detail-content"><div className="eyebrow">{selected.kind === 'tv' ? 'TELEVISION SERIES' : 'FEATURE FILM'}</div><h2>{selected.title}</h2><div className="detail-meta">{selected.year || 'Year unknown'}{selected.runtime > 0 && <> · {selected.runtime} min{selected.kind === 'tv' ? ' / episode' : ''}</>}{selected.rating > 0 && <span className="detail-rating">★ {Number(selected.rating).toFixed(1)}</span>}</div><div className="genre-list">{selected.genres?.map(g => <span key={g}>{g}</span>)}</div><p className="synopsis">{selected.summary || 'The catalog hasn’t added a synopsis for this title yet.'}</p>{selected.imdbId && <a className="imdb-link" href={`https://www.imdb.com/title/${selected.imdbId}/`} target="_blank" rel="noreferrer">View on IMDb ↗</a>}{selected.kind === 'tv' && <div className="season-picker">
   <label htmlFor="season-select">Choose a season</label>
   <select id="season-select" value={seasonId} disabled={seasonsLoading || sending || delugeSending} onChange={e => changeSeason(e.target.value)}>
     <option value="">All seasons</option>
