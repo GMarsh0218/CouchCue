@@ -246,6 +246,25 @@ npm test
 npm run build
 ```
 
+Browser regressions use mocked catalog and Deluge responses and do not need a
+running Python server or daemon. Install Chromium once, then run:
+
+```powershell
+npx playwright install chromium
+npm run test:ui
+```
+
+To use an already installed Microsoft Edge on Windows instead, set
+`$env:PLAYWRIGHT_CHANNEL = 'msedge'` before running `npm run test:ui`.
+The tests start an isolated Vite server on `127.0.0.1:4175`; stop anything else
+using that port first. GitHub Actions runs Python tests and production builds on
+Windows and Linux, plus the browser regressions on Linux.
+
+Sorting compares all currently loaded titles; TVmaze discovery pages are based
+on catalog IDs, so TV sorting does not rank the entire catalog. If a provider
+fails, retry the incomplete page before exploring more. Successful results from
+that page remain visible while the missing provider recovers.
+
 `PORT` changes the Python port (default 8000). `YTS_API_BASE` overrides the movie
 API base. These are computer-side environment variables. If you change the Python
 port, update the development proxy in `vite.config.js` too.

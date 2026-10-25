@@ -14,7 +14,23 @@ main > .search{margin-top:28px}
 
 
 
+/* Server folder settings and download destinations */
+.options-page { max-width: 760px; margin: 30px auto; }
+.options-page > p { line-height: 1.6; color: #777; }
+.folder-setting { margin: 24px 0; }
+.folder-setting label, .folder-browser label { display: block; margin-bottom: 8px; font-weight: 600; }
+.folder-path { display: flex; gap: 8px; margin: 10px 0 16px; }
+.folder-path input { min-width: 0; flex: 1; padding: 12px; border: 1px solid #ddd; border-radius: 8px; font: inherit; }
+.folder-path button { flex-shrink: 0; }
+.folder-current { overflow-wrap: anywhere; font-size: 13px; color: #666; }
+.folder-browser { margin-top: 24px; padding: 18px; border: 1px solid #ddd; border-radius: 12px; }
+.folder-list { display: flex; flex-direction: column; max-height: 260px; overflow: auto; gap: 4px; }
+.folder-list button { display: flex; justify-content: space-between; padding: 10px; text-align: left; overflow-wrap: anywhere; }
+.folder-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+@media (max-width: 600px) { .folder-path { flex-wrap: wrap; } .folder-path input { flex-basis: 100%; } }
+
 /* Navigation is unavailable until a computer connection is verified. */
 .header nav button:disabled,.mobile-nav button:disabled{color:#a3a59f;opacity:.55;cursor:not-allowed}
 .header nav button:disabled:after{display:none}
 .connect-empty{margin-top:28px}
+.card .handler-warning{color:#a34229}
