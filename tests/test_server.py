@@ -71,6 +71,29 @@ class PairingCodeTests(unittest.TestCase):
             http.assert_not_called()
         self.assertFalse(self.code_file.exists())
 
+    def test_invalid_port_exits_cleanly_before_binding_or_storage(self):
+        for port in ('abc', '', '0', '-1', '65536', '8000.0'):
+            with self.subTest(port=port), patch.dict(os.environ, {'PORT': port}), patch.object(server, 'ThreadingHTTPServer') as http, patch.object(server, 'init_storage') as init, patch('sys.stderr', new_callable=io.StringIO) as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    server.main([])
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn('PORT must be an integer between 1 and 65535', stderr.getvalue())
+                http.assert_not_called()
+                init.assert_not_called()
+
+    def test_legacy_database_migration_preserves_receipt_and_marks_outcome_unknown(self):
+        item = {'id': '1', 'kind': 'tv', 'title': 'Legacy'}
+        with server.database() as db:
+            db.execute('CREATE TABLE selections (id TEXT PRIMARY KEY, created TEXT, payload TEXT)')
+            db.execute('INSERT INTO selections VALUES (?,?,?)', ('legacy', '2020', json.dumps(item)))
+        server.init_storage('abc')
+        server.init_storage('abc')
+        with patch.object(server, 'on_selection') as hook:
+            result = server.receive_selection(item, 'legacy')
+        self.assertTrue(result['duplicate'])
+        self.assertEqual(result['handlerStatus'], 'unknown')
+        hook.assert_not_called()
+
     def test_environment_pairing_code_and_cli_precedence(self):
         with patch.dict(os.environ, {'PAIRING_CODE': 'Env123'}), patch.object(server, 'init_storage') as init, patch.object(server, 'ThreadingHTTPServer') as http, patch.object(server.socket, 'getaddrinfo', return_value=[]):
             http.return_value.serve_forever.side_effect = KeyboardInterrupt
@@ -122,6 +145,57 @@ class ServerTests(unittest.TestCase):
         req = Request(self.url + path, data=json.dumps(body).encode() if body is not None else None, headers=headers)
         with urlopen(req) as response:
             return json.load(response)
+
+    def test_media_folders_are_durable_and_shared(self):
+        self.assertEqual(self.call('/api/options'), {'tvFolder': '', 'moviesFolder': ''})
+        folder = str(Path(self.temp.name).resolve())
+        values = {'tvFolder': folder, 'moviesFolder': folder}
+        self.assertEqual(self.call('/api/options', values), values)
+        server.init_storage()
+        self.assertEqual(self.call('/api/options'), values)
+        with self.assertRaises(HTTPError) as error:
+            self.call('/api/options', {**values, 'moviesFolder': 'relative/path'})
+        self.assertEqual(error.exception.code, 400)
+        self.assertEqual(self.call('/api/options'), values)
+        self.assertEqual(self.call('/api/options', {'tvFolder': '', 'moviesFolder': ''}), {'tvFolder': '', 'moviesFolder': ''})
+
+    def test_pc_folder_browser_and_pairing(self):
+        child = Path(self.temp.name) / 'Shows'
+        child.mkdir()
+        (Path(self.temp.name) / 'not-a-folder.txt').touch()
+        from urllib.parse import urlencode
+        listing = self.call('/api/folders?' + urlencode({'path': self.temp.name}))
+        self.assertEqual(listing['items'], [{'name': 'Shows', 'path': str(child.resolve())}])
+        for endpoint, body in (('/api/options', None), ('/api/folders', None),
+                               ('/api/options', {'tvFolder': ''}), ('/api/deluge/move', {'torrentId': 'ab' * 20})):
+            with self.subTest(endpoint=endpoint), self.assertRaises(HTTPError) as error:
+                self.call(endpoint, body, code='wrong')
+            self.assertEqual(error.exception.code, 401)
+        for value in ('relative/path', str(child / 'missing'), str(Path(self.temp.name) / 'not-a-folder.txt')):
+            with self.subTest(value=value), self.assertRaises(HTTPError) as error:
+                self.call('/api/folders?' + urlencode({'path': value}))
+            self.assertEqual(error.exception.code, 400)
+
+    def test_move_uses_server_saved_or_custom_folder(self):
+        folder = str(Path(self.temp.name).resolve())
+        self.call('/api/options', {'moviesFolder': folder, 'tvFolder': folder})
+        with patch.object(server, 'relocate_torrent', return_value={'message': 'Move requested.'}) as move:
+            for key in ('moviesFolder', 'tvFolder', 'custom'):
+                result = self.call('/api/deluge/move', {'torrentId': 'ab' * 20, 'folder': key, 'destination': folder if key == 'custom' else 'untrusted phone value'})
+                self.assertEqual(result['message'], 'Move requested.')
+                move.assert_called_with('ab' * 20, folder)
+            for payload in ({'torrentId': '../bad', 'folder': 'moviesFolder'},
+                            {'torrentId': 'ab' * 20, 'folder': 'invalid'},
+                            {'torrentId': 'ab' * 20, 'folder': 'custom', 'destination': 'relative'}):
+                with self.assertRaises(HTTPError) as error:
+                    self.call('/api/deluge/move', payload)
+                self.assertEqual(error.exception.code, 400)
+            self.assertEqual(move.call_count, 3)
+        self.call('/api/options', {})
+        with patch.object(server, 'relocate_torrent') as move, self.assertRaises(HTTPError) as error:
+            self.call('/api/deluge/move', {'torrentId': 'ab' * 20, 'folder': 'moviesFolder'})
+        self.assertEqual(error.exception.code, 400)
+        move.assert_not_called()
 
     def test_pairing_and_cross_origin_protection(self):
         with self.assertRaises(HTTPError) as error:
@@ -183,10 +257,71 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.call('/api/inbox')['items'][0]['magnetUri'], selection['magnetUri'])
 
     def test_hook_failure_still_saves_selection(self):
-        with patch.object(server, 'on_selection', side_effect=RuntimeError('test failure')):
-            result = server.receive_selection({'id': '1', 'kind': 'tv', 'title': 'Example'}, 'b' * 32)
+        item = {'id': '1', 'kind': 'tv', 'title': 'Example'}
+        with patch.object(server, 'on_selection', side_effect=RuntimeError('test failure')) as hook:
+            result = server.receive_selection(item, 'b' * 32)
+            server.init_storage()
+            duplicate = server.receive_selection(item, 'b' * 32)
+        self.assertEqual(hook.call_count, 1)
         self.assertIn('handlerWarning', result)
-        self.assertEqual(len(self.call('/api/inbox')['items']), 1)
+        self.assertEqual(duplicate['handlerWarning'], result['handlerWarning'])
+        self.assertEqual(duplicate['handlerStatus'], 'failed')
+        inbox = self.call('/api/inbox')['items']
+        self.assertEqual(len(inbox), 1)
+        self.assertEqual(inbox[0]['handlerWarning'], result['handlerWarning'])
+
+    def test_pending_hook_is_reported_and_success_clears_pending_warning(self):
+        item = {'id': '1', 'kind': 'tv', 'title': 'Example'}
+        def hook(_):
+            duplicate = server.receive_selection(item, 'p' * 32)
+            self.assertEqual(duplicate['handlerStatus'], 'pending')
+            self.assertIn('handlerWarning', duplicate)
+            self.assertEqual(self.call('/api/inbox')['items'][0]['handlerStatus'], 'pending')
+        with patch.object(server, 'on_selection', side_effect=hook):
+            result = server.receive_selection(item, 'p' * 32)
+        self.assertEqual(result['handlerStatus'], 'succeeded')
+        self.assertNotIn('handlerWarning', result)
+        self.assertNotIn('handlerWarning', self.call('/api/inbox')['items'][0])
+
+    def test_unicode_field_limits_fit_escaped_json_requests(self):
+        prefix = 'magnet:?xt=urn:btih:' + 'ab' * 20 + '&tr=https://tracker/'
+        uri = prefix + '\U0001f3ac' * (3500 - len(prefix))
+        self.assertEqual(len(uri), 3500)
+        with patch.object(server, 'details', return_value={'title': 'Example'}), patch.object(server, 'send_magnet', return_value={'torrentId': 'ab' * 20}) as send:
+            self.assertEqual(self.call('/api/deluge', {'kind': 'tv', 'id': '1', 'magnetUri': uri})['torrentId'], 'ab' * 20)
+            send.assert_called_once()
+        folder = '\U0001f3ac' * 2048
+        with patch.object(server, 'checked_folder', side_effect=lambda value: value) as check:
+            payload = {'tvFolder': folder, 'moviesFolder': folder}
+            self.assertEqual(self.call('/api/options', payload), payload)
+            self.assertEqual(check.call_count, 2)
+            with patch.object(server, 'require_shared_filesystem'), patch.object(server, 'relocate_torrent', return_value={'message': 'Move requested.'}):
+                self.assertEqual(self.call('/api/deluge/move', {'torrentId': 'ab' * 20, 'folder': 'custom', 'destination': folder})['message'], 'Move requested.')
+
+    def test_oversized_bodies_have_explicit_413_response(self):
+        for endpoint, limit in server.POST_BODY_LIMITS.items():
+            with self.subTest(endpoint=endpoint), self.assertRaises(HTTPError) as error:
+                self.call(endpoint, {'padding': 'x' * limit})
+            self.assertEqual(error.exception.code, 413)
+            self.assertIn('too large', json.load(error.exception)['error'])
+
+    def test_move_hash_accepts_only_40_or_64_hex_characters(self):
+        with patch.object(server, 'checked_folder', return_value='fixture'), patch.object(server, 'require_shared_filesystem'), patch.object(server, 'relocate_torrent', return_value={'message': 'ok'}) as move:
+            for length in (40, 64):
+                self.call('/api/deluge/move', {'torrentId': 'a' * length, 'folder': 'custom', 'destination': 'fixture'})
+            for length in (39, 41, 48, 63, 65):
+                with self.subTest(length=length), self.assertRaises(HTTPError) as error:
+                    self.call('/api/deluge/move', {'torrentId': 'a' * length, 'folder': 'custom', 'destination': 'fixture'})
+                self.assertEqual(error.exception.code, 400)
+            self.assertEqual(move.call_count, 2)
+
+    def test_remote_move_rejected_before_local_folder_probe(self):
+        with patch.object(server, 'require_shared_filesystem', side_effect=server.DelugeError('Shared filesystem required')), patch.object(server, 'checked_folder') as check, patch.object(server, 'relocate_torrent') as move:
+            with self.assertRaises(HTTPError) as error:
+                self.call('/api/deluge/move', {'torrentId': 'ab' * 20, 'folder': 'custom', 'destination': '/remote'})
+            self.assertEqual(error.exception.code, 502)
+            check.assert_not_called()
+            move.assert_not_called()
 
     def test_deluge_uses_verified_variant_and_requires_pairing(self):
         torrent = {'hash': 'AB' * 20, 'magnetUri': 'magnet:?trusted'}
@@ -244,6 +379,22 @@ class ServerTests(unittest.TestCase):
             result = self.call('/api/search?q=example')
         self.assertEqual(result['items'][0]['title'], 'Example')
         self.assertEqual(len(result['warnings']), 1)
+        self.assertFalse(result['pageComplete'])
+
+    def test_provider_page_retry_and_completion_flag(self):
+        for movie_failure, tv_failure in ((True, False), (False, True), (True, True), (False, False)):
+            with self.subTest(movie_failure=movie_failure, tv_failure=tv_failure), patch.object(server, 'movies', side_effect=OSError('offline') if movie_failure else None, return_value=([], False)), patch.object(server, 'shows', side_effect=OSError('offline') if tv_failure else None, return_value=([], False)):
+                self.assertEqual(server.search('', 'all', 2, 'popular')['pageComplete'], not (movie_failure or tv_failure))
+
+    def test_tv_index_end_is_complete_but_other_http_failures_warn(self):
+        for code in (404, 500):
+            with self.subTest(code=code), patch.object(server, 'remote_json', side_effect=HTTPError('https://api.tvmaze.com/shows', code, 'fixture', {}, None)):
+                result = server.search('', 'tv', 1000, 'popular')
+                self.assertEqual(result['items'], [])
+                self.assertFalse(result['hasMore'])
+                self.assertEqual(result['pageComplete'], code == 404)
+        with patch.object(server, 'remote_json', side_effect=HTTPError('https://api.tvmaze.com/search/shows', 404, 'fixture', {}, None)):
+            self.assertFalse(server.search('missing', 'tv', 1, 'popular')['pageComplete'])
 
     def test_normalizes_provider_metadata(self):
         item = server.tv_item({'id': 1, 'name': 'Example', 'summary': '<p>Some <b>text</b> &amp; more.</p>'})
