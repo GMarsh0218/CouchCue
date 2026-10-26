@@ -39,7 +39,7 @@ class LocalEngine(TorrentEngine):
 class NativeTransferTests(unittest.TestCase):
     def test_local_transfer_move_restart_and_keep_files(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             source = root / 'source'
             source.mkdir()
             destination = root / 'movies'
@@ -116,7 +116,7 @@ class NativeTransferTests(unittest.TestCase):
 
     def test_abrupt_process_exit_recovers_partial_transfer(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             source = root / 'source'
             source.mkdir()
             payload = os.urandom(1024 * 1024)
@@ -171,11 +171,19 @@ os._exit(24)
                 self.assertEqual(engine.list_torrents()['total'], 1)
                 engine._call('connect', tid, ('127.0.0.1', seed.listen_port()))
                 deadline = time.monotonic() + 25
-                while not engine.list_torrents()['items'][0]['is_finished']:
+                while True:
+                    row = engine.list_torrents()['items'][0]
+                    self.assertFalse(row['error'], row['error'])
+                    if row['is_finished']:
+                        break
                     if time.monotonic() > deadline:
-                        self.fail('partial transfer did not recover after abrupt process exit')
+                        self.fail('partial transfer did not recover after abrupt process exit: ' + repr(row))
                     time.sleep(.1)
                 path = Path(engine.list_torrents()['items'][0]['download_location']) / 'partial.bin'
+                # Completion describes the native transfer state, not a disk-I/O
+                # barrier for external readers. Closing drains outstanding writes
+                # before we verify the recovered file, without retrying bad bytes.
+                engine.close()
                 self.assertEqual(path.read_bytes(), payload)
             finally:
                 if process and process.poll() is None:

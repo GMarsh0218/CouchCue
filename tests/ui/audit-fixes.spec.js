@@ -154,10 +154,28 @@ test('partial catalog pages must be retried and retain healthy provider results'
   expect(requested).toEqual([1, 2, 2]);
 });
 
-test('remote move restrictions are explained without allowing a move request', async ({ page }) => {
+test('remote devices cannot open folder moves', async ({ page }) => {
   let moves = 0;
   await start(page, url => {
-    if (url.pathname === '/api/status') return reply({ name: 'Test PC', online: true, torrentEngineReady: true, torrentEngineError: null, torrentMoveEnabled: false });
+    if (url.pathname === '/api/status') return reply({ name: 'Test PC', online: true, torrentEngineReady: true, torrentEngineError: null, torrentMoveEnabled: false, canManageFolders: false });
+    if (url.pathname === '/api/downloads') return reply({
+      items: [{ torrent_id: 'ab'.repeat(20), name: 'Test download', progress: 100, state: 'Seeding', is_finished: true }], total: 1,
+    });
+    if (url.pathname === '/api/downloads/move') { moves += 1; return reply({ message: 'Unexpected move' }); }
+  });
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Test download', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Move download', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('dialog', { name: 'Move torrent download' })).toHaveCount(0);
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
+  await expect(page.getByText('Folder locations are read-only here.', { exact: false })).toBeVisible();
+  expect(moves).toBe(0);
+});
+
+test('local devices explain unavailable moves without allowing a move request', async ({ page }) => {
+  let moves = 0;
+  await start(page, url => {
+    if (url.pathname === '/api/status') return reply({ name: 'Test PC', online: true, torrentEngineReady: true, torrentEngineError: null, torrentMoveEnabled: false, canManageFolders: true });
     if (url.pathname === '/api/downloads') return reply({
       items: [{ torrent_id: 'ab'.repeat(20), name: 'Test download', progress: 100, state: 'Seeding', is_finished: true }], total: 1,
     });

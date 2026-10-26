@@ -108,7 +108,7 @@ def fake_lt():
 class EngineTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.settings = {'downloadFolder': str(self.root / 'downloads'), 'moviesFolder': str(self.root / 'movies')}
         self.patch = patch('torrent_engine.importlib.import_module', return_value=fake_lt())
         self.patch.start()
