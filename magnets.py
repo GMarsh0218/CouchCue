@@ -43,10 +43,10 @@ def movie_torrents(movie):
 
 
 def tv_magnet(uri, display_name):
-    """Validate a supplied TV magnet and normalize its v1 info hash for Deluge.
+    """Validate a supplied TV magnet and normalize its v1 info hash for the engine.
 
     Keep tracker parameters, but use catalog metadata for the display name.
-    Deluge's duplicate/status endpoint requires a 40-character hexadecimal hash.
+    The download registry uses a 40-character hexadecimal hash.
     """
     if not isinstance(uri, str) or len(uri) > 3500 or any(ord(c) < 32 for c in uri):
         raise ValueError('Paste a valid TV magnet link (up to 3500 characters).')

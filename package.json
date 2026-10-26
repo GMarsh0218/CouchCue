@@ -3,13 +3,23 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
     "start": "node scripts/python.cjs server.py",
     "test": "node scripts/python.cjs -m unittest discover -s tests -v",
+    "test:ui": "playwright test",
     "check:yify": "node scripts/check-yify.cjs"
   },
-  "dependencies": { "react": "^19.2.0", "react-dom": "^19.2.0" },
-  "devDependencies": { "vite": "^6.4.5" }
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.64.1",
+    "vite": "^6.4.5"
+  }
 }

@@ -9,7 +9,7 @@ using System.Threading;
 using System.Windows.Forms;
 
 // Native Windows shell; the existing Python server still handles all requests.
-internal sealed class TrayApp : ApplicationContext
+internal sealed partial class TrayApp : ApplicationContext
 {
     private readonly Form window;
     private readonly TextBox code;
@@ -46,41 +46,79 @@ internal sealed class TrayApp : ApplicationContext
         if (!File.Exists(Path.Combine(root, "dist", "index.html")))
             throw new Exception("Build Couch Cue first by running Build-Tray.ps1 in the app folder.");
         window = new Form {
-            Text = "Couch Cue", ClientSize = new Size(260, 354),
+            Text = "Couch Cue", ClientSize = new Size(580, 720),
             FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false,
             MinimizeBox = false, StartPosition = FormStartPosition.CenterScreen,
             BackColor = Color.FromArgb(246, 245, 239), ShowInTaskbar = true
         };
+        var tabs = new TabControl { Dock = DockStyle.Fill };
+        var connectPage = new TabPage("Connect phone") { BackColor = window.BackColor };
+        var settingsPage = new TabPage("Settings") { BackColor = window.BackColor, AutoScroll = true };
+        tabs.TabPages.Add(connectPage);
+        tabs.TabPages.Add(settingsPage);
+        window.Controls.Add(tabs);
+        CreateSettings(settingsPage);
+        tabs.SelectedIndexChanged += delegate { if (tabs.SelectedTab == settingsPage) LoadSettings(); };
+        var connectionLayout = new TableLayoutPanel {
+            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 7,
+            Padding = new Padding(20, 16, 20, 12), BackColor = window.BackColor
+        };
+        connectionLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        foreach (int height in new[] { 42, 30, 344, 32, 26, 58 })
+            connectionLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+        connectionLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        connectPage.Controls.Add(connectionLayout);
+        connectionLayout.Controls.Add(new Label {
+            Text = "Scan with your phone to open Couch Cue", Dock = DockStyle.Fill, Margin = Padding.Empty,
+            TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Georgia", 18),
+            ForeColor = Color.FromArgb(32, 59, 45)
+        }, 0, 0);
+        var qrCard = new Panel {
+            Size = new Size(344, 344), Anchor = AnchorStyles.None,
+            Margin = Padding.Empty, BackColor = Color.White
+        };
+        qrCard.Paint += delegate(object sender, PaintEventArgs e) {
+            using (var border = new Pen(Color.FromArgb(218, 224, 210)))
+                e.Graphics.DrawRectangle(border, 0, 0, qrCard.Width - 1, qrCard.Height - 1);
+        };
         qrImage = new PictureBox {
-            Location = new Point(20, 8), Size = new Size(220, 220),
+            Location = new Point(12, 12), Size = new Size(320, 320),
             BackColor = Color.White, SizeMode = PictureBoxSizeMode.CenterImage,
             AccessibleName = "Scan to open Couch Cue on your phone"
         };
-        window.Controls.Add(qrImage);
+        qrCard.Controls.Add(qrImage);
+        connectionLayout.Controls.Add(qrCard, 0, 2);
         phoneAddress = new Label {
-            Text = "Starting...", Location = new Point(8, 231), Size = new Size(244, 18),
-            TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Segoe UI", 8),
+            Text = "Starting...", Dock = DockStyle.Fill, Margin = Padding.Empty,
+            TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Segoe UI", 9),
+            ForeColor = Color.FromArgb(112, 121, 105),
             AccessibleName = "Phone link"
         };
-        window.Controls.Add(phoneAddress);
+        connectionLayout.Controls.Add(phoneAddress, 0, 3);
+        connectionLayout.Controls.Add(new Label {
+            Text = "YOUR CONNECT CODE", Dock = DockStyle.Fill, Margin = Padding.Empty,
+            TextAlign = ContentAlignment.BottomCenter, Font = new Font("Segoe UI", 8, FontStyle.Bold),
+            ForeColor = Color.FromArgb(112, 121, 105)
+        }, 0, 4);
         code = new TextBox {
             Text = "Starting...", ReadOnly = true, BorderStyle = BorderStyle.None,
-            Location = new Point(14, 254), Size = new Size(232, 55),
+            Dock = DockStyle.Fill, Margin = new Padding(0, 4, 0, 0),
             Font = new Font("Segoe UI", 28, FontStyle.Bold), TextAlign = HorizontalAlignment.Center,
             BackColor = window.BackColor, ForeColor = Color.FromArgb(32, 59, 45),
             AccessibleName = "Connect code"
         };
-        window.Controls.Add(code);
-        window.Controls.Add(new Label {
-            Text = "CouchCue", Dock = DockStyle.Bottom, Height = 32,
-            TextAlign = ContentAlignment.MiddleCenter, Font = new Font("Segoe UI", 10),
-            BackColor = Color.FromArgb(32, 59, 45), ForeColor = Color.White
-        });
+        connectionLayout.Controls.Add(code, 0, 5);
+        connectionLayout.Controls.Add(new Label {
+            Text = "Keep your phone and PC on the same Wi-Fi.", Dock = DockStyle.Fill,
+            Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleCenter,
+            Font = new Font("Segoe UI", 9), ForeColor = Color.FromArgb(112, 121, 105)
+        }, 0, 6);
         window.FormClosing += delegate(object sender, FormClosingEventArgs e) {
             if (!quitting && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; window.Hide(); }
         };
         var menu = new ContextMenuStrip();
         menu.Items.Add("Show connect code", null, delegate { ShowCode(); });
+        menu.Items.Add("Settings", null, delegate { window.Show(); window.Activate(); tabs.SelectedTab = settingsPage; LoadSettings(); });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Quit Couch Cue", null, delegate { ExitThread(); });
         tray = new NotifyIcon { Text = "Couch Cue", Icon = CreateIcon(), ContextMenuStrip = menu, Visible = true };
@@ -90,25 +128,32 @@ internal sealed class TrayApp : ApplicationContext
         IntPtr handle = window.Handle;
         string python = Environment.GetEnvironmentVariable("COUCH_PYTHON");
         if (String.IsNullOrEmpty(python)) {
-            string bundled = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                @".cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe");
-            python = File.Exists(bundled) ? bundled : "python.exe";
+            python = Path.Combine(root, @".venv\Scripts\python.exe");
+            if (!File.Exists(python))
+                throw new Exception("Set up the Couch Cue Python runtime first: run Build-Tray.ps1 or node scripts/setup-python.cjs.");
         }
         server = new Process { StartInfo = new ProcessStartInfo {
             FileName = python, Arguments = "-u scripts/tray_server.py", WorkingDirectory = root,
             UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true
+            RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true
         }};
         string phoneHost = FindPhoneHost();
         if (phoneHost != null) server.StartInfo.EnvironmentVariables["COUCH_PHONE_HOST"] = phoneHost;
         server.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) {
             if (e.Data == null) return;
-            if (e.Data.StartsWith("Phone link: ", StringComparison.Ordinal)) {
+            if (e.Data.StartsWith("Desktop link: ", StringComparison.Ordinal)) {
+                string link = e.Data.Substring(14);
+                window.BeginInvoke((Action)delegate { desktopLink = link; if (tabs.SelectedTab == settingsPage) LoadSettings(); });
+            } else if (e.Data.StartsWith("Phone link: ", StringComparison.Ordinal)) {
                 string link = e.Data.Substring(12);
                 window.BeginInvoke((Action)delegate { phoneAddress.Text = link; qrImage.AccessibleDescription = link; });
             } else if (e.Data.StartsWith("Phone QR: ", StringComparison.Ordinal)) {
                 string bits = e.Data.Substring(10);
-                window.BeginInvoke((Action)delegate { qrImage.Image = RenderQr(bits); });
+                window.BeginInvoke((Action)delegate {
+                    var previous = qrImage.Image;
+                    qrImage.Image = RenderQr(bits, qrImage.ClientSize.Width);
+                    if (previous != null) previous.Dispose();
+                });
             } else if (e.Data.StartsWith("Phone unavailable: ", StringComparison.Ordinal)) {
                 window.BeginInvoke((Action)delegate { phoneAddress.Text = "Connect PC to Wi-Fi, then restart."; });
             }
@@ -120,6 +165,7 @@ internal sealed class TrayApp : ApplicationContext
                     code.Text = value;
                     code.Font = new Font("Segoe UI", value.Length > 12 ? 14 : 28, FontStyle.Bold);
                     tray.Text = "Couch Cue - running";
+                    if (tabs.SelectedTab == settingsPage) LoadSettings();
                 });
             }
         };
@@ -169,7 +215,18 @@ internal sealed class TrayApp : ApplicationContext
         tray.Visible = false;
         tray.Icon.Dispose();
         tray.Dispose();
-        if (!server.HasExited) { server.Kill(); server.WaitForExit(5000); }
+        if (!server.HasExited) {
+            try {
+                server.StandardInput.WriteLine("shutdown");
+                server.StandardInput.Flush();
+                server.StandardInput.Close();
+            } catch (IOException) { } catch (InvalidOperationException) { }
+            // Allow resume data and unfinished storage moves to settle before exit.
+            if (!server.WaitForExit(30000)) {
+                server.Kill();
+                server.WaitForExit(5000);
+            }
+        }
         server.Dispose();
         if (qrImage.Image != null) qrImage.Image.Dispose();
         window.Dispose();
@@ -199,12 +256,12 @@ internal sealed class TrayApp : ApplicationContext
         return null;
     }
 
-    private static Bitmap RenderQr(string bits)
+    private static Bitmap RenderQr(string bits, int availableSize)
     {
         int size = (int)Math.Sqrt(bits.Length);
         if (size * size != bits.Length || size < 21) throw new ArgumentException("Invalid QR code.");
         // Integer module sizes and a four-module quiet zone keep phone scans crisp.
-        int scale = 220 / (size + 8);
+        int scale = Math.Max(1, availableSize / (size + 8));
         var bitmap = new Bitmap((size + 8) * scale, (size + 8) * scale);
         using (var graphics = Graphics.FromImage(bitmap)) {
             graphics.Clear(Color.White);

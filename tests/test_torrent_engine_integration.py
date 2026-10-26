@@ -1,0 +1,200 @@
+"""Local-only native libtorrent test: synthetic payload, no public tracker or swarm."""
+from pathlib import Path
+import tempfile
+import subprocess
+import sys
+import json
+import os
+import time
+import unittest
+
+from torrent_engine import TorrentEngine
+try:
+    import libtorrent as lt
+except ImportError:
+    lt = None
+
+
+ISOLATED = {'enable_dht': False, 'enable_lsd': False, 'enable_upnp': False,
+            'enable_natpmp': False, 'listen_interfaces': '127.0.0.1:0',
+            'outgoing_interfaces': '127.0.0.1', 'allow_multiple_connections_per_ip': True,
+            'enable_incoming_utp': False, 'enable_outgoing_utp': False}
+
+
+class LocalEngine(TorrentEngine):
+    def _session_settings(self, settings):
+        return {**super()._session_settings(settings), **ISOLATED}
+
+    def _cmd_port(self):
+        return self.session.listen_port()
+
+    def _cmd_checkpoint(self):
+        self._checkpoint()
+
+    def _cmd_connect(self, tid, endpoint):
+        self._handles[tid].connect_peer(endpoint)
+
+
+@unittest.skipUnless(lt, 'native libtorrent runtime is not installed')
+class NativeTransferTests(unittest.TestCase):
+    def test_local_transfer_move_restart_and_keep_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / 'source'
+            source.mkdir()
+            destination = root / 'movies'
+            destination.mkdir()
+            payload = bytes(range(256)) * 2048
+            (source / 'fixture.bin').write_bytes(payload)
+            files = lt.file_storage()
+            files.add_file('fixture.bin', len(payload))
+            creator = lt.create_torrent(files, 16384, flags=lt.create_torrent.v1_only)
+            lt.set_piece_hashes(creator, str(source))
+            info = lt.torrent_info(creator.generate())
+            tid = str(info.info_hashes().v1)
+            seed = lt.session(ISOLATED)
+            params = lt.add_torrent_params()
+            params.ti = info
+            params.save_path = str(source)
+            params.flags &= ~lt.torrent_flags.paused
+            params.flags &= ~lt.torrent_flags.auto_managed
+            handle = seed.add_torrent(params)
+            engine = LocalEngine(root / 'data', {'downloadFolder': str(root / 'downloads'),
+                                  'moviesFolder': str(destination), 'seedingMode': 'unlimited'})
+            try:
+                deadline = time.monotonic() + 20
+                while not handle.status().is_seeding or not seed.listen_port():
+                    if time.monotonic() > deadline:
+                        self.fail('local seed did not become ready: ' + repr((handle.status().state, str(handle.status().errc), seed.listen_port())) + ' alerts=' + '; '.join(a.message() for a in seed.pop_alerts()))
+                    time.sleep(.05)
+                engine.start()
+                result = engine.add({'hash': tid, 'magnetUri': lt.make_magnet_uri(info)}, 'movie')
+                self.assertFalse(result['duplicate'])
+                engine._call('connect', tid, ('127.0.0.1', seed.listen_port()))
+                deadline = time.monotonic() + 40
+                while True:
+                    row = engine.list_torrents()['items'][0]
+                    if row['error']:
+                        self.fail(row['error'])
+                    if row['is_finished'] and not row['moving'] and row['download_location'] == str(destination):
+                        break
+                    if time.monotonic() > deadline:
+                        self.fail('local transfer or completion move timed out: ' + repr(row))
+                    time.sleep(.1)
+                self.assertEqual((destination / 'fixture.bin').read_bytes(), payload)
+                engine.update_settings({**engine.settings, 'seedingMode': 'ratio', 'seedRatio': .001})
+                leecher = lt.session(ISOLATED)
+                leech_params = lt.add_torrent_params()
+                leech_params.ti, leech_params.save_path = info, str(root / 'leecher')
+                leech_params.flags &= ~(lt.torrent_flags.paused | lt.torrent_flags.auto_managed)
+                leech_handle = leecher.add_torrent(leech_params)
+                leech_handle.connect_peer(('127.0.0.1', engine._call('port')))
+                deadline = time.monotonic() + 15
+                while engine.list_torrents()['items'][0]['pause_reason'] != 'ratio':
+                    if time.monotonic() > deadline:
+                        self.fail('ratio cutoff did not pause the completed torrent')
+                    time.sleep(.05)
+                leecher.remove_torrent(leech_handle)
+                del leech_handle
+                del leecher
+                engine.resume(tid)
+                self.assertEqual(engine.list_torrents()['items'][0]['pause_reason'], '')
+                engine.pause(tid)
+                engine.close()
+                engine = LocalEngine(root / 'data', engine.settings).start()
+                row = engine.list_torrents()['items'][0]
+                self.assertEqual(row['pause_reason'], 'manual')
+                self.assertEqual(row['download_location'], str(destination))
+                self.assertGreaterEqual(row['total_payload_download'], len(payload))
+                engine.remove(tid)
+                self.assertEqual((destination / 'fixture.bin').read_bytes(), payload)
+            finally:
+                engine.close()
+                seed.remove_torrent(handle)
+                del handle
+                del seed
+
+    def test_abrupt_process_exit_recovers_partial_transfer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / 'source'
+            source.mkdir()
+            payload = os.urandom(1024 * 1024)
+            (source / 'partial.bin').write_bytes(payload)
+            files = lt.file_storage()
+            files.add_file('partial.bin', len(payload))
+            creator = lt.create_torrent(files, 16384, flags=lt.create_torrent.v1_only)
+            lt.set_piece_hashes(creator, str(source))
+            info = lt.torrent_info(creator.generate())
+            tid = str(info.info_hashes().v1)
+            seed = lt.session(ISOLATED)
+            params = lt.add_torrent_params()
+            params.ti, params.save_path = info, str(source)
+            params.flags &= ~(lt.torrent_flags.paused | lt.torrent_flags.auto_managed)
+            seed_handle = seed.add_torrent(params)
+            process = None
+            engine = None
+            try:
+                deadline = time.monotonic() + 10
+                while not seed_handle.status().is_seeding or not seed.listen_port():
+                    if time.monotonic() > deadline:
+                        self.fail('partial fixture seed did not start')
+                    time.sleep(.05)
+                config = {'data': str(root / 'data'), 'folder': str(root / 'downloads'),
+                          'magnet': lt.make_magnet_uri(info), 'tid': tid, 'port': seed.listen_port()}
+                script = """
+import json, os, sys, time
+sys.path.insert(0, 'tests')
+from test_torrent_engine_integration import LocalEngine
+config=json.loads(sys.argv[1])
+engine=LocalEngine(config['data'], {'downloadFolder':config['folder'], 'downloadLimitKiB':64, 'seedingMode':'unlimited'}).start()
+engine.add({'hash':config['tid'], 'magnetUri':config['magnet']}, 'movie')
+engine._call('connect', config['tid'], ('127.0.0.1',config['port']))
+deadline=time.monotonic()+25
+while time.monotonic()<deadline:
+    row=engine.list_torrents()['items'][0]
+    if 32768 < row['total_done'] < row['total_wanted']:
+        engine.pause(config['tid'])
+        assert engine.list_torrents()['items'][0]['pause_reason']=='manual'
+        time.sleep(.2)
+        engine.resume(config['tid'])
+        engine._call('checkpoint')
+        time.sleep(.3)
+        os._exit(23)
+    time.sleep(.1)
+print('partial timeout', row, file=sys.stderr, flush=True)
+os._exit(24)
+"""
+                process = subprocess.Popen([sys.executable, '-c', script, json.dumps(config)], cwd=Path(__file__).resolve().parents[1])
+                self.assertEqual(process.wait(timeout=35), 23, 'child must crash during a partial transfer')
+                engine = LocalEngine(root / 'data', {'downloadFolder': str(root / 'downloads'), 'seedingMode': 'unlimited'}).start()
+                self.assertEqual(engine.list_torrents()['total'], 1)
+                engine._call('connect', tid, ('127.0.0.1', seed.listen_port()))
+                deadline = time.monotonic() + 25
+                while True:
+                    row = engine.list_torrents()['items'][0]
+                    self.assertFalse(row['error'], row['error'])
+                    if row['is_finished']:
+                        break
+                    if time.monotonic() > deadline:
+                        self.fail('partial transfer did not recover after abrupt process exit: ' + repr(row))
+                    time.sleep(.1)
+                path = Path(engine.list_torrents()['items'][0]['download_location']) / 'partial.bin'
+                # Completion describes the native transfer state, not a disk-I/O
+                # barrier for external readers. Closing drains outstanding writes
+                # before we verify the recovered file, without retrying bad bytes.
+                engine.close()
+                self.assertEqual(path.read_bytes(), payload)
+            finally:
+                if process and process.poll() is None:
+                    process.kill()
+                    process.wait()
+                if engine:
+                    engine.close()
+                seed.remove_torrent(seed_handle)
+                del seed_handle
+                del seed
+
+
+if __name__ == '__main__':
+    unittest.main()

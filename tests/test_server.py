@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 import server
@@ -13,6 +13,16 @@ import server
 
 class PairingCodeTests(unittest.TestCase):
     def setUp(self):
+        engine = patch.object(server, 'TorrentEngine')
+        engine.start()
+        self.addCleanup(engine.stop)
+        options = patch.object(server, 'download_options', side_effect=server.default_options)
+        options.start()
+        self.addCleanup(options.stop)
+        for target, value in (('STOPPING', False), ('ENGINE', None)):
+            state = patch.object(server, target, value)
+            state.start()
+            self.addCleanup(state.stop)
         env_patch = patch.dict(os.environ, {'PAIRING_CODE': ''})
         env_patch.start()
         self.addCleanup(env_patch.stop)
@@ -117,10 +127,53 @@ class PairingCodeTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 server.ThreadingHTTPServer(first.server_address, server.Handler)
 
+    def test_tray_stop_event_closes_listener_and_engine(self):
+        stop = threading.Event()
+        listener = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        engine = MagicMock(ready=True)
+        with patch.object(server, 'TorrentEngine', return_value=engine), \
+                patch.object(server, 'ThreadingHTTPServer', return_value=listener), \
+                patch.object(server.socket, 'getaddrinfo', return_value=[]):
+            worker = threading.Thread(target=server.main,
+                                      kwargs={'argv': [], 'on_ready': lambda _: stop.set(), 'stop_event': stop},
+                                      daemon=True)
+            worker.start()
+            worker.join(5)
+            self.assertFalse(worker.is_alive(), 'stop event should shut down HTTP and torrent engine')
+            engine.start.assert_called_once()
+            engine.close.assert_called_once()
+            self.assertEqual(listener.fileno(), -1)
+            self.assertIsNone(server.ENGINE)
+
+    def test_failed_engine_start_keeps_server_available_and_closes_it(self):
+        engine = MagicMock(ready=False, error='Missing native dependency')
+        engine.start.side_effect = server.TorrentError(engine.error)
+        with patch.object(server, 'TorrentEngine', return_value=engine), \
+                patch.object(server, 'ThreadingHTTPServer') as http, \
+                patch.object(server.socket, 'getaddrinfo', return_value=[]):
+            http.return_value.serve_forever.side_effect = KeyboardInterrupt
+            server.main([])
+            http.return_value.serve_forever.assert_called_once()
+            engine.close.assert_called_once()
+
+    def test_missing_hostname_address_does_not_prevent_startup_or_cleanup(self):
+        engine = MagicMock(ready=True)
+        with patch.object(server, 'TorrentEngine', return_value=engine), \
+                patch.object(server, 'ThreadingHTTPServer') as http, \
+                patch.object(server.socket, 'getaddrinfo', side_effect=OSError('offline')):
+            http.return_value.serve_forever.side_effect = KeyboardInterrupt
+            server.main([])
+            http.return_value.serve_forever.assert_called_once()
+            engine.close.assert_called_once()
+
 
 
 class ServerTests(unittest.TestCase):
     def setUp(self):
+        for target, value in (('STOPPING', False), ('ENGINE', None)):
+            state = patch.object(server, target, value)
+            state.start()
+            self.addCleanup(state.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.data_patch = patch.object(server, 'DATA', Path(self.temp.name))
         self.data_patch.start()
@@ -146,18 +199,75 @@ class ServerTests(unittest.TestCase):
         with urlopen(req) as response:
             return json.load(response)
 
+    def test_remote_devices_cannot_change_or_browse_folders(self):
+        original = server.download_options()
+        with patch.object(server.Handler, 'can_manage_folders', return_value=False):
+            status = self.call('/api/status')
+            self.assertFalse(status['canManageFolders'])
+            self.assertFalse(status['torrentMoveEnabled'])
+            self.assertEqual(self.call('/api/options'), original)
+            with patch.object(server, 'browse_folders') as browse, patch.object(server, 'relocate_torrent') as move:
+                for path, body in [('/api/folders', None),
+                                   ('/api/options', {'moviesFolder': self.temp.name}),
+                                   ('/api/options', {'tvFolder': ''}),
+                                   ('/api/options', {'downloadFolder': self.temp.name, 'maxDownloads': 8}),
+                                   ('/api/downloads/move', {'torrentId': 'ab' * 20, 'folder': 'moviesFolder'}),
+                                   ('/api/downloads/move', {'torrentId': 'ab' * 20, 'folder': 'custom', 'destination': self.temp.name})]:
+                    with self.subTest(path=path, body=body), self.assertRaises(HTTPError) as error:
+                        self.call(path, body)
+                    self.assertEqual(error.exception.code, 403)
+                browse.assert_not_called()
+                move.assert_not_called()
+            self.assertEqual(self.call('/api/options'), original)
+            self.assertEqual(self.call('/api/options', {'maxDownloads': 5})['maxDownloads'], 5)
+
+    def test_library_discovery_requires_pairing_and_local_peer(self):
+        result = {'items': [], 'servers': [], 'warnings': []}
+        with patch.object(server, 'discover_libraries', return_value=result) as discover:
+            with self.assertRaises(HTTPError) as error:
+                self.call('/api/media-libraries', code='wrong')
+            self.assertEqual(error.exception.code, 401)
+            with patch.object(server.Handler, 'can_manage_folders', return_value=False):
+                with self.assertRaises(HTTPError) as error:
+                    self.call('/api/media-libraries')
+                self.assertEqual(error.exception.code, 403)
+            discover.assert_not_called()
+            self.assertEqual(self.call('/api/media-libraries'), result)
+            discover.assert_called_once_with()
+
+    def test_folder_permission_uses_socket_peer(self):
+        handler = object.__new__(server.Handler)
+        for peer, allowed in [('127.0.0.1', True), ('::1', True), ('::ffff:127.0.0.1', True), ('192.168.1.10', False), ('::ffff:192.168.1.10', False)]:
+            handler.client_address = (peer, 12345)
+            with self.subTest(peer=peer):
+                self.assertEqual(handler.can_manage_folders(), allowed)
+
+    def test_remove_requires_pairing_and_valid_id_and_rejects_delete_options(self):
+        with patch.object(server, 'remove_torrent', return_value={'message': 'Files kept.'}) as remove:
+            for payload, code, status in [({'torrentId': 'ab' * 20}, 'wrong', 401),
+                    ({'torrentId': '../invalid'}, None, 400),
+                    ({'torrentId': 'a' * 41}, None, 400),
+                    ({'torrentId': 'ab' * 20, 'remove_data': True}, None, 400)]:
+                with self.subTest(payload=payload, code=code), self.assertRaises(HTTPError) as error:
+                    self.call('/api/downloads/remove', payload, code=code)
+                self.assertEqual(error.exception.code, status)
+            remove.assert_not_called()
+            for length in (40, 64):
+                self.assertEqual(self.call('/api/downloads/remove', {'torrentId': 'a' * length}), {'message': 'Files kept.'})
+                remove.assert_called_with('a' * length)
+
     def test_media_folders_are_durable_and_shared(self):
-        self.assertEqual(self.call('/api/options'), {'tvFolder': '', 'moviesFolder': ''})
+        self.assertEqual(self.call('/api/options'), server.default_options())
         folder = str(Path(self.temp.name).resolve())
-        values = {'tvFolder': folder, 'moviesFolder': folder}
-        self.assertEqual(self.call('/api/options', values), values)
+        values = {**server.default_options(), 'tvFolder': folder, 'moviesFolder': folder}
+        self.assertEqual(self.call('/api/options', {'tvFolder': folder, 'moviesFolder': folder}), values)
         server.init_storage()
         self.assertEqual(self.call('/api/options'), values)
         with self.assertRaises(HTTPError) as error:
             self.call('/api/options', {**values, 'moviesFolder': 'relative/path'})
         self.assertEqual(error.exception.code, 400)
         self.assertEqual(self.call('/api/options'), values)
-        self.assertEqual(self.call('/api/options', {'tvFolder': '', 'moviesFolder': ''}), {'tvFolder': '', 'moviesFolder': ''})
+        self.assertEqual(self.call('/api/options', {'tvFolder': '', 'moviesFolder': ''}), server.default_options())
 
     def test_pc_folder_browser_and_pairing(self):
         child = Path(self.temp.name) / 'Shows'
@@ -167,7 +277,7 @@ class ServerTests(unittest.TestCase):
         listing = self.call('/api/folders?' + urlencode({'path': self.temp.name}))
         self.assertEqual(listing['items'], [{'name': 'Shows', 'path': str(child.resolve())}])
         for endpoint, body in (('/api/options', None), ('/api/folders', None),
-                               ('/api/options', {'tvFolder': ''}), ('/api/deluge/move', {'torrentId': 'ab' * 20})):
+                               ('/api/options', {'tvFolder': ''}), ('/api/downloads/move', {'torrentId': 'ab' * 20})):
             with self.subTest(endpoint=endpoint), self.assertRaises(HTTPError) as error:
                 self.call(endpoint, body, code='wrong')
             self.assertEqual(error.exception.code, 401)
@@ -181,19 +291,19 @@ class ServerTests(unittest.TestCase):
         self.call('/api/options', {'moviesFolder': folder, 'tvFolder': folder})
         with patch.object(server, 'relocate_torrent', return_value={'message': 'Move requested.'}) as move:
             for key in ('moviesFolder', 'tvFolder', 'custom'):
-                result = self.call('/api/deluge/move', {'torrentId': 'ab' * 20, 'folder': key, 'destination': folder if key == 'custom' else 'untrusted phone value'})
+                result = self.call('/api/downloads/move', {'torrentId': 'ab' * 20, 'folder': key, 'destination': folder if key == 'custom' else 'untrusted phone value'})
                 self.assertEqual(result['message'], 'Move requested.')
                 move.assert_called_with('ab' * 20, folder)
             for payload in ({'torrentId': '../bad', 'folder': 'moviesFolder'},
                             {'torrentId': 'ab' * 20, 'folder': 'invalid'},
                             {'torrentId': 'ab' * 20, 'folder': 'custom', 'destination': 'relative'}):
                 with self.assertRaises(HTTPError) as error:
-                    self.call('/api/deluge/move', payload)
+                    self.call('/api/downloads/move', payload)
                 self.assertEqual(error.exception.code, 400)
             self.assertEqual(move.call_count, 3)
-        self.call('/api/options', {})
+        self.call('/api/options', {'moviesFolder': '', 'tvFolder': ''})
         with patch.object(server, 'relocate_torrent') as move, self.assertRaises(HTTPError) as error:
-            self.call('/api/deluge/move', {'torrentId': 'ab' * 20, 'folder': 'moviesFolder'})
+            self.call('/api/downloads/move', {'torrentId': 'ab' * 20, 'folder': 'moviesFolder'})
         self.assertEqual(error.exception.code, 400)
         move.assert_not_called()
 
@@ -206,24 +316,86 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 403)
         self.assertTrue(self.call('/api/status')['online'])
 
-    def test_deluge_list_requires_pairing_and_proxies_pagination(self):
+    def test_options_validate_atomically_and_apply_to_engine(self):
+        folder = str(Path(self.temp.name).resolve())
+        values = {**server.default_options(), 'downloadFolder': folder,
+                  'maxDownloads': 2, 'uploadLimitKiB': 128, 'seedRatio': 1.5}
+        engine = MagicMock(ready=True)
+        with patch.object(server, 'ENGINE', engine):
+            self.assertEqual(self.call('/api/options', values), values)
+            engine.update_settings.assert_called_once_with(values)
+            for change in ({'maxDownloads': 0}, {'maxDownloads': True}, {'seedRatio': float('nan')},
+                           {'downloadLimitKiB': -1}, {'downloadFolder': ''}, {'seedingMode': 'wrong'},
+                           {'unexpected': 1}, {'tvFolder': None}):
+                with self.subTest(change=change), self.assertRaises(HTTPError) as error:
+                    self.call('/api/options', change)
+                self.assertEqual(error.exception.code, 400)
+                self.assertEqual(self.call('/api/options'), values)
+            engine.update_settings.side_effect = server.TorrentError('Unable to apply settings')
+            with self.assertRaises(HTTPError):
+                self.call('/api/options', {'maxDownloads': 4})
+            self.assertEqual(self.call('/api/options'), values)
+
+    def test_pause_resume_validate_auth_and_payload(self):
+        engine = MagicMock(ready=True)
+        engine.pause.return_value = {'message': 'Paused.'}
+        engine.resume.return_value = {'message': 'Resumed.'}
+        with patch.object(server, 'ENGINE', engine):
+            for action in ('pause', 'resume'):
+                endpoint = '/api/downloads/' + action
+                for payload, code, expected in [({'torrentId': 'ab' * 20}, 'wrong', 401),
+                        ({'torrentId': '../bad'}, None, 400),
+                        ({'torrentId': 'ab' * 20, 'delete': True}, None, 400)]:
+                    with self.subTest(action=action, payload=payload), self.assertRaises(HTTPError) as error:
+                        self.call(endpoint, payload, code=code)
+                    self.assertEqual(error.exception.code, expected)
+                self.assertIn('message', self.call(endpoint, {'torrentId': 'ab' * 20}))
+                getattr(engine, action).assert_called_once_with('ab' * 20)
+
+    def test_engine_unavailable_preserves_status_options_and_inbox(self):
+        engine = MagicMock(ready=False, error='Native library is missing. Run setup.')
+        with patch.object(server, 'ENGINE', engine):
+            status = self.call('/api/status')
+            self.assertFalse(status['torrentEngineReady'])
+            self.assertFalse(status['torrentMoveEnabled'])
+            self.assertIn('Run setup', status['torrentEngineError'])
+            self.assertEqual(self.call('/api/inbox')['items'], [])
+            self.assertEqual(self.call('/api/options'), server.default_options())
+            with self.assertRaises(HTTPError) as error:
+                self.call('/api/downloads')
+            self.assertIn('Run setup', json.load(error.exception)['error'])
+
+    def test_shutdown_rejects_mutations(self):
+        with patch.object(server, 'STOPPING', True), patch.object(server, 'remove_torrent') as remove:
+            with self.assertRaises(HTTPError) as error:
+                self.call('/api/downloads/remove', {'torrentId': 'ab' * 20})
+            self.assertEqual(error.exception.code, 503)
+            remove.assert_not_called()
+
+    def test_legacy_deluge_endpoints_are_removed(self):
+        for endpoint, body in (('/api/deluge/torrents', None), ('/api/deluge', {})):
+            with self.subTest(endpoint=endpoint), self.assertRaises(HTTPError) as error:
+                self.call(endpoint, body)
+            self.assertEqual(error.exception.code, 404)
+
+    def test_download_list_requires_pairing_and_proxies_pagination(self):
         with patch.object(server, 'list_torrents', return_value={'items': [], 'total': 0}) as listing:
             with self.assertRaises(HTTPError) as error:
-                self.call('/api/deluge/torrents', code='wrong')
+                self.call('/api/downloads', code='wrong')
             self.assertEqual(error.exception.code, 401)
             listing.assert_not_called()
-            self.assertEqual(self.call('/api/deluge/torrents?offset=100')['items'], [])
+            self.assertEqual(self.call('/api/downloads?offset=100')['items'], [])
             listing.assert_called_once_with(offset=100)
             with self.assertRaises(HTTPError) as error:
-                self.call('/api/deluge/torrents?offset=-1')
+                self.call('/api/downloads?offset=-1')
             self.assertEqual(error.exception.code, 400)
 
-    def test_deluge_list_returns_actionable_connection_error(self):
-        with patch.object(server, 'list_torrents', side_effect=server.DelugeError('Could not reach TorrentAPI')):
+    def test_download_list_returns_actionable_connection_error(self):
+        with patch.object(server, 'list_torrents', side_effect=server.TorrentError('Download engine unavailable')):
             with self.assertRaises(HTTPError) as error:
-                self.call('/api/deluge/torrents')
+                self.call('/api/downloads')
             self.assertEqual(error.exception.code, 502)
-            self.assertIn('Could not reach TorrentAPI', json.load(error.exception)['error'])
+            self.assertIn('Download engine unavailable', json.load(error.exception)['error'])
 
     def test_handoff_is_durable_and_retry_does_not_repeat_hook(self):
         item = {'id': '42', 'kind': 'movie', 'title': 'Test title', 'imdbId': 'tt123'}
@@ -244,6 +416,41 @@ class ServerTests(unittest.TestCase):
                 self.call('/api/selections', {'kind': 'movie', 'id': '../test', 'requestId': 'a' * 32})
             self.assertEqual(error.exception.code, 400)
             lookup.assert_not_called()
+
+    def test_inbox_shows_latest_receipt_per_title_and_season(self):
+        movie = {'id': '42', 'kind': 'movie', 'title': 'Original movie'}
+        show = {'id': '42', 'kind': 'tv', 'title': 'TV show'}
+        with patch.object(server, 'on_selection'):
+            server.receive_selection(movie, 'old')
+            server.receive_selection(show, 'all-seasons')
+            server.receive_selection({**show, 'season': {'id': '12', 'number': 1}}, 'season-one-old')
+            server.receive_selection({**show, 'season': {'id': '13', 'number': 2}}, 'season-two')
+            server.receive_selection({**show, 'season': {'id': '12', 'number': 1}}, 'season-one-new')
+        with patch.object(server, 'on_selection', side_effect=RuntimeError('test failure')):
+            server.receive_selection({**movie, 'title': 'Updated movie'}, 'new')
+        items = self.call('/api/inbox')['items']
+        self.assertEqual([item['receiptId'] for item in items],
+                         ['new', 'season-one-new', 'season-two', 'all-seasons'])
+        self.assertEqual(items[0]['title'], 'Updated movie')
+        self.assertEqual(items[0]['handlerStatus'], 'failed')
+        self.assertIn('handlerWarning', items[0])
+        with server.database() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM selections').fetchone()[0], 6)
+
+    def test_inbox_applies_limit_after_removing_existing_duplicates(self):
+        with server.database() as db:
+            for index in range(55):
+                item = {'id': str(index), 'kind': 'movie', 'title': f'Movie {index}'}
+                db.execute('INSERT INTO selections (id,created,payload) VALUES (?,?,?)',
+                           (f'unique-{index}', f'2026-01-01T00:00:{index:02d}', json.dumps(item)))
+            for index in range(60):
+                db.execute('INSERT INTO selections (id,created,payload) VALUES (?,?,?)',
+                           (f'duplicate-{index}', '2026-02-01', json.dumps(item)))
+        items = self.call('/api/inbox')['items']
+        self.assertEqual(len(items), 50)
+        self.assertEqual(items[0]['receiptId'], 'duplicate-59')
+        self.assertEqual(len({item['id'] for item in items}), 50)
+        self.assertEqual(items[-1]['id'], '5')
 
     def test_movie_handoff_contains_assembled_magnets(self):
         movie = {'id': 42, 'title': 'Example & Co', 'year': 2024,
@@ -288,15 +495,15 @@ class ServerTests(unittest.TestCase):
         uri = prefix + '\U0001f3ac' * (3500 - len(prefix))
         self.assertEqual(len(uri), 3500)
         with patch.object(server, 'details', return_value={'title': 'Example'}), patch.object(server, 'send_magnet', return_value={'torrentId': 'ab' * 20}) as send:
-            self.assertEqual(self.call('/api/deluge', {'kind': 'tv', 'id': '1', 'magnetUri': uri})['torrentId'], 'ab' * 20)
+            self.assertEqual(self.call('/api/downloads', {'kind': 'tv', 'id': '1', 'magnetUri': uri})['torrentId'], 'ab' * 20)
             send.assert_called_once()
         folder = '\U0001f3ac' * 2048
         with patch.object(server, 'checked_folder', side_effect=lambda value: value) as check:
             payload = {'tvFolder': folder, 'moviesFolder': folder}
-            self.assertEqual(self.call('/api/options', payload), payload)
+            self.assertEqual(self.call('/api/options', payload), {**server.default_options(), **payload})
             self.assertEqual(check.call_count, 2)
-            with patch.object(server, 'require_shared_filesystem'), patch.object(server, 'relocate_torrent', return_value={'message': 'Move requested.'}):
-                self.assertEqual(self.call('/api/deluge/move', {'torrentId': 'ab' * 20, 'folder': 'custom', 'destination': folder})['message'], 'Move requested.')
+            with patch.object(server, 'relocate_torrent', return_value={'message': 'Move requested.'}):
+                self.assertEqual(self.call('/api/downloads/move', {'torrentId': 'ab' * 20, 'folder': 'custom', 'destination': folder})['message'], 'Move requested.')
 
     def test_oversized_bodies_have_explicit_413_response(self):
         for endpoint, limit in server.POST_BODY_LIMITS.items():
@@ -306,73 +513,65 @@ class ServerTests(unittest.TestCase):
             self.assertIn('too large', json.load(error.exception)['error'])
 
     def test_move_hash_accepts_only_40_or_64_hex_characters(self):
-        with patch.object(server, 'checked_folder', return_value='fixture'), patch.object(server, 'require_shared_filesystem'), patch.object(server, 'relocate_torrent', return_value={'message': 'ok'}) as move:
+        with patch.object(server, 'checked_folder', return_value='fixture'), patch.object(server, 'relocate_torrent', return_value={'message': 'ok'}) as move:
             for length in (40, 64):
-                self.call('/api/deluge/move', {'torrentId': 'a' * length, 'folder': 'custom', 'destination': 'fixture'})
+                self.call('/api/downloads/move', {'torrentId': 'a' * length, 'folder': 'custom', 'destination': 'fixture'})
             for length in (39, 41, 48, 63, 65):
                 with self.subTest(length=length), self.assertRaises(HTTPError) as error:
-                    self.call('/api/deluge/move', {'torrentId': 'a' * length, 'folder': 'custom', 'destination': 'fixture'})
+                    self.call('/api/downloads/move', {'torrentId': 'a' * length, 'folder': 'custom', 'destination': 'fixture'})
                 self.assertEqual(error.exception.code, 400)
             self.assertEqual(move.call_count, 2)
 
-    def test_remote_move_rejected_before_local_folder_probe(self):
-        with patch.object(server, 'require_shared_filesystem', side_effect=server.DelugeError('Shared filesystem required')), patch.object(server, 'checked_folder') as check, patch.object(server, 'relocate_torrent') as move:
-            with self.assertRaises(HTTPError) as error:
-                self.call('/api/deluge/move', {'torrentId': 'ab' * 20, 'folder': 'custom', 'destination': '/remote'})
-            self.assertEqual(error.exception.code, 502)
-            check.assert_not_called()
-            move.assert_not_called()
-
-    def test_deluge_uses_verified_variant_and_requires_pairing(self):
+    def test_download_uses_verified_variant_and_requires_pairing(self):
         torrent = {'hash': 'AB' * 20, 'magnetUri': 'magnet:?trusted'}
         payload = {'kind': 'movie', 'id': '42', 'hash': 'ab' * 20, 'magnetUri': 'magnet:?untrusted'}
         with patch.object(server, 'details', return_value={'torrents': [torrent]}), patch.object(server, 'send_magnet', return_value={'torrentId': 'ab' * 20}) as send:
             self.assertEqual(self.call('/api/torrents?movieId=42')['items'], [torrent])
-            self.assertEqual(self.call('/api/deluge', payload)['torrentId'], 'ab' * 20)
-            send.assert_called_once_with(torrent)
+            self.assertEqual(self.call('/api/downloads', payload)['torrentId'], 'ab' * 20)
+            send.assert_called_once_with(torrent, 'movie')
             for bad in [{**payload, 'hash': 'cd' * 20}, {**payload, 'kind': 'tv'}, {**payload, 'id': '../1'}]:
                 with self.assertRaises(HTTPError) as error:
-                    self.call('/api/deluge', bad)
+                    self.call('/api/downloads', bad)
                 self.assertEqual(error.exception.code, 400)
             with self.assertRaises(HTTPError) as error:
-                self.call('/api/deluge', payload, code='wrong')
+                self.call('/api/downloads', payload, code='wrong')
             self.assertEqual(error.exception.code, 401)
             self.assertEqual(send.call_count, 1)
 
-    def test_deluge_failure_is_actionable(self):
+    def test_download_failure_is_actionable(self):
         torrent = {'hash': 'AB' * 20, 'magnetUri': 'magnet:?trusted'}
-        with patch.object(server, 'details', return_value={'torrents': [torrent]}), patch.object(server, 'send_magnet', side_effect=server.DelugeError('Deluge login failed.')):
+        with patch.object(server, 'details', return_value={'torrents': [torrent]}), patch.object(server, 'send_magnet', side_effect=server.TorrentError('Download engine failed.')):
             with self.assertRaises(HTTPError) as error:
-                self.call('/api/deluge', {'kind': 'movie', 'id': '42', 'hash': 'ab' * 20})
+                self.call('/api/downloads', {'kind': 'movie', 'id': '42', 'hash': 'ab' * 20})
             self.assertEqual(error.exception.code, 502)
-            self.assertEqual(json.load(error.exception)['error'], 'Deluge login failed.')
+            self.assertEqual(json.load(error.exception)['error'], 'Download engine failed.')
 
-    def test_tv_series_and_season_are_actually_sent_to_deluge(self):
+    def test_tv_series_and_season_are_actually_sent_to_engine(self):
         payload = {'kind': 'tv', 'id': '42', 'magnetUri': 'magnet:?xt=urn:btih:' + 'ab' * 20}
         with patch.object(server, 'details', return_value={'title': 'Example'}), patch.object(server, 'show_seasons', return_value=[{'id': '12', 'number': 2}]), patch.object(server, 'send_magnet', return_value={'torrentId': 'ab' * 20, 'duplicate': False}) as send:
-            self.assertEqual(self.call('/api/deluge', payload)['torrentId'], 'ab' * 20)
+            self.assertEqual(self.call('/api/downloads', payload)['torrentId'], 'ab' * 20)
             self.assertEqual(send.call_args.args[0]['hash'], 'AB' * 20)
-            self.assertEqual(self.call('/api/deluge', {**payload, 'seasonId': '12'})['duplicate'], False)
+            self.assertEqual(self.call('/api/downloads', {**payload, 'seasonId': '12'})['duplicate'], False)
             self.assertIn('Season+2', send.call_args.args[0]['magnetUri'])
             self.assertEqual(send.call_count, 2)
             for bad in ({**payload, 'seasonId': '999'}, {**payload, 'magnetUri': 'https://example.com'}, {**payload, 'magnetUri': ''}):
                 with self.assertRaises(HTTPError) as error:
-                    self.call('/api/deluge', bad)
+                    self.call('/api/downloads', bad)
                 self.assertEqual(error.exception.code, 400)
             with self.assertRaises(HTTPError) as error:
-                self.call('/api/deluge', payload, code='wrong')
+                self.call('/api/downloads', payload, code='wrong')
             self.assertEqual(error.exception.code, 401)
             self.assertEqual(send.call_count, 2)
 
-    def test_tv_deluge_failure_and_duplicate_are_reported(self):
+    def test_tv_download_failure_and_duplicate_are_reported(self):
         payload = {'kind': 'tv', 'id': '42', 'magnetUri': 'magnet:?xt=urn:btih:' + 'ab' * 20}
-        with patch.object(server, 'details', return_value={'title': 'Example'}), patch.object(server, 'send_magnet', side_effect=server.DelugeError('Could not reach TorrentAPI')):
+        with patch.object(server, 'details', return_value={'title': 'Example'}), patch.object(server, 'send_magnet', side_effect=server.TorrentError('Download engine unavailable')):
             with self.assertRaises(HTTPError) as error:
-                self.call('/api/deluge', payload)
+                self.call('/api/downloads', payload)
             self.assertEqual(error.exception.code, 502)
-            self.assertEqual(json.load(error.exception)['error'], 'Could not reach TorrentAPI')
+            self.assertEqual(json.load(error.exception)['error'], 'Download engine unavailable')
         with patch.object(server, 'details', return_value={'title': 'Example'}), patch.object(server, 'send_magnet', return_value={'torrentId': 'ab' * 20, 'duplicate': True}):
-            self.assertTrue(self.call('/api/deluge', payload)['duplicate'])
+            self.assertTrue(self.call('/api/downloads', payload)['duplicate'])
 
     def test_partial_provider_failure_preserves_results(self):
         with patch.object(server, 'movies', side_effect=OSError('offline')), patch.object(server, 'shows', return_value=([{'id': '1', 'kind': 'tv', 'title': 'Example'}], False)):

@@ -5,8 +5,10 @@ from contextlib import contextmanager
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import mimetypes
+import math
 import os
 from pathlib import Path
 import re
@@ -22,9 +24,9 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from on_selection import on_selection
 from magnets import movie_torrents, tv_magnet
-from deluge_client import (configured as deluge_configured, send_magnet, list_torrents,
-                           relocate_torrent, shared_filesystem, require_shared_filesystem, DelugeError)
+from torrent_engine import TorrentEngine, TorrentError
 from env_config import load_env
+from media_libraries import discover_libraries
 
 ROOT = Path(__file__).resolve().parent
 load_env(ROOT / '.env')
@@ -36,9 +38,14 @@ CACHE_LOCK = threading.Lock()
 FAILURES = {}
 DB_LOCK = threading.Lock()
 PAIRING_CODE = ''
+ENGINE = None
+STOPPING = False
+OPTIONS_LOCK = threading.Lock()
 # Allow validated Unicode fields even when JSON uses surrogate-pair escapes.
-POST_BODY_LIMITS = {'/api/selections': 4096, '/api/deluge': 48 * 1024,
-                    '/api/options': 64 * 1024, '/api/deluge/move': 32 * 1024}
+POST_BODY_LIMITS = {'/api/selections': 4096, '/api/downloads': 48 * 1024,
+                    '/api/options': 96 * 1024, '/api/downloads/move': 32 * 1024,
+                    '/api/downloads/remove': 4096, '/api/downloads/pause': 4096,
+                    '/api/downloads/resume': 4096}
 
 
 class ThreadingHTTPServer(HTTPServer):
@@ -91,9 +98,25 @@ def init_storage(pairing_code=None):
 
 
 def media_folders():
+    options = download_options()
+    return {key: options[key] for key in ('tvFolder', 'moviesFolder')}
+
+
+def default_options():
+    return {'tvFolder': '', 'moviesFolder': '',
+            'downloadFolder': str(Path.home() / 'Downloads' / 'CouchCue'),
+            'downloadLimitKiB': 0, 'uploadLimitKiB': 0, 'maxDownloads': 3,
+            'seedingMode': 'ratio', 'seedRatio': 1.0}
+
+
+def download_options():
     with database() as db:
         rows = dict(db.execute('SELECT key,value FROM settings'))
-    return {key: rows.get(key, '') for key in ('tvFolder', 'moviesFolder')}
+    result = default_options()
+    for key in result:
+        if key in rows:
+            result[key] = json.loads(rows[key]) if key in ('downloadLimitKiB', 'uploadLimitKiB', 'maxDownloads', 'seedRatio') else rows[key]
+    return result
 
 
 def checked_folder(value):
@@ -105,12 +128,64 @@ def checked_folder(value):
     return str(path.resolve())
 
 
-def save_media_folders(payload):
-    values = {key: checked_folder(payload[key]) if payload.get(key) else ''
-              for key in ('tvFolder', 'moviesFolder')}
-    with DB_LOCK, database() as db:
-        db.executemany('INSERT OR REPLACE INTO settings VALUES (?,?)', values.items())
-    return values
+def save_options(payload):
+    if set(payload) - set(default_options()):
+        raise ValueError('Unknown download setting.')
+    with OPTIONS_LOCK:
+        previous = download_options()
+        values = {**previous, **payload}
+        for key in ('tvFolder', 'moviesFolder', 'downloadFolder'):
+            if key in payload:
+                if key != 'downloadFolder' and payload[key] == '':
+                    values[key] = ''
+                else:
+                    values[key] = checked_folder(payload[key])
+        for key in ('downloadLimitKiB', 'uploadLimitKiB', 'maxDownloads'):
+            minimum, maximum = (1, 100) if key == 'maxDownloads' else (0, 2097151)
+            if type(values[key]) is not int or not minimum <= values[key] <= maximum:
+                raise ValueError(f'{key} must be a whole number between {minimum} and {maximum}.')
+        if values['seedingMode'] not in ('ratio', 'unlimited', 'stop'):
+            raise ValueError('Choose a valid seeding mode.')
+        ratio = values['seedRatio']
+        if type(ratio) not in (int, float) or not math.isfinite(ratio) or not 0 < ratio <= 1000:
+            raise ValueError('Seed ratio must be greater than zero and no more than 1000.')
+        encoded = {key: str(value) for key, value in values.items()}
+        applied = False
+        try:
+            with DB_LOCK, database() as db:
+                db.executemany('INSERT OR REPLACE INTO settings VALUES (?,?)', encoded.items())
+                if ENGINE is not None and ENGINE.ready:
+                    ENGINE.update_settings(values)
+                    applied = True
+        except Exception:
+            if applied:
+                ENGINE.update_settings(previous)
+            raise
+        return values
+
+
+def require_engine():
+    if STOPPING:
+        raise TorrentError('Couch Cue is shutting down. Reopen it to manage downloads.')
+    if ENGINE is None or not ENGINE.ready:
+        raise TorrentError(getattr(ENGINE, 'error', '') or 'The download engine is unavailable. Restart Couch Cue or run setup.')
+    return ENGINE
+
+
+def send_magnet(torrent, kind):
+    return require_engine().add(torrent, kind)
+
+
+def list_torrents(offset=0):
+    return require_engine().list_torrents(offset=offset)
+
+
+def relocate_torrent(torrent_id, destination):
+    return require_engine().relocate(torrent_id, destination)
+
+
+def remove_torrent(torrent_id):
+    return require_engine().remove(torrent_id)
 
 
 def browse_folders(value):
@@ -260,6 +335,24 @@ def handler_outcome(status, warning):
     return result
 
 
+def inbox_items():
+    """Show the latest receipt per title/season, including existing duplicates."""
+    items, seen = [], set()
+    with database() as db:
+        rows = db.execute('SELECT id,created,payload,handler_status,handler_warning FROM selections ORDER BY created DESC, rowid DESC')
+        for receipt_id, created, payload, status, warning in rows:
+            item = json.loads(payload)
+            key = (item['kind'], str(item['id']), str((item.get('season') or {}).get('id') or ''))
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append({**item, 'receiptId': receipt_id, 'receivedAt': created,
+                          **handler_outcome(status, warning)})
+            if len(items) == 50:
+                break
+    return items
+
+
 def receive_selection(item, request_id):
     """Persist once per request ID. Hooks run after durable receipt, not on retries."""
     now = datetime.now(timezone.utc).isoformat()
@@ -284,6 +377,17 @@ def receive_selection(item, request_id):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def can_manage_folders(self):
+        # Trust the socket peer, never Host, user-agent, or forwarded headers.
+        address = ipaddress.ip_address(self.client_address[0])
+        return address.is_loopback or bool(getattr(address, 'ipv4_mapped', None) and address.ipv4_mapped.is_loopback)
+
+    def require_local_folders(self):
+        if self.can_manage_folders():
+            return True
+        self.json_response(403, {'error': 'Change folder locations in Settings on the computer running Couch Cue.'})
+        return False
+
     def json_response(self, status, value):
         body = json.dumps(value).encode()
         self.send_response(status)
@@ -326,18 +430,26 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if parsed.path == '/api/status':
                     return self.json_response(200, {'name': socket.gethostname(), 'online': True,
-                                                   'delugeConfigured': deluge_configured(),
-                                                   'torrentMoveEnabled': deluge_configured() and shared_filesystem()})
+                                                   'torrentEngineReady': ENGINE is not None and ENGINE.ready,
+                                                   'torrentEngineError': getattr(ENGINE, 'error', '') or '',
+                                                   'canManageFolders': self.can_manage_folders(),
+                                                   'torrentMoveEnabled': self.can_manage_folders() and ENGINE is not None and ENGINE.ready})
                 if parsed.path == '/api/options':
-                    return self.json_response(200, media_folders())
+                    return self.json_response(200, download_options())
+                if parsed.path == '/api/media-libraries':
+                    if not self.require_local_folders():
+                        return
+                    return self.json_response(200, discover_libraries())
                 if parsed.path == '/api/folders':
+                    if not self.require_local_folders():
+                        return
                     return self.json_response(200, browse_folders(args.get('path', [''])[0]))
                 if parsed.path == '/api/torrents':
                     item_id = args.get('movieId', [''])[0]
                     if not re.fullmatch(r'[0-9]{1,12}', item_id):
                         raise ValueError('Invalid movie ID')
                     return self.json_response(200, {'items': details('movie', item_id)['torrents']})
-                if parsed.path == '/api/deluge/torrents':
+                if parsed.path == '/api/downloads':
                     offset = int(args.get('offset', ['0'])[0])
                     if not 0 <= offset <= 1000000:
                         raise ValueError('Invalid torrent offset')
@@ -356,11 +468,9 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('Invalid page')
                     return self.json_response(200, search(args.get('q', [''])[0][:200], kind, page, args.get('sort', ['popular'])[0]))
                 if parsed.path == '/api/inbox':
-                    with database() as db:
-                        rows = db.execute('SELECT id,created,payload,handler_status,handler_warning FROM selections ORDER BY created DESC LIMIT 50').fetchall()
-                    return self.json_response(200, {'items': [{**json.loads(r[2]), 'receiptId': r[0], 'receivedAt': r[1], **handler_outcome(r[3], r[4])} for r in rows]})
+                    return self.json_response(200, {'items': inbox_items()})
                 return self.json_response(404, {'error': 'Endpoint not found'})
-            except DelugeError as error:
+            except TorrentError as error:
                 return self.json_response(502, {'error': str(error)})
             except ValueError as error:
                 return self.json_response(400, {'error': str(error)})
@@ -385,10 +495,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
-        if path not in ('/api/selections', '/api/deluge', '/api/options', '/api/deluge/move'):
+        if path not in POST_BODY_LIMITS:
             return self.json_response(404, {'error': 'Endpoint not found'})
         if not self.authorized():
             return
+        if STOPPING:
+            return self.json_response(503, {'error': 'Couch Cue is shutting down.'})
         try:
             length = int(self.headers.get('Content-Length', '0'))
             if length > POST_BODY_LIMITS[path]:
@@ -399,24 +511,41 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ValueError('Expected an object')
             if path == '/api/options':
-                return self.json_response(200, save_media_folders(payload))
-            if path == '/api/deluge/move':
+                if set(payload) & {'tvFolder', 'moviesFolder', 'downloadFolder'} and not self.require_local_folders():
+                    return
+                return self.json_response(200, save_options(payload))
+            if path in ('/api/downloads/pause', '/api/downloads/resume'):
+                torrent_id = payload.get('torrentId')
+                if set(payload) != {'torrentId'} or not isinstance(torrent_id, str) or not re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', torrent_id):
+                    raise ValueError('Select a valid torrent; only torrentId is accepted.')
+                engine = require_engine()
+                action = engine.pause if path.endswith('/pause') else engine.resume
+                return self.json_response(200, action(torrent_id))
+            if path == '/api/downloads/remove':
+                torrent_id = payload.get('torrentId')
+                if not isinstance(torrent_id, str) or not re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', torrent_id):
+                    raise ValueError('Select a valid torrent.')
+                if set(payload) != {'torrentId'}:
+                    raise ValueError('Only torrentId is accepted. Downloaded files are always kept.')
+                return self.json_response(200, remove_torrent(torrent_id))
+            if path == '/api/downloads/move':
+                if not self.require_local_folders():
+                    return
                 torrent_id = payload.get('torrentId')
                 if not isinstance(torrent_id, str) or not re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', torrent_id):
                     raise ValueError('Select a valid torrent.')
                 key = payload.get('folder')
                 if key not in ('tvFolder', 'moviesFolder', 'custom'):
                     raise ValueError('Select a destination folder.')
-                require_shared_filesystem()
                 destination = checked_folder(payload.get('destination') if key == 'custom' else media_folders()[key])
                 return self.json_response(200, relocate_torrent(torrent_id, destination))
             kind = payload.get('kind')
             item_id = str(payload.get('id', ''))
             request_id = str(payload.get('requestId', ''))
-            if path == '/api/deluge':
+            if path == '/api/downloads':
                 torrent_hash = payload.get('hash')
                 if kind not in ('movie', 'tv') or not re.fullmatch(r'[0-9]{1,12}', item_id):
-                    raise ValueError('Select a movie or TV show to send to Deluge')
+                    raise ValueError('Select a movie or TV show to download')
                 if kind == 'tv':
                     # A show/season is metadata, not a torrent. Require an actual
                     # magnet and verify the season against the selected show.
@@ -432,14 +561,14 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError('This season does not belong to the selected show')
                         name += f" - Season {season['number']}"
                     torrent = tv_magnet(payload.get('magnetUri'), name)
-                    return self.json_response(200, send_magnet(torrent))
+                    return self.json_response(200, send_magnet(torrent, kind))
                 if not isinstance(torrent_hash, str) or not re.fullmatch(r'[0-9a-fA-F]{40}', torrent_hash):
                     raise ValueError('Select a valid torrent variant')
                 item = details('movie', item_id)
                 torrent = next((t for t in item['torrents'] if t['hash'].upper() == torrent_hash.upper()), None)
                 if torrent is None:
                     raise ValueError('This torrent is no longer listed for the selected movie. Reopen the movie and try again.')
-                return self.json_response(200, send_magnet(torrent))
+                return self.json_response(200, send_magnet(torrent, kind))
             if kind not in ('movie', 'tv') or not re.fullmatch(r'[0-9]{1,12}', item_id):
                 raise ValueError('Invalid title')
             if not re.fullmatch(r'[a-zA-Z0-9-]{16,80}', request_id):
@@ -455,16 +584,18 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('This season does not belong to the selected show')
                 item = {**item, 'season': season}
             self.json_response(200, receive_selection(item, request_id))
-        except DelugeError as error:
+        except TorrentError as error:
             self.json_response(502, {'error': str(error)})
         except (ValueError, TypeError) as error:
             self.json_response(400, {'error': str(error)})
         except Exception as error:
             print(f'Handoff error: {error}', flush=True)
-            self.json_response(502, {'error': 'Could not verify this title or reach Deluge. Please retry.' if path == '/api/deluge' else 'Could not save settings or complete this request. Please retry.'})
+            self.json_response(502, {'error': 'Could not verify this title or start the download. Please retry.' if path == '/api/downloads' else 'Could not save settings or complete this request. Please retry.'})
 
 
-def main(argv=None, on_ready=None):
+def main(argv=None, on_ready=None, stop_event=None):
+    global ENGINE, STOPPING
+    STOPPING = False
     parser = argparse.ArgumentParser(description='Start Couch Cue on your local network.')
     parser.add_argument('--pairing-code', help='Save a custom pairing code containing one or more letters or numbers.')
     args = parser.parse_args(argv)
@@ -489,20 +620,41 @@ def main(argv=None, on_ready=None):
     except (ValueError, OSError) as error:
         server.server_close()
         parser.error(str(error))
-    print(f'\nCouch Cue is ready: http://localhost:{port}', flush=True)
-    print('Deluge: ' + ('enabled' if deluge_configured() else 'not configured; set TORRENT_API_TOKEN in .env'), flush=True)
-    for ip in sorted({r[4][0] for r in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}):
-        if not ip.startswith('127.'):
-            print(f'Phone on the same Wi-Fi: http://{ip}:{port}', flush=True)
-    print(f'Pairing code: {PAIRING_CODE}\nSelections are saved in data/inbox.sqlite3. Ctrl+C stops the server.\n', flush=True)
     try:
+        ENGINE = TorrentEngine(DATA, download_options())
+        ENGINE.start()
+    except Exception as error:
+        # A missing native dependency must not take the catalog or inbox offline.
+        print(f'Download engine unavailable: {error}', flush=True)
+    try:
+        print(f'\nCouch Cue is ready: http://localhost:{port}', flush=True)
+        print('Downloads: ' + ('ready' if ENGINE is not None and ENGINE.ready else 'unavailable; check setup'), flush=True)
+        try:
+            addresses = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        except OSError:
+            addresses = []
+        for ip in sorted({r[4][0] for r in addresses}):
+            if not ip.startswith('127.'):
+                print(f'Phone on the same Wi-Fi: http://{ip}:{port}', flush=True)
+        print(f'Pairing code: {PAIRING_CODE}\nSelections are saved in data/inbox.sqlite3. Ctrl+C stops the server.\n', flush=True)
         if on_ready is not None:
             on_ready(port)
+        if stop_event is not None:
+            def watch_shutdown():
+                global STOPPING
+                stop_event.wait()
+                STOPPING = True
+                server.shutdown()
+            threading.Thread(target=watch_shutdown, daemon=True).start()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        STOPPING = True
         server.server_close()
+        if ENGINE is not None:
+            ENGINE.close()
+            ENGINE = None
 
 
 if __name__ == '__main__':

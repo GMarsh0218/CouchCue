@@ -1,0 +1,338 @@
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import threading
+import time
+import types
+import unittest
+from unittest.mock import patch
+
+from torrent_engine import TorrentEngine, TorrentError
+
+
+HASH = 'a' * 40
+MAGNET = 'magnet:?xt=urn:btih:' + HASH
+
+
+class Hashes:
+    v1 = HASH
+    def has_v1(self):
+        return True
+
+
+class Handle:
+    def __init__(self, session, params):
+        self.session = session
+        self.path = params.save_path
+        self.flags = params.flags
+        self.finished = False
+        self.down = getattr(params, 'total_downloaded', 0)
+        self.up = getattr(params, 'total_uploaded', 0)
+        self.calls = []
+
+    def status(self):
+        self.calls.append(threading.get_ident())
+        return types.SimpleNamespace(all_time_download=self.down, all_time_upload=self.up,
+            total_wanted=100, total_wanted_done=100 if self.finished else self.down,
+            is_finished=self.finished, progress=1 if self.finished else .25,
+            flags=self.flags, has_metadata=True, name='example', download_payload_rate=10,
+            upload_payload_rate=2, num_peers=1, num_seeds=1)
+
+    def unset_flags(self, flag):
+        self.flags &= ~flag
+
+    def set_flags(self, flag):
+        self.flags |= flag
+
+    def pause(self):
+        self.flags |= 2
+
+    def resume(self):
+        self.flags &= ~2
+
+    def save_resume_data(self, flags):
+        params = types.SimpleNamespace(total_downloaded=self.down, total_uploaded=self.up)
+        self.session.alerts.append(type('save_resume_data_alert', (), {'handle': self, 'params': params})())
+
+    def torrent_file(self):
+        return types.SimpleNamespace(files=lambda: types.SimpleNamespace(num_files=lambda: 1, file_path=lambda index: 'example.dat'))
+
+    def move_storage(self, destination, flags):
+        self.path = destination
+        self.session.alerts.append(type('storage_moved_alert', (), {'handle': self, 'storage_path': lambda alert: destination})())
+
+
+class Session:
+    def __init__(self, settings):
+        self.settings = settings
+        self.handles = []
+        self.alerts = []
+        self.removed = []
+
+    def add_torrent(self, params):
+        handle = Handle(self, params)
+        self.handles.append(handle)
+        return handle
+
+    def pop_alerts(self):
+        alerts, self.alerts = self.alerts, []
+        return alerts
+
+    def remove_torrent(self, handle):
+        self.removed.append(handle)
+
+    def apply_settings(self, settings):
+        self.settings.update(settings)
+
+    def pause(self):
+        pass
+
+
+def fake_lt():
+    def parse(magnet):
+        if magnet != MAGNET:
+            raise ValueError('invalid magnet')
+        return types.SimpleNamespace(info_hashes=Hashes(), flags=0)
+    def read(blob):
+        data = json.loads(blob)
+        return types.SimpleNamespace(flags=0, **data)
+    return types.SimpleNamespace(session=Session, parse_magnet_uri=parse,
+        torrent_flags=types.SimpleNamespace(auto_managed=1, paused=2),
+        save_resume_flags_t=types.SimpleNamespace(save_info_dict=1),
+        move_flags_t=types.SimpleNamespace(fail_if_exist=1), read_resume_data=read,
+        write_resume_data_buf=lambda params: json.dumps(vars(params)).encode())
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name).resolve()
+        self.settings = {'downloadFolder': str(self.root / 'downloads'), 'moviesFolder': str(self.root / 'movies')}
+        self.patch = patch('torrent_engine.importlib.import_module', return_value=fake_lt())
+        self.patch.start()
+        self.engines = []
+
+    def tearDown(self):
+        for engine in reversed(self.engines):
+            engine.close()
+        self.patch.stop()
+        self.temp.cleanup()
+
+    def engine(self):
+        engine = TorrentEngine(self.root / 'data', self.settings)
+        self.engines.append(engine)
+        engine.start()
+        return engine
+
+    def add(self, engine):
+        return engine.add({'hash': HASH, 'magnetUri': MAGNET}, 'movie')
+
+    def wait_for(self, predicate):
+        deadline = time.monotonic() + 3
+        while not predicate():
+            if time.monotonic() > deadline:
+                self.fail('engine condition timed out')
+            time.sleep(.02)
+
+    def test_add_durable_duplicate_and_captured_destination(self):
+        engine = self.engine()
+        self.assertFalse(self.add(engine)['duplicate'])
+        self.assertTrue(self.add(engine)['duplicate'])
+        with closing(sqlite3.connect(self.root / 'data' / 'torrents.sqlite3')) as db:
+            row = json.loads(db.execute('SELECT record FROM torrents').fetchone()[0])
+        self.assertEqual(row['magnet'], MAGNET)
+        self.assertEqual(row['destination'], self.settings['moviesFolder'])
+        engine.update_settings({**self.settings, 'moviesFolder': str(self.root / 'other')})
+        self.assertEqual(engine.list_torrents()['items'][0]['move_completed_path'], self.settings['moviesFolder'])
+        self.assertEqual(engine.session.settings['active_downloads'], 3)
+        self.assertEqual(engine.session.settings['active_seeds'], 5)
+
+    def test_manual_pause_survives_restart_and_resume(self):
+        engine = self.engine()
+        self.add(engine)
+        engine.pause(HASH)
+        engine.close()
+        restarted = self.engine()
+        self.assertEqual(restarted.list_torrents()['items'][0]['pause_reason'], 'manual')
+        self.assertFalse(restarted._handles[HASH].flags & 1)
+        restarted.resume(HASH)
+        self.assertEqual(restarted.list_torrents()['items'][0]['pause_reason'], '')
+        self.assertTrue(restarted._handles[HASH].flags & 1)
+
+    def test_ratio_stops_and_explicit_resume_persists_override(self):
+        engine = self.engine()
+        self.add(engine)
+        (self.root / 'completed').mkdir()
+        engine.relocate(HASH, str(self.root / 'completed'))
+        handle = engine._handles[HASH]
+        handle.down, handle.up, handle.finished = 100, 100, True
+        self.wait_for(lambda: engine.list_torrents()['items'][0]['pause_reason'] == 'ratio')
+        engine.resume(HASH)
+        self.wait_for(lambda: engine.list_torrents()['items'][0]['moving'] is False)
+        engine.close()
+        restarted = self.engine()
+        self.assertTrue(restarted._rows[HASH]['ratio_override'])
+        self.assertEqual(restarted._rows[HASH]['uploaded'], 100)
+        self.assertEqual(restarted._rows[HASH]['pause_reason'], '')
+
+    def test_late_resume_alert_cannot_resurrect_removed_torrent(self):
+        engine = self.engine()
+        self.add(engine)
+        handle = engine._handles[HASH]
+        kept = Path(handle.path) / 'example.dat'
+        kept.write_bytes(b'keep me')
+        engine.remove(HASH)
+        handle.save_resume_data(1)
+        self.wait_for(lambda: not engine.session.alerts)
+        self.assertEqual(engine.list_torrents()['total'], 0)
+        with closing(sqlite3.connect(self.root / 'data' / 'torrents.sqlite3')) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM torrents').fetchone()[0], 0)
+        self.assertEqual(kept.read_bytes(), b'keep me')
+
+    def test_conflicting_move_is_rejected_without_overwriting(self):
+        engine = self.engine()
+        self.add(engine)
+        engine._handles[HASH].finished = True
+        destination = self.root / 'conflict'
+        destination.mkdir()
+        (destination / 'example.dat').write_bytes(b'original')
+        with self.assertRaises(TorrentError):
+            engine.relocate(HASH, str(destination))
+        self.assertEqual((destination / 'example.dat').read_bytes(), b'original')
+
+    def test_corrupt_resume_falls_back_to_original_magnet(self):
+        engine = self.engine()
+        self.add(engine)
+        engine.close()
+        with closing(sqlite3.connect(self.root / 'data' / 'torrents.sqlite3')) as db:
+            db.execute('UPDATE torrents SET resume=?', (b'corrupt',))
+            db.commit()
+        restarted = self.engine()
+        self.assertEqual(restarted.list_torrents()['total'], 1)
+        self.assertEqual(restarted.list_torrents()['items'][0]['error'], '')
+
+    def test_second_owner_is_rejected_and_lock_released(self):
+        engine = self.engine()
+        second = TorrentEngine(self.root / 'data', self.settings)
+        self.engines.append(second)
+        with self.assertRaisesRegex(TorrentError, 'Another Couch Cue'):
+            second.start()
+        engine.close()
+        self.engine()
+
+    def test_old_resume_watermark_does_not_double_count(self):
+        engine = self.engine()
+        self.add(engine)
+        engine._handles[HASH].down = 80
+        engine.list_torrents()
+        engine.close()
+        with closing(sqlite3.connect(self.root / 'data' / 'torrents.sqlite3')) as db:
+            db.execute('UPDATE torrents SET resume=?', (json.dumps({'total_downloaded': 50, 'total_uploaded': 0}).encode(),))
+            db.commit()
+        restarted = self.engine()
+        self.assertEqual(restarted.list_torrents()['items'][0]['total_payload_download'], 80)
+        restarted._handles[HASH].down = 60
+        self.assertEqual(restarted.list_torrents()['items'][0]['total_payload_download'], 80)
+        restarted._handles[HASH].down = 90
+        self.assertEqual(restarted.list_torrents()['items'][0]['total_payload_download'], 90)
+
+    def test_removed_handle_alert_does_not_apply_to_readded_hash(self):
+        engine = self.engine()
+        self.add(engine)
+        old_handle = engine._handles[HASH]
+        engine.remove(HASH)
+        self.add(engine)
+        old_handle.down = 999
+        old_handle.save_resume_data(1)
+        self.wait_for(lambda: not engine.session.alerts)
+        self.assertEqual(engine.list_torrents()['items'][0]['total_payload_download'], 0)
+
+    def test_missing_completion_folder_reports_error_preserving_staging(self):
+        engine = self.engine()
+        self.add(engine)
+        engine._handles[HASH].finished = True
+        self.wait_for(lambda: bool(engine.list_torrents()['items'][0]['error']))
+        row = engine.list_torrents()['items'][0]
+        self.assertEqual(row['state'], 'Error')
+        self.assertIn('.couchcue-staging', row['download_location'])
+        self.assertFalse(Path(self.settings['moviesFolder']).exists())
+
+    def test_interrupted_move_without_metadata_is_paused_with_both_paths(self):
+        engine = self.engine()
+        self.add(engine)
+        engine.close()
+        with closing(sqlite3.connect(self.root / 'data' / 'torrents.sqlite3')) as db:
+            row = json.loads(db.execute('SELECT record FROM torrents').fetchone()[0])
+            row['moving_to'] = str(self.root / 'movies')
+            db.execute('UPDATE torrents SET record=?', (json.dumps(row),))
+            db.commit()
+        restarted = self.engine()
+        row = restarted.list_torrents()['items'][0]
+        self.assertEqual(row['pause_reason'], 'storage_error')
+        self.assertIn(str(self.root / 'movies'), row['error'])
+        with self.assertRaises(TorrentError):
+            restarted.resume(HASH)
+        restarted.pause(HASH)
+        with self.assertRaises(TorrentError):
+            restarted.resume(HASH)
+
+    def test_no_completion_destination_keeps_staging(self):
+        self.settings.pop('moviesFolder')
+        engine = self.engine()
+        self.add(engine)
+        engine._handles[HASH].finished = True
+        self.wait_for(lambda: engine.list_torrents()['items'][0]['is_finished'])
+        row = engine.list_torrents()['items'][0]
+        self.assertEqual(row['download_location'], row['move_completed_path'])
+        self.assertFalse(row['moving'])
+
+    def test_failed_native_add_is_not_acknowledged_as_duplicate(self):
+        engine = self.engine()
+        with patch.object(engine.session, 'add_torrent', side_effect=RuntimeError('disk unavailable')):
+            with self.assertRaisesRegex(TorrentError, 'disk unavailable'):
+                self.add(engine)
+        with self.assertRaisesRegex(TorrentError, 'disk unavailable'):
+            self.add(engine)
+        engine.resume(HASH)
+        self.assertTrue(self.add(engine)['duplicate'])
+
+    def test_worker_failure_rejects_all_queued_requests(self):
+        engine = self.engine()
+        entered, release = threading.Event(), threading.Event()
+        def fail_policy():
+            entered.set()
+            release.wait(3)
+            raise RuntimeError('synthetic worker failure')
+        failures = []
+        def request():
+            try:
+                engine.list_torrents()
+            except TorrentError as error:
+                failures.append(str(error))
+        with patch.object(engine, '_policy', side_effect=fail_policy):
+            self.assertTrue(entered.wait(2))
+            threads = [threading.Thread(target=request, daemon=True) for _ in range(12)]
+            for thread in threads:
+                thread.start()
+            release.set()
+            for thread in threads:
+                thread.join(2)
+                self.assertFalse(thread.is_alive(), 'HTTP request was orphaned during worker shutdown')
+        self.assertEqual(len(failures), 12)
+        self.assertFalse(engine.ready)
+
+    def test_parallel_http_calls_execute_on_owner_thread(self):
+        engine = self.engine()
+        self.add(engine)
+        threads = [threading.Thread(target=engine.list_torrents) for _ in range(12)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(set(engine._handles[HASH].calls), {engine._thread.ident})
+
+
+if __name__ == '__main__':
+    unittest.main()
