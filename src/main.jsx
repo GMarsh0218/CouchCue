@@ -82,9 +82,14 @@ const remaining = seconds => {
   const minutes = Math.ceil(seconds / 60);
   return minutes < 60 ? `${minutes} min` : minutes < 1440 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${Math.floor(minutes / 1440)}d ${Math.floor(minutes % 1440 / 60)}h`;
 };
-function DelugePage({ api, code, configured }) {
+function DownloadsPage({ api, code, configured, engineError, canManageFolders }) {
+  const [removingId, setRemovingId] = useState(null);
+  const [removeError, setRemoveError] = useState('');
+  const removalBusy = useRef(false);
   const [movingTorrent, setMovingTorrent] = useState(null);
   const [moveMessage, setMoveMessage] = useState('');
+  const [actionId, setActionId] = useState(null);
+  const actionBusy = useRef(false);
   const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -100,7 +105,7 @@ function DelugePage({ api, code, configured }) {
       try {
         let offset = 0, total = 0, all = [];
         do {
-          const data = await api(`/deluge/torrents?offset=${offset}`, { signal: controller.signal });
+          const data = await api(`/downloads?offset=${offset}`, { signal: controller.signal });
           all.push(...data.items); total = data.total; offset += data.items.length;
           if (!data.items.length) break;
         } while (offset < total);
@@ -116,21 +121,45 @@ function DelugePage({ api, code, configured }) {
     load();
     return () => { controller.abort(); clearTimeout(timer); };
   }, [code, configured, refresh]);
+  async function removeTorrent(torrent) {
+    if (removalBusy.current) return;
+    removalBusy.current = true;
+    setRemovingId(torrent.torrent_id); setRemoveError(''); setMoveMessage('');
+    try {
+      const result = await api('/downloads/remove', { method: 'POST', body: JSON.stringify({ torrentId: torrent.torrent_id }) });
+      setItems(current => current.filter(t => t.torrent_id !== torrent.torrent_id));
+      setMoveMessage(result.message);
+    } catch (err) { setRemoveError(err.message); }
+    finally { removalBusy.current = false; setRemovingId(null); setRefresh(r => r + 1); }
+  }
+  async function changePaused(torrent) {
+    if (actionBusy.current) return;
+    actionBusy.current = true;
+    setActionId(torrent.torrent_id); setRemoveError(''); setMoveMessage('');
+    const action = torrent.state === 'Paused' ? 'resume' : 'pause';
+    try {
+      const result = await api(`/downloads/${action}`, { method: 'POST', body: JSON.stringify({ torrentId: torrent.torrent_id }) });
+      setMoveMessage(result.message || (action === 'resume' ? 'Download resumed.' : 'Download paused.'));
+      setRefresh(r => r + 1);
+    } catch (err) { setRemoveError(err.message); }
+    finally { actionBusy.current = false; setActionId(null); }
+  }
   const active = t => Number(t.download_payload_rate) > 0 || Number(t.upload_payload_rate) > 0;
   const visible = items.filter(t => filter === 'all' || (filter === 'active' ? active(t) : t.state === filter));
   return <section className="torrents-page">
-    {!configured ? <div className="empty"><Icon name="download" size={32}/><h3>Connect Deluge to get started.</h3><p>Set TORRENT_API_TOKEN in your computer’s .env file and restart Couch Cue.</p></div> : <>
-      <div className="torrent-summary"><div><span>Torrents</span><strong>{items.length}</strong></div><div><span>Transferring</span><strong>{items.filter(active).length}</strong></div><div><span>Download speed</span><strong>{bytes(items.reduce((sum, t) => sum + (Number(t.download_payload_rate) || 0), 0))}/s</strong></div><div><span>Upload speed</span><strong>{bytes(items.reduce((sum, t) => sum + (Number(t.upload_payload_rate) || 0), 0))}/s</strong></div></div>
+    {!configured ? <div className="empty"><Icon name="download" size={32}/><h3>Downloads are unavailable.</h3><p role="alert">{engineError}</p></div> : <>
+      <div className="torrent-summary"><div><span>Downloads</span><strong>{items.length}</strong></div><div><span>Transferring</span><strong>{items.filter(active).length}</strong></div><div><span>Download speed</span><strong>{bytes(items.reduce((sum, t) => sum + (Number(t.download_payload_rate) || 0), 0))}/s</strong></div><div><span>Upload speed</span><strong>{bytes(items.reduce((sum, t) => sum + (Number(t.upload_payload_rate) || 0), 0))}/s</strong></div></div>
       <div className="torrent-toolbar"><label className="sort">Show <select aria-label="Filter torrents" value={filter} onChange={e => setFilter(e.target.value)}>{[['all','All torrents'],['active','Actively transferring'],['Downloading','Downloading'],['Seeding','Seeding'],['Paused','Paused'],['Queued','Queued'],['Error','Error']].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label><button className="secondary" disabled={loading} onClick={() => setRefresh(r => r + 1)}>{loading ? 'Updating…' : 'Refresh'}<Icon name="arrow" size={16}/></button></div>
-      <p className="torrent-updated" role="status">{error ? 'Updates unavailable. Displayed values may be out of date.' : updated ? `Updated ${updated.toLocaleTimeString()} · Refreshes every 10 seconds` : 'Connecting to Deluge…'}</p>
+      <p className="torrent-updated" role="status">{error ? 'Updates unavailable. Displayed values may be out of date.' : updated ? `Updated ${updated.toLocaleTimeString()} · Refreshes every 10 seconds` : 'Connecting to downloads…'}</p>
       {error && <div className="notice error" role="alert">{error} <button onClick={() => setRefresh(r => r + 1)}>Try again</button></div>}
+      {removeError && <div className="notice error" role="alert">{removeError}</div>}
       <p role="status">{moveMessage}</p><div className="torrent-list" aria-busy={loading}>{visible.map(t => {
         const progress = Math.min(100, Math.max(0, Number(t.progress) || 0));
-        return <article className="torrent-card" key={t.torrent_id}><div className="torrent-title"><h2>{t.name || 'Waiting for metadata…'}</h2><span className={`torrent-state ${t.state === 'Error' ? 'torrent-state-error' : ''}`}>{t.state || 'Unknown'}</span></div><div className="torrent-progress-label"><span>{bytes(t.total_done)} of {bytes(t.total_wanted)}</span><strong>{progress.toFixed(1)}%</strong></div><progress max="100" value={progress} aria-label={`${t.name || 'Torrent'} progress`}/><dl><div><dt>Download</dt><dd>↓ {bytes(t.download_payload_rate)}/s</dd></div><div><dt>Upload</dt><dd>↑ {bytes(t.upload_payload_rate)}/s</dd></div><div><dt>Time left</dt><dd>{t.state === 'Downloading' ? remaining(t.eta) : '—'}</dd></div><div><dt>Seeds / Peers</dt><dd>{t.num_seeds ?? '—'} / {t.num_peers ?? '—'}</dd></div></dl><p className="folder-current">{t.moving ? `Moving to ${t.moving_to || 'selected folder'}…` : t.download_location || ''}{!t.moving && t.move_completed && !t.is_finished && <> · Moves when finished to {t.move_completed_path}</>}</p><button className="secondary" disabled={Boolean(t.moving)} onClick={() => { setMoveMessage(''); setMovingTorrent(t); }}>{t.moving ? 'Moving…' : 'Move download'}</button></article>;
+        return <article className="torrent-card" key={t.torrent_id}><div className="torrent-title"><h2>{t.name || 'Waiting for metadata…'}</h2><span className={`torrent-state ${t.state === 'Error' ? 'torrent-state-error' : ''}`}>{t.state || 'Unknown'}</span></div><div className="torrent-progress-label"><span>{bytes(t.total_done)} of {bytes(t.total_wanted)}</span><strong>{progress.toFixed(1)}%</strong></div><progress max="100" value={progress} aria-label={`${t.name || 'Torrent'} progress`}/><dl><div><dt>Download</dt><dd>↓ {bytes(t.download_payload_rate)}/s</dd></div><div><dt>Upload</dt><dd>↑ {bytes(t.upload_payload_rate)}/s</dd></div><div><dt>Time left</dt><dd>{t.state === 'Downloading' ? remaining(t.eta) : '—'}</dd></div><div><dt>Seeds / Peers</dt><dd>{t.num_seeds ?? '—'} / {t.num_peers ?? '—'}</dd></div><div><dt>Share ratio</dt><dd>{Number.isFinite(Number(t.ratio)) ? Number(t.ratio).toFixed(2) : '—'}</dd></div></dl>{t.error && <p className="error-text" role="alert">{t.error}</p>}{t.pause_reason && <p className="torrent-pause-reason">{{ manual: 'Paused by you.', ratio: 'Target share ratio reached.', ratio_reached: 'Target share ratio reached.', seeding_stopped: 'Sharing stopped by your preference.' }[t.pause_reason] || String(t.pause_reason).replaceAll('_', ' ')}{String(t.pause_reason).toLowerCase().includes('ratio') && ' · Resume to continue sharing beyond the target ratio.'}</p>}<p className="folder-current">{t.moving ? `Moving to ${t.moving_to || 'selected folder'}…` : t.download_location || ''}{!t.moving && t.move_completed && !t.is_finished && <> · Moves when finished to {t.move_completed_path}</>}</p><div className="torrent-actions"><button className="secondary" disabled={Boolean(t.moving) || removingId !== null || actionId !== null} onClick={() => changePaused(t)}>{actionId === t.torrent_id ? 'Updating…' : t.state === 'Paused' ? 'Resume' : 'Pause'}</button>{canManageFolders && <button className="secondary" disabled={Boolean(t.moving) || removingId !== null || actionId !== null} onClick={() => { setMoveMessage(''); setMovingTorrent(t); }}>{t.moving ? 'Moving…' : 'Move download'}</button>}<button className="secondary" disabled={Boolean(t.moving) || removingId !== null || actionId !== null} onClick={() => removeTorrent(t)}>{removingId === t.torrent_id ? 'Removing…' : 'Remove torrent (keep files)'}</button></div></article>;
       })}</div>
-      {!loading && !error && visible.length === 0 && <div className="empty"><Icon name="download" size={32}/><h3>{items.length ? 'No torrents match this filter.' : 'Your Deluge queue is empty.'}</h3><p>{items.length ? 'Choose another filter to see more torrents.' : 'Send a movie to Deluge from Discover to see it here.'}</p></div>}
+      {!loading && !error && visible.length === 0 && <div className="empty"><Icon name="download" size={32}/><h3>{items.length ? 'No torrents match this filter.' : 'Your download queue is empty.'}</h3><p>{items.length ? 'Choose another filter to see more torrents.' : 'Start a download from Discover to see it here.'}</p></div>}
     </>}
-    {movingTorrent && <MoveTorrent api={api} torrent={movingTorrent} Dialog={Dialog} onClose={() => setMovingTorrent(null)} onMoved={message => { setMoveMessage(message); setMovingTorrent(null); setRefresh(r => r + 1); }}/>}
+    {canManageFolders && movingTorrent && <MoveTorrent api={api} torrent={movingTorrent} Dialog={Dialog} onClose={() => setMovingTorrent(null)} onMoved={message => { setMoveMessage(message); setMovingTorrent(null); setRefresh(r => r + 1); }}/>}
   </section>;
 }
 
@@ -163,15 +192,17 @@ function App() {
   const [sent, setSent] = useState(false);
   const [sendError, setSendError] = useState('');
   const [sendWarning, setSendWarning] = useState('');
-  const [delugeConfigured, setDelugeConfigured] = useState(false);
+  const [canManageFolders, setCanManageFolders] = useState(false);
+  const [engineReady, setEngineReady] = useState(false);
+  const [engineError, setEngineError] = useState('');
   const [torrents, setTorrents] = useState([]);
   const [torrentHash, setTorrentHash] = useState('');
   const [torrentsLoading, setTorrentsLoading] = useState(false);
   const [torrentError, setTorrentError] = useState('');
   const [torrentRetry, setTorrentRetry] = useState(0);
-  const [delugeSending, setDelugeSending] = useState(false);
-  const [delugeSent, setDelugeSent] = useState('');
-  const [delugeError, setDelugeError] = useState('');
+  const [downloadSending, setDownloadSending] = useState(false);
+  const [downloadSent, setDownloadSent] = useState('');
+  const [downloadError, setDownloadError] = useState('');
   const [tvMagnet, setTvMagnet] = useState('');
   const [refresh, setRefresh] = useState(0);
   const [inbox, setInbox] = useState([]);
@@ -200,7 +231,7 @@ function App() {
     async function checkConnection() {
       try {
         const data = await api('/status', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) });
-        if (active) { setComputer(data.name); setDelugeConfigured(data.delugeConfigured); }
+        if (active) { setComputer(data.name); setCanManageFolders(data.canManageFolders === true); setEngineReady(data.torrentEngineReady === true); setEngineError(data.torrentEngineError || 'Downloads are unavailable. Restart Couch Cue on your computer and try again.'); }
       } catch { if (active) setComputer(''); }
     }
     checkConnection();
@@ -257,7 +288,7 @@ function App() {
     try {
       const value = codeInput.trim();
       const data = await api('/status', {}, value);
-      setDelugeConfigured(data.delugeConfigured);
+      setCanManageFolders(data.canManageFolders === true); setEngineReady(data.torrentEngineReady === true); setEngineError(data.torrentEngineError || 'Downloads are unavailable. Restart Couch Cue on your computer and try again.');
       sessionStorage.setItem('couch-code', value); setCode(value); setComputer(data.name); setPairOpen(false); setCodeInput('');
     } catch (err) { setPairError(err.message); }
     finally { setPairing(false); }
@@ -277,17 +308,17 @@ function App() {
     return () => controller.abort();
   }, [selected?.id, selected?.kind, code, torrentRetry]);
 
-  async function sendToDeluge() {
-    setDelugeSending(true); setDelugeError('');
+  async function startDownload() {
+    setDownloadSending(true); setDownloadError('');
     try {
-      const result = await api('/deluge', { method: 'POST', body: JSON.stringify({ kind: selected.kind, id: selected.id, ...(selected.kind === 'movie' ? { hash: torrentHash } : { magnetUri: tvMagnet.trim(), ...(seasonId ? { seasonId } : {}) }) }) });
-      setDelugeSent(result.duplicate ? 'Already in Deluge.' : 'Added to Deluge.');
-    } catch (err) { setDelugeError(err.message); }
-    finally { setDelugeSending(false); }
+      const result = await api('/downloads', { method: 'POST', body: JSON.stringify({ kind: selected.kind, id: selected.id, ...(selected.kind === 'movie' ? { hash: torrentHash } : { magnetUri: tvMagnet.trim(), ...(seasonId ? { seasonId } : {}) }) }) });
+      setDownloadSent(result.duplicate ? 'Already in downloads.' : 'Added to downloads.');
+    } catch (err) { setDownloadError(err.message); }
+    finally { setDownloadSending(false); }
   }
-  function openItem(item) { setSelected(item); setTorrents([]); setTorrentHash(''); setTorrentError(''); setTorrentsLoading(item.kind === 'movie'); setDelugeSent(''); setDelugeError(''); setTvMagnet(''); setSeasons([]); setSeasonId(item.season?.id || ''); setSeasonError(''); setSeasonsLoading(item.kind === 'tv'); setSent(false); setSendError(''); setSendWarning(item.handlerWarning || ''); sendId.current = requestId(); }
+  function openItem(item) { setSelected(item); setTorrents([]); setTorrentHash(''); setTorrentError(''); setTorrentsLoading(item.kind === 'movie'); setDownloadSent(''); setDownloadError(''); setTvMagnet(''); setSeasons([]); setSeasonId(item.season?.id || ''); setSeasonError(''); setSeasonsLoading(item.kind === 'tv'); setSent(false); setSendError(''); setSendWarning(item.handlerWarning || ''); sendId.current = requestId(); }
 
-  function changeSeason(value) { setSeasonId(value); setTorrents([]); setTorrentHash(''); setTorrentsLoading(false); setTvMagnet(''); setDelugeSent(''); setDelugeError(''); setSent(false); setSendError(''); setSendWarning(''); sendId.current = requestId(); }
+  function changeSeason(value) { setSeasonId(value); setTorrents([]); setTorrentHash(''); setTorrentsLoading(false); setTvMagnet(''); setDownloadSent(''); setDownloadError(''); setSent(false); setSendError(''); setSendWarning(''); sendId.current = requestId(); }
   async function send() {
     setSending(true); setSendError('');
     try {
@@ -300,9 +331,9 @@ function App() {
   const list = view === 'inbox' ? inbox : items;
 
   return <>
-    <header className="header"><a href={connected ? "/" : undefined} className="brand" aria-label="Couch Cue home"><span className="brand-icon"><Icon name="film" size={23}/></span>Couch<span className="brand-light">Cue</span><span className="brand-dot">®</span></a><nav aria-label="Main navigation"><button disabled={!connected} className={view === 'discover' ? 'nav-active' : ''} onClick={() => changeView('discover')}>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'nav-active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox" size={17}/>Sent to computer</button><button disabled={!connected} className={view === 'torrents' ? 'nav-active' : ''} onClick={() => changeView('torrents')}><Icon name="download" size={17}/>Torrents</button><button disabled={!connected} className={view === 'options' ? 'nav-active' : ''} onClick={() => changeView('options')}>Options</button></nav><button className={`connection ${computer ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button></header>
+    <header className="header"><a href={connected ? "/" : undefined} className="brand" aria-label="Couch Cue home"><img className="brand-icon" src="/couch-cue.svg" width="37" height="37" alt=""/>Couch<span className="brand-light">Cue</span><span className="brand-dot">®</span></a><nav aria-label="Main navigation"><button disabled={!connected} className={view === 'discover' ? 'nav-active' : ''} onClick={() => changeView('discover')}>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'nav-active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox" size={17}/>Inbox</button><button disabled={!connected} className={view === 'torrents' ? 'nav-active' : ''} onClick={() => changeView('torrents')}><Icon name="download" size={17}/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'nav-active' : ''} onClick={() => changeView('options')}>Settings</button></nav><button className={`connection ${computer ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button></header>
     <main>
-      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Meet your movie-night remote.</h3><p>Connect your computer to explore the catalog and send your picks.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Connect your computer <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage api={api}/> : view === 'torrents' ? <DelugePage api={api} code={code} configured={delugeConfigured}/> : <>
+      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Meet your movie-night remote.</h3><p>Connect your computer to explore the catalog and send your picks.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Connect your computer <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage api={api} canManageFolders={canManageFolders}/> : view === 'torrents' ? <DownloadsPage api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
       {view === 'discover' ? <>
         <form className="search" onSubmit={e => { e.preventDefault(); setSearchQuery(query.trim()); setPage(1); setRefresh(r => r + 1); }}><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="Search movies and TV shows…" aria-label="Search movies and TV shows" maxLength={200}/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); setSearchQuery(''); setPage(1); }}><Icon name="close" size={17}/></button>}<button className="search-submit" aria-label="Search">Search<Icon name="arrow" size={18}/></button></form>
         <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['all','Everything'],['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => { setKind(value); setPage(1); }}>{label}</button>)}</div><label className="sort"><span>Sort by</span><select aria-label="Sort results" value={sort} onChange={e => { setSort(e.target.value); setPage(1); }}><option value="popular">Catalog order</option><option value="rating">Top rated</option><option value="newest">Newest release</option></select></label></div>
@@ -320,12 +351,12 @@ function App() {
       <section className="how-it-works"><div className="how-title"><Icon name="computer" size={25}/><h3>Small screen.<br/>Big plans.</h3></div><p><b>01</b> Find your next watch.</p><p><b>02</b> Send it to your computer.</p><p><b>03</b> Settle into the couch.</p></section>
     </main>
     <footer><span className="footer-brand">CouchCue<span> — A little less browsing. A little more watching.</span></span><span>Movie data: <a href="https://yts.gg/api" target="_blank" rel="noreferrer">YTS</a> · TV data: <a href="https://www.tvmaze.com" target="_blank" rel="noreferrer">TVmaze</a> (<a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noreferrer">CC BY-SA</a>)</span></footer>
-    <div className="mobile-nav"><button disabled={!connected} className={view === 'discover' ? 'active' : ''} onClick={() => { changeView('discover'); window.scrollTo({top: 0, behavior: 'smooth'}); }}><Icon name="search"/>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox"/>Sent picks</button><button disabled={!connected} className={view === 'torrents' ? 'active' : ''} onClick={() => changeView('torrents')}><Icon name="download"/>Torrents</button><button disabled={!connected} className={view === 'options' ? 'active' : ''} onClick={() => changeView('options')}><Icon name="computer"/>Options</button></div>
+    <div className="mobile-nav"><button disabled={!connected} className={view === 'discover' ? 'active' : ''} onClick={() => { changeView('discover'); window.scrollTo({top: 0, behavior: 'smooth'}); }}><Icon name="search"/>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox"/>Inbox</button><button disabled={!connected} className={view === 'torrents' ? 'active' : ''} onClick={() => changeView('torrents')}><Icon name="download"/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'active' : ''} onClick={() => changeView('options')}><Icon name="computer"/>Settings</button></div>
 
     {pairOpen && <Dialog onClose={() => setPairOpen(false)} label="Connect your computer"><span className="dialog-symbol"><Icon name="computer" size={32}/></span><div className="eyebrow">PHONE, MEET COMPUTER</div><h2>{computer ? 'You’re connected.' : 'A perfect pairing.'}</h2><p>Open this app on your phone using the Wi-Fi address printed by <code>npm start</code>. Keep both devices on the same network.</p>{computer && <div className="paired-note"><span className="status-dot"/> Connected to <b>{computer}</b></div>}<form onSubmit={pair}><label htmlFor="pair-code">Pairing code</label><input id="pair-code" autoComplete="off" autoCapitalize="none" spellCheck="false" value={codeInput} onChange={e => setCodeInput(e.target.value)} placeholder="Code shown in your computer’s terminal" required/><small>The code is saved for this browser session.</small>{pairError && <p className="error-text" role="alert">{pairError}</p>}<button className="primary full" disabled={pairing}>{pairing ? 'Connecting…' : 'Connect computer'}<Icon name="arrow" size={18}/></button></form>{computer && <button className="disconnect" onClick={() => { sessionStorage.removeItem('couch-code'); setCode(''); setComputer(''); setItems([]); setInbox([]); setPairOpen(false); }}>Disconnect this browser</button>}</Dialog>}
-    {connected && selected && <Dialog wide label={selected.title} onClose={() => { if (!sending && !delugeSending) setSelected(null); }}><div className="detail-poster"><Poster item={selected}/></div><div className="detail-content"><div className="eyebrow">{selected.kind === 'tv' ? 'TELEVISION SERIES' : 'FEATURE FILM'}</div><h2>{selected.title}</h2><div className="detail-meta">{selected.year || 'Year unknown'}{selected.runtime > 0 && <> · {selected.runtime} min{selected.kind === 'tv' ? ' / episode' : ''}</>}{selected.rating > 0 && <span className="detail-rating">★ {Number(selected.rating).toFixed(1)}</span>}</div><div className="genre-list">{selected.genres?.map(g => <span key={g}>{g}</span>)}</div><p className="synopsis">{selected.summary || 'The catalog hasn’t added a synopsis for this title yet.'}</p>{selected.imdbId && <a className="imdb-link" href={`https://www.imdb.com/title/${selected.imdbId}/`} target="_blank" rel="noreferrer">View on IMDb ↗</a>}{selected.kind === 'tv' && <div className="season-picker">
+    {connected && selected && <Dialog wide label={selected.title} onClose={() => { if (!sending && !downloadSending) setSelected(null); }}><div className="detail-poster"><Poster item={selected}/></div><div className="detail-content"><div className="eyebrow">{selected.kind === 'tv' ? 'TELEVISION SERIES' : 'FEATURE FILM'}</div><h2>{selected.title}</h2><div className="detail-meta">{selected.year || 'Year unknown'}{selected.runtime > 0 && <> · {selected.runtime} min{selected.kind === 'tv' ? ' / episode' : ''}</>}{selected.rating > 0 && <span className="detail-rating">★ {Number(selected.rating).toFixed(1)}</span>}</div><div className="genre-list">{selected.genres?.map(g => <span key={g}>{g}</span>)}</div><p className="synopsis">{selected.summary || 'The catalog hasn’t added a synopsis for this title yet.'}</p>{selected.imdbId && <a className="imdb-link" href={`https://www.imdb.com/title/${selected.imdbId}/`} target="_blank" rel="noreferrer">View on IMDb ↗</a>}{selected.kind === 'tv' && <div className="season-picker">
   <label htmlFor="season-select">Choose a season</label>
-  <select id="season-select" value={seasonId} disabled={seasonsLoading || sending || delugeSending} onChange={e => changeSeason(e.target.value)}>
+  <select id="season-select" value={seasonId} disabled={seasonsLoading || sending || downloadSending} onChange={e => changeSeason(e.target.value)}>
     <option value="">All seasons</option>
     {seasonId && !seasons.some(s => s.id === seasonId) && <option value={seasonId}>{selected.season ? seasonLabel(selected.season) : 'Selected season'}</option>}
     {seasons.map(season => <option key={season.id} value={season.id}>{seasonLabel(season)}{season.episodeCount != null ? ` · ${season.episodeCount} episodes` : ''}</option>)}
@@ -333,11 +364,11 @@ function App() {
   {seasonsLoading && <small role="status">Loading seasons…</small>}
   {seasonError && <div className="error-text" role="alert">Could not load seasons. <button className="season-retry" onClick={() => setSeasonRetry(r => r + 1)}>Try again</button></div>}
   {!seasonsLoading && !seasonError && seasons.length === 0 && <small>No individual seasons are listed for this show yet.</small>}
-</div>}<section className="deluge-box" aria-label="Send to Deluge">
-  <h3>Send to Deluge</h3>
+</div>}<section className="download-box" aria-label="Download">
+  <h3>Download</h3>
   {selected.kind === 'movie' && <div className="season-picker">
     <label htmlFor="torrent-select">Choose a version</label>
-    <select id="torrent-select" value={torrentHash} disabled={torrentsLoading || delugeSending || !torrents.length} onChange={e => { setTorrentHash(e.target.value); setTvMagnet(''); setDelugeSent(''); setDelugeError(''); }}>
+    <select id="torrent-select" value={torrentHash} disabled={torrentsLoading || downloadSending || !torrents.length} onChange={e => { setTorrentHash(e.target.value); setTvMagnet(''); setDownloadSent(''); setDownloadError(''); }}>
       {!torrents.length && <option value="">{torrentsLoading ? 'Loading versions…' : 'No versions available'}</option>}
       {torrents.map(t => <option key={t.hash} value={t.hash}>{selected.kind === 'tv' ? `${t.title} · ${bytes(t.sizeBytes)}` : [t.quality, t.type, t.size].filter(Boolean).join(' · ') || t.hash.slice(0, 8)}{t.seeds != null ? ' · ' + t.seeds + ' seeds' : ''}</option>)}
     </select>
@@ -347,14 +378,14 @@ function App() {
   </div>}
   {selected.kind === 'tv' && <div className="season-picker">
     <label htmlFor="tv-magnet">TV magnet link</label>
-    <input id="tv-magnet" type="text" value={tvMagnet} maxLength={3500} placeholder="magnet:?xt=urn:btih:…" autoComplete="off" spellCheck="false" disabled={delugeSending} onChange={e => { setTvMagnet(e.target.value); setDelugeSent(''); setDelugeError(''); }}/>
-    <small>Deluge adds the full torrent linked here.</small>
+    <input id="tv-magnet" type="text" value={tvMagnet} maxLength={3500} placeholder="magnet:?xt=urn:btih:…" autoComplete="off" spellCheck="false" disabled={downloadSending} onChange={e => { setTvMagnet(e.target.value); setDownloadSent(''); setDownloadError(''); }}/>
+    <small>Downloads all files included in this link.</small>
   </div>}
-  <button className="primary full" disabled={!delugeConfigured || delugeSending || Boolean(delugeSent) || (selected.kind === 'movie' ? !torrentHash || torrentsLoading : !tvMagnet.trim() || seasonsLoading || Boolean(seasonId && !seasons.some(s => s.id === seasonId)))} onClick={sendToDeluge}><Icon name={delugeSent ? 'check' : 'arrow'} size={18}/>{delugeSending ? 'Sending to Deluge…' : delugeSent || 'Send to Deluge'}</button>
-  <small>{delugeConfigured ? 'Adds this version using Deluge’s download settings.' : 'Configure TorrentAPI on your computer. See README → Send to Deluge.'}</small>
-  {delugeSent && <p className="deluge-status" role="status">{delugeSent}</p>}
-  {delugeError && <p className="error-text" role="alert">{delugeError}</p>}
-</section><div className="send-box"><button className="secondary full" disabled={sending || sent || delugeSending || (selected.kind === 'tv' && (seasonsLoading || (seasonId && !seasons.some(s => s.id === seasonId))))} onClick={send}><Icon name={sent ? 'check' : 'inbox'} size={19}/>{sent ? 'Saved to inbox.' : sending ? 'Saving…' : 'Save to inbox'}</button><small>Saves this selection on your computer for later.</small>{sendError && <p className="error-text" role="alert">{sendError}</p>}{sendWarning && <p className="error-text" role="status">{sendWarning}</p>}</div></div></Dialog>}
+  <button className="primary full" disabled={!engineReady || downloadSending || Boolean(downloadSent) || (selected.kind === 'movie' ? !torrentHash || torrentsLoading : !tvMagnet.trim() || seasonsLoading || Boolean(seasonId && !seasons.some(s => s.id === seasonId)))} onClick={startDownload}><Icon name={downloadSent ? 'check' : 'arrow'} size={18}/>{downloadSending ? 'Starting download…' : downloadSent || 'Download'}</button>
+  <small>{engineReady ? 'Uses your download and seeding preferences in Settings.' : engineError}</small>
+  {downloadSent && <p className="download-status" role="status">{downloadSent}</p>}
+  {downloadError && <p className="error-text" role="alert">{downloadError}</p>}
+</section><div className="send-box"><button className="secondary full" disabled={sending || sent || downloadSending || (selected.kind === 'tv' && (seasonsLoading || (seasonId && !seasons.some(s => s.id === seasonId))))} onClick={send}><Icon name={sent ? 'check' : 'inbox'} size={19}/>{sent ? 'Saved to inbox.' : sending ? 'Saving…' : 'Save to inbox'}</button><small>Saves this selection on your computer for later.</small>{sendError && <p className="error-text" role="alert">{sendError}</p>}{sendWarning && <p className="error-text" role="status">{sendWarning}</p>}</div></div></Dialog>}
   </>;
 }
 createRoot(document.getElementById('root')).render(<App/>);

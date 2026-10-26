@@ -1,0 +1,491 @@
+"""Embedded libtorrent owner. Only the worker touches handles or the registry."""
+import importlib
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import sqlite3
+import threading
+import time
+from concurrent.futures import Future
+
+
+class TorrentError(Exception):
+    pass
+
+
+class TorrentEngine:
+    def __init__(self, data_dir, settings):
+        self.data_dir = Path(data_dir).resolve()
+        self.settings = dict(settings)
+        self.ready = False
+        self.error = ''
+        self._commands = queue.Queue()
+        self._thread = None
+        self._guard = threading.Lock()
+        self._closing = False
+        self._started = threading.Event()
+        self._handles = {}
+        self._rows = {}
+        self._pending = set()
+        self._observed = {}
+        self._bases = {}
+
+    def start(self):
+        with self._guard:
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name='CouchCue-torrents', daemon=True)
+                self._thread.start()
+        if not self._started.wait(30):
+            raise TorrentError('Torrent engine startup timed out.')
+        if not self.ready:
+            raise TorrentError(self.error or 'Torrent engine is unavailable.')
+        return self
+
+    def _call(self, method, *args):
+        with self._guard:
+            if not self.ready or self._closing:
+                raise TorrentError(self.error or 'Torrent engine is not running.')
+            future = Future()
+            self._commands.put((method, args, future))
+        # Commands are never abandoned after a timeout: an add must have an unambiguous result.
+        return future.result()
+
+    def add(self, torrent, kind):
+        return self._call('add', torrent, kind)
+
+    def list_torrents(self, limit=100, offset=0):
+        return self._call('list', limit, offset)
+
+    def relocate(self, torrent_id, destination):
+        return self._call('relocate', torrent_id.lower(), destination)
+
+    def remove(self, torrent_id):
+        return self._call('remove', torrent_id.lower())
+
+    def pause(self, torrent_id):
+        return self._call('pause', torrent_id.lower())
+
+    def resume(self, torrent_id):
+        return self._call('resume', torrent_id.lower())
+
+    def update_settings(self, settings):
+        return self._call('settings', dict(settings))
+
+    def close(self):
+        with self._guard:
+            self._closing = True
+            thread = self._thread
+        if thread and thread is not threading.current_thread():
+            thread.join()
+
+    def _lock(self):
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._lockfile = open(self.data_dir / 'torrents.lock', 'a+b')
+        try:
+            self._lockfile.seek(0)
+            if self._lockfile.read(1) == b'':
+                self._lockfile.write(b'0')
+                self._lockfile.flush()
+            self._lockfile.seek(0)
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(self._lockfile.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._lockfile.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise TorrentError('Another Couch Cue process owns this torrent data directory.') from exc
+
+    def _run(self):
+        try:
+            self._lock()
+            self.lt = importlib.import_module('libtorrent')
+            version = str(getattr(self.lt, '__version__', '2.1.1')).split('.')
+            if version[:3] != ['2', '1', '1']:
+                raise TorrentError('Couch Cue requires libtorrent 2.1.1. Run node scripts/setup-python.cjs to repair its runtime.')
+            default_folder = Path.home() / 'Downloads' / 'CouchCue'
+            if self.settings.get('downloadFolder') and Path(self.settings['downloadFolder']) == default_folder:
+                default_folder.mkdir(parents=True, exist_ok=True)
+            self.db = sqlite3.connect(self.data_dir / 'torrents.sqlite3')
+            self.db.execute('PRAGMA journal_mode=WAL')
+            self.db.execute('PRAGMA synchronous=FULL')
+            self.db.execute('CREATE TABLE IF NOT EXISTS torrents (id TEXT PRIMARY KEY, record TEXT NOT NULL, resume BLOB)')
+            self.db.commit()
+            self.session = self.lt.session(self._session_settings(self.settings))
+            for tid, record, blob in self.db.execute('SELECT id,record,resume FROM torrents').fetchall():
+                row = json.loads(record)
+                self._rows[tid] = row
+                try:
+                    self._restore(tid, row, blob)
+                except Exception as exc:
+                    row['error'] = 'Recovery failed: ' + str(exc)
+                    self._save(tid)
+            with self._guard:
+                self.ready = not self._closing
+            self._started.set()
+            checkpoint = time.monotonic()
+            while True:
+                if self._closing and self._commands.empty():
+                    break
+                try:
+                    method, args, future = self._commands.get(timeout=.2)
+                except queue.Empty:
+                    method = None
+                if method:
+                    try:
+                        future.set_result(getattr(self, '_cmd_' + method)(*args))
+                    except Exception as exc:
+                        future.set_exception(exc if isinstance(exc, TorrentError) else TorrentError(str(exc)))
+                self._alerts()
+                self._policy()
+                if time.monotonic() - checkpoint >= 30:
+                    self._checkpoint()
+                    checkpoint = time.monotonic()
+            self.session.pause()
+            self._checkpoint()
+            deadline = time.monotonic() + 10
+            while self._pending and time.monotonic() < deadline:
+                self._alerts()
+                time.sleep(.05)
+            self._checkpoint(request_resume=False)
+        except Exception as exc:
+            self.error = str(exc)
+        finally:
+            with self._guard:
+                self.ready = False
+            self._started.set()
+            if hasattr(self, 'session'):
+                # Destroy native handles/session while this thread still owns the directory lock.
+                self._handles.clear()
+                del self.session
+            if hasattr(self, 'db'):
+                self.db.close()
+            if hasattr(self, '_lockfile'):
+                self._lockfile.close()
+            while True:
+                try:
+                    _, _, future = self._commands.get_nowait()
+                    future.set_exception(TorrentError(self.error or 'Torrent engine stopped.'))
+                except queue.Empty:
+                    break
+
+    def _session_settings(self, settings):
+        downloads = max(1, int(settings.get('maxDownloads', 3)))
+        return {'download_rate_limit': max(0, int(settings.get('downloadLimitKiB', 0))) * 1024,
+                'upload_rate_limit': max(0, int(settings.get('uploadLimitKiB', 0))) * 1024,
+                'active_downloads': downloads, 'active_seeds': 5, 'active_limit': downloads + 5,
+                'dont_count_slow_torrents': False,
+                'ignore_limits_on_local_network': False,
+                'alert_mask': 0x7fffffff}
+
+    def _save(self, tid, blob=None):
+        row = self._rows[tid]
+        if blob is None:
+            self.db.execute('INSERT INTO torrents(id,record) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record',
+                            (tid, json.dumps(row)))
+        else:
+            self.db.execute('INSERT INTO torrents VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record,resume=excluded.resume',
+                            (tid, json.dumps(row), blob))
+        self.db.commit()
+
+    def _restore(self, tid, row, blob):
+        params = None
+        if blob:
+            try:
+                params = self.lt.read_resume_data(bytes(blob))
+            except Exception:
+                pass
+        if params is None:
+            blob = None
+            params = self.lt.parse_magnet_uri(row['magnet'])
+        recheck = False
+        if row.get('moving_to'):
+            destination = row['moving_to']
+            metadata = getattr(params, 'ti', None)
+            if metadata is not None:
+                files = metadata.files()
+                names = [files.file_path(i) for i in range(files.num_files())]
+                source_files = any((Path(row['path']) / name).is_file() for name in names)
+                target_files = any((Path(destination) / name).is_file() for name in names)
+            else:
+                # Without file metadata the destination cannot be distinguished from unrelated media.
+                source_files = target_files = True
+            if target_files and not source_files:
+                row['path'] = destination
+                recheck = True
+            elif target_files and source_files:
+                row['error'] = 'Interrupted move left files in both ' + row['path'] + ' and ' + destination + '. Keep both folders and resolve the move before resuming.'
+                row['pause_reason'] = 'storage_error'
+                row['storage_error'] = row['error']
+            row['moving_to'] = ''
+        params.save_path = row['path']
+        params.flags |= self.lt.torrent_flags.auto_managed
+        params.flags &= ~self.lt.torrent_flags.paused
+        if row.get('pause_reason'):
+            params.flags &= ~self.lt.torrent_flags.auto_managed
+            params.flags |= self.lt.torrent_flags.paused
+        self._observed[tid] = (
+            max(int(getattr(params, 'total_downloaded', 0)), row.get('native_downloaded', 0)) if blob else 0,
+            max(int(getattr(params, 'total_uploaded', 0)), row.get('native_uploaded', 0)) if blob else 0)
+        self._bases[tid] = (int(getattr(params, 'total_downloaded', 0)), int(getattr(params, 'total_uploaded', 0)))
+        handle = self.session.add_torrent(params)
+        self._handles[tid] = handle
+        if row.get('pause_reason'):
+            self._stop(handle)
+        if recheck:
+            handle.force_recheck()
+        self._save(tid)
+
+    def _cmd_add(self, torrent, kind):
+        if kind not in ('movie', 'tv'):
+            raise TorrentError('Torrent kind must be movie or tv.')
+        magnet = torrent.get('magnetUri', '')
+        params = self.lt.parse_magnet_uri(magnet)
+        hashes = params.info_hashes
+        tid = str(hashes.v1 if hashes.has_v1() else hashes.v2).lower()
+        supplied = str(torrent.get('hash', tid)).lower()
+        if supplied != tid or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', tid):
+            raise TorrentError('Magnet info hash does not match the torrent.')
+        if tid in self._rows:
+            if tid not in self._handles:
+                raise TorrentError(self._rows[tid].get('error') or 'Torrent recovery failed. Resume it to retry.')
+            return {'torrentId': tid, 'duplicate': True}
+        root = Path(self.settings.get('downloadFolder') or self.data_dir / 'downloads').expanduser().resolve()
+        staging = root / '.couchcue-staging' / tid
+        staging.mkdir(parents=True, exist_ok=True)
+        destination = self.settings.get('moviesFolder' if kind == 'movie' else 'tvFolder') or str(staging)
+        row = {'magnet': magnet, 'kind': kind, 'destination': str(Path(destination).expanduser().resolve()),
+               'path': str(staging), 'pause_reason': '', 'ratio_override': False,
+               'downloaded': 0, 'uploaded': 0, 'moving_to': '', 'error': '', 'name': torrent.get('title', tid)}
+        self._rows[tid] = row
+        self._save(tid)  # Registry is durable before the native add or HTTP acknowledgement.
+        try:
+            self._restore(tid, row, None)
+            self._request_resume(tid)
+        except Exception as exc:
+            row['error'] = 'Add failed: ' + str(exc)
+            self._save(tid)
+            raise TorrentError(row['error']) from exc
+        return {'torrentId': tid, 'duplicate': False}
+
+    def _get(self, tid):
+        if tid not in self._rows:
+            raise TorrentError('This torrent is no longer tracked. Refresh the list.')
+        return self._rows[tid], self._handles.get(tid)
+
+    def _stop(self, handle):
+        handle.unset_flags(self.lt.torrent_flags.auto_managed)
+        handle.pause()
+
+    def _cmd_pause(self, tid):
+        row, handle = self._get(tid)
+        row['pause_reason'] = 'manual'
+        self._save(tid)
+        if handle:
+            self._stop(handle)
+        self._request_resume(tid)
+        return {'message': 'Torrent paused.'}
+
+    def _cmd_resume(self, tid):
+        row, handle = self._get(tid)
+        if row.get('storage_error') or row.get('pause_reason') == 'storage_error':
+            raise TorrentError(row.get('storage_error') or row['error'])
+        if not handle:
+            self._restore(tid, row, None)
+            handle = self._handles[tid]
+        if row.get('pause_reason') in ('ratio', 'seeding_stopped'):
+            row['ratio_override'] = True
+        row['pause_reason'] = ''
+        row['error'] = ''
+        self._save(tid)
+        handle.set_flags(self.lt.torrent_flags.auto_managed)
+        handle.resume()
+        self._request_resume(tid)
+        return {'message': 'Torrent resumed.'}
+
+    def _cmd_remove(self, tid):
+        row, handle = self._get(tid)
+        if row.get('moving_to'):
+            raise TorrentError('Wait for the file move to finish before removing this torrent.')
+        # Delete before removing the native handle. Late alerts must never recreate this row.
+        self.db.execute('DELETE FROM torrents WHERE id=?', (tid,))
+        self.db.commit()
+        del self._rows[tid]
+        self._handles.pop(tid, None)
+        self._pending.discard(tid)
+        self._observed.pop(tid, None)
+        self._bases.pop(tid, None)
+        if handle:
+            self.session.remove_torrent(handle)  # No delete_files flag: user data is always kept.
+        return {'message': 'Torrent removed. Downloaded files were kept.'}
+
+    def _cmd_settings(self, settings):
+        native = self._session_settings(settings)
+        self.session.apply_settings(native)
+        self.settings = dict(settings)
+        for tid, row in self._rows.items():
+            if row.get('pause_reason') in ('ratio', 'seeding_stopped'):
+                row['pause_reason'] = ''
+                handle = self._handles.get(tid)
+                if handle:
+                    handle.set_flags(self.lt.torrent_flags.auto_managed)
+                    handle.resume()
+                self._save(tid)
+        self._policy()
+        self._checkpoint()
+
+    def _cmd_relocate(self, tid, destination):
+        row, handle = self._get(tid)
+        if not isinstance(destination, str) or not destination.strip() or not Path(destination).is_absolute():
+            raise TorrentError('Choose an absolute destination folder.')
+        destination = str(Path(destination).expanduser().resolve())
+        if row.get('moving_to'):
+            raise TorrentError('A move is already in progress.')
+        if not handle:
+            raise TorrentError('Torrent recovery failed. Resume the torrent before moving it.')
+        if handle.status().is_finished:
+            self._move(tid, destination)
+            message = 'Move requested. Couch Cue is moving the files.' if row.get('moving_to') else 'Already in this folder.'
+        else:
+            row['destination'] = destination
+            self._save(tid)
+            message = 'Folder saved. Couch Cue will move the files when the download finishes.'
+        return {'message': message}
+
+    def _move(self, tid, destination):
+        row, handle = self._get(tid)
+        if os.path.normcase(row['path']) == os.path.normcase(destination):
+            row['destination'] = destination
+            self._save(tid)
+            return
+        info = handle.torrent_file()
+        if info is None:
+            raise TorrentError('Torrent metadata is not available yet.')
+        files = info.files()
+        for index in range(files.num_files()):
+            relative = Path(files.file_path(index))
+            target = Path(destination) / relative
+            # Refuse existing files; native fail_if_exist is an additional conflict check.
+            if relative.is_absolute() or '..' in relative.parts or target.exists():
+                raise TorrentError('Destination already contains torrent files. Choose another folder.')
+        if not Path(destination).is_dir():
+            raise TorrentError('Destination folder is unavailable. Reconnect its drive or choose another folder.')
+        row['destination'] = destination
+        row['moving_to'] = destination
+        row['error'] = ''
+        self._save(tid)
+        try:
+            handle.move_storage(destination, self.lt.move_flags_t.fail_if_exist)
+        except Exception:
+            row['moving_to'] = ''
+            self._save(tid)
+            raise
+
+    def _counters(self, tid, status):
+        base = self._bases.get(tid, (0, 0))
+        # all_time counters update on native ticks; session payload counters capture fast transfers.
+        current = (max(int(status.all_time_download), base[0] + int(getattr(status, 'total_payload_download', 0))),
+                   max(int(status.all_time_upload), base[1] + int(getattr(status, 'total_payload_upload', 0))))
+        previous = self._observed.get(tid, (0, 0))
+        row = self._rows[tid]
+        row['downloaded'] += max(0, current[0] - previous[0])
+        row['uploaded'] += max(0, current[1] - previous[1])
+        self._observed[tid] = (max(current[0], previous[0]), max(current[1], previous[1]))
+        row['native_downloaded'], row['native_uploaded'] = self._observed[tid]
+
+    def _policy(self):
+        for tid, handle in list(self._handles.items()):
+            row = self._rows[tid]
+            status = handle.status()
+            self._counters(tid, status)
+            if status.is_finished and not row.get('moving_to') and not row.get('error') and os.path.normcase(row['path']) != os.path.normcase(row['destination']):
+                try:
+                    self._move(tid, row['destination'])
+                except Exception as exc:
+                    row['error'] = str(exc)
+                    self._save(tid)
+            if status.is_finished and not row.get('pause_reason') and not row.get('ratio_override'):
+                mode = self.settings.get('seedingMode', 'ratio')
+                denominator = max(row['downloaded'], int(status.total_wanted), 1)
+                if mode == 'stop' or (mode == 'ratio' and row['uploaded'] / denominator >= float(self.settings.get('seedRatio', 1.0))):
+                    row['pause_reason'] = 'seeding_stopped' if mode == 'stop' else 'ratio'
+                    self._save(tid)
+                    self._stop(handle)
+                    self._request_resume(tid)
+
+    def _request_resume(self, tid):
+        if tid in self._handles and tid not in self._pending:
+            self._pending.add(tid)
+            try:
+                self._handles[tid].save_resume_data(self.lt.save_resume_flags_t.save_info_dict)
+            except Exception:
+                self._pending.discard(tid)
+
+    def _checkpoint(self, request_resume=True):
+        for tid in list(self._rows):
+            if tid in self._handles:
+                self._counters(tid, self._handles[tid].status())
+            self._save(tid)
+            if request_resume:
+                self._request_resume(tid)
+
+    def _alerts(self):
+        for alert in self.session.pop_alerts():
+            handle = getattr(alert, 'handle', None)
+            tid = next((key for key, value in self._handles.items() if value == handle), None)
+            if tid is None:
+                continue
+            row = self._rows[tid]
+            name = type(alert).__name__
+            if name == 'save_resume_data_alert':
+                self._pending.discard(tid)
+                self._save(tid, bytes(self.lt.write_resume_data_buf(alert.params)))
+            elif name == 'save_resume_data_failed_alert':
+                self._pending.discard(tid)
+            elif name == 'storage_moved_alert':
+                row['path'] = str(alert.storage_path())
+                row['moving_to'] = ''
+                row['error'] = ''
+                self._save(tid)
+                self._request_resume(tid)
+            elif name == 'storage_moved_failed_alert':
+                row['moving_to'] = ''
+                row['error'] = 'File move failed: ' + alert.message()
+                self._save(tid)
+            elif name in ('torrent_finished_alert', 'metadata_received_alert', 'torrent_paused_alert'):
+                self._checkpoint()
+            elif name in ('torrent_error_alert', 'file_error_alert'):
+                row['error'] = alert.message()
+                self._save(tid)
+
+    def _cmd_list(self, limit, offset):
+        limit, offset = max(1, min(500, int(limit))), max(0, int(offset))
+        result = []
+        for tid, row in list(self._rows.items())[offset:offset + limit]:
+            handle = self._handles.get(tid)
+            status = handle.status() if handle else None
+            if status:
+                self._counters(tid, status)
+            reason = row.get('pause_reason', '')
+            error = row.get('error', '')
+            complete = bool(status and status.is_finished)
+            paused = bool(status and status.flags & self.lt.torrent_flags.paused)
+            state = 'Error' if error else ('Paused' if reason else ('Queued' if paused else ('Seeding' if complete else 'Downloading')))
+            if status and not error and not reason and not paused and not complete and not status.has_metadata:
+                state = 'Paused' if reason else 'Downloading metadata'
+            done = int(status.total_wanted_done) if status else 0
+            wanted = int(status.total_wanted) if status else 0
+            rate = int(status.download_payload_rate) if status else 0
+            result.append({'torrent_id': tid, 'name': status.name if status and status.name else row['name'],
+                           'state': state, 'progress': float(status.progress) * 100 if status else 0,
+                           'download_payload_rate': rate, 'upload_payload_rate': int(status.upload_payload_rate) if status else 0,
+                           'eta': int((wanted - done) / rate) if rate else None,
+                           'total_wanted': wanted, 'total_done': done,
+                           'num_peers': int(status.num_peers) if status else 0, 'num_seeds': int(status.num_seeds) if status else 0,
+                           'is_finished': complete, 'moving': bool(row.get('moving_to')), 'moving_to': row.get('moving_to', ''),
+                           'download_location': row['path'], 'move_completed': True, 'move_completed_path': row['destination'],
+                           'pause_reason': reason, 'error': error, 'ratio': row['uploaded'] / max(row['downloaded'], wanted, 1),
+                           'total_payload_download': row['downloaded'], 'total_payload_upload': row['uploaded'], 'kind': row['kind']})
+        return {'items': result, 'total': len(self._rows), 'limit': limit, 'offset': offset}

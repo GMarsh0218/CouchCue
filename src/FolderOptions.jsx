@@ -51,30 +51,65 @@ export function FolderBrowser({ api, initialPath = '', onSelect, onClose }) {
   </section>;
 }
 
-export function OptionsPage({ api }) {
+const defaults = { tvFolder: '', moviesFolder: '', downloadFolder: '', downloadLimitKiB: 0, uploadLimitKiB: 0, maxDownloads: 3, seedingMode: 'ratio', seedRatio: 1 };
+export function OptionsPage({ api, canManageFolders = false }) {
   const [folders, setFolders] = useState(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [browsing, setBrowsing] = useState('');
   const [retry, setRetry] = useState(0);
+  const [libraries, setLibraries] = useState(null);
+  const [finding, setFinding] = useState(false);
+  async function findLibraries() {
+    setFinding(true); setError(''); setLibraries(null);
+    try { setLibraries(await api('/media-libraries')); }
+    catch (err) { setError(err.message); }
+    finally { setFinding(false); }
+  }
   useEffect(() => {
     const controller = new AbortController();
     setError('');
-    api('/options', { signal: controller.signal }).then(setFolders).catch(err => { if (!controller.signal.aborted) setError(err.message); });
+    api('/options', { signal: controller.signal }).then(data => setFolders({ ...defaults, ...data })).catch(err => { if (!controller.signal.aborted) setError(err.message); });
     return () => controller.abort();
   }, [retry]);
+  function edit(key, value) { setFolders(current => ({ ...current, [key]: value })); setMessage(''); }
   async function save(e) {
-    e.preventDefault(); setSaving(true); setError(''); setMessage('');
-    try { setFolders(await api('/options', { method: 'POST', body: JSON.stringify(folders) })); setMessage('Folders saved on the server PC. Available to every paired device.'); }
+    e.preventDefault(); setError(''); setMessage('');
+    const values = { ...folders };
+    if (!canManageFolders) for (const key of ['tvFolder', 'moviesFolder', 'downloadFolder']) delete values[key];
+    for (const key of ['downloadLimitKiB', 'uploadLimitKiB', 'maxDownloads']) {
+      values[key] = Number(folders[key]);
+      if (String(folders[key]).trim() === '' || !Number.isSafeInteger(values[key]) || values[key] < (key === 'maxDownloads' ? 1 : 0) || values[key] > (key === 'maxDownloads' ? 100 : 2097151)) {
+        setError('Enter whole numbers: speed limits must be between 0 and 2,097,151 KiB/s, and simultaneous downloads between 1 and 100.'); return;
+      }
+    }
+    values.seedRatio = Number(folders.seedRatio);
+    if (!Number.isFinite(values.seedRatio) || values.seedRatio <= 0 || values.seedRatio > 1000) { setError('The share ratio must be greater than zero and no more than 1,000.'); return; }
+    if (canManageFolders && !values.downloadFolder.trim()) { setError('Choose a download folder.'); return; }
+    setSaving(true);
+    try { setFolders({ ...defaults, ...await api('/options', { method: 'POST', body: JSON.stringify(values) }) }); setMessage('Settings saved on your computer. Available to every paired device.'); }
     catch (err) { setError(err.message); }
     finally { setSaving(false); }
   }
-  return <section className="options-page"><h2>Options</h2><p>Choose where to move TV shows and movies. These folders are saved on the server PC and shared across your paired devices. Deluge must see the same absolute folder paths as this PC.</p>
-    {error && <p className="error-text" role="alert">{error} <button className="text-button" onClick={() => setRetry(r => r + 1)}>Reload</button></p>}
-    {!folders ? <p role="status">{error ? 'Could not load options.' : 'Loading folders…'}</p> : <form onSubmit={save}>{[['tvFolder', 'TV Show folder'], ['moviesFolder', 'Movies folder']].map(([key, label]) => <div className="folder-setting" key={key}><label htmlFor={key}>{label}</label><div className="folder-path"><input id={key} value={folders[key]} disabled={saving || Boolean(browsing)} onChange={e => { setFolders({ ...folders, [key]: e.target.value }); setMessage(''); }} placeholder="Select a folder on the PC"/><button className="secondary" type="button" disabled={saving || Boolean(browsing)} onClick={() => setBrowsing(key)}>Browse PC</button></div></div>)}<button className="primary" disabled={saving || Boolean(browsing)}>{saving ? 'Saving…' : 'Save options'}</button></form>}
+  const locked = saving || finding || Boolean(browsing);
+  return <section className="options-page"><h2>Settings</h2><p>Downloads start in the download folder. Completed movies and TV shows move to their selected folders, if set. Folder changes apply to new downloads only; existing downloads keep their destination, including any folder chosen with Move download.</p>
+    {!canManageFolders && <p className="notice">Folder locations are read-only here. Change them in Settings on the computer running Couch Cue.</p>}
+    {error && <p className="error-text" role="alert">{error}{!folders && <button className="text-button" onClick={() => setRetry(r => r + 1)}>Reload</button>}</p>}
+    {!folders ? <p role="status">{error ? 'Could not load options.' : 'Loading options…'}</p> : <form onSubmit={save}>{[['tvFolder', 'TV Show folder'], ['moviesFolder', 'Movies folder'], ['downloadFolder', 'Download folder']].map(([key, label]) => <div className="folder-setting" key={key}><label htmlFor={key}>{label}</label><div className="folder-path"><input id={key} required={key === 'downloadFolder'} value={folders[key]} readOnly={!canManageFolders} disabled={locked} onChange={e => edit(key, e.target.value)} placeholder="Select a folder on the PC"/>{canManageFolders && <button className="secondary" type="button" disabled={locked} onClick={() => setBrowsing(key)}>Browse PC</button>}</div></div>)}
+      {canManageFolders && <section aria-label="Import media library folders">
+        <button type="button" className="secondary" disabled={locked} onClick={findLibraries}>{finding ? 'Finding libraries...' : 'Find Jellyfin / Plex folders'}</button>
+        {libraries && <><p role="status">{libraries.items.length ? 'Choose a folder below, then Save settings to keep it.' : libraries.servers.length ? 'Local server data found, but no accessible TV or movie folders were found.' : 'No local Jellyfin or Plex library data found in the supported locations.'}</p>
+          {libraries.items.map((item, index) => <div className="folder-setting" key={index}><span>{item.source} · {item.name} · {item.kind === 'tvFolder' ? 'TV' : 'Movies'}</span><p className="folder-current">{item.path}</p><button type="button" className="secondary" disabled={locked} onClick={() => { edit(item.kind, item.path); setMessage('Folder selected. Save settings to keep it.'); }}>Use for {item.kind === 'tvFolder' ? 'TV' : 'Movies'}</button></div>)}
+          {libraries.warnings.map((warning, index) => <p key={index} className="error-text">{warning}</p>)}
+        </>}
+      </section>}
+      <div className="download-settings">{[['downloadLimitKiB', 'Download speed limit (KiB/s)', 0], ['uploadLimitKiB', 'Upload speed limit (KiB/s)', 0], ['maxDownloads', 'Simultaneous downloads', 1]].map(([key, label, min]) => <div className="folder-setting" key={key}><label htmlFor={key}>{label}</label><input id={key} type="number" required min={min} max={key === 'maxDownloads' ? 100 : 2097151} step="1" value={folders[key]} disabled={locked} onChange={e => edit(key, e.target.value)}/>{min === 0 && <small>0 means unlimited. 1 KiB/s = 1,024 bytes per second.</small>}</div>)}</div>
+      <div className="folder-setting"><label htmlFor="seedingMode">After downloading</label><select id="seedingMode" value={folders.seedingMode} disabled={locked} onChange={e => edit('seedingMode', e.target.value)}><option value="ratio">Share until target ratio</option><option value="unlimited">Keep sharing</option><option value="stop">Stop sharing</option></select><small>Sharing uploads downloaded files to other people.</small></div>
+      {folders.seedingMode === 'ratio' && <div className="folder-setting"><label htmlFor="seedRatio">Target share ratio</label><input id="seedRatio" type="number" required min="0" max="1000" step="any" value={folders.seedRatio} disabled={locked} onChange={e => edit('seedRatio', e.target.value)}/><small>A ratio of 1 means you have uploaded as much as you downloaded. Downloads pause at the target. Choose Resume to keep sharing beyond it.</small></div>}
+      <button className="primary" disabled={locked}>{saving ? 'Saving…' : 'Save settings'}</button></form>}
     {message && <p role="status">{message}</p>}
-    {browsing && <FolderBrowser api={api} initialPath={folders[browsing]} onClose={() => setBrowsing('')} onSelect={path => { setFolders({ ...folders, [browsing]: path }); setBrowsing(''); setMessage(''); }}/>}
+    {canManageFolders && browsing && <FolderBrowser api={api} initialPath={folders[browsing]} onClose={() => setBrowsing('')} onSelect={path => { edit(browsing, path); setBrowsing(''); }}/>}
   </section>;
 }
 
@@ -101,14 +136,14 @@ export function MoveTorrent({ api, torrent, Dialog, onClose, onMoved }) {
     e.preventDefault();
     if (!moveEnabled) return;
     setBusy(true); setError('');
-    try { const result = await api('/deluge/move', { method: 'POST', body: JSON.stringify({ torrentId: torrent.torrent_id, folder, ...(folder === 'custom' ? { destination: custom } : {}) }) }); onMoved(result.message); }
+    try { const result = await api('/downloads/move', { method: 'POST', body: JSON.stringify({ torrentId: torrent.torrent_id, folder, ...(folder === 'custom' ? { destination: custom } : {}) }) }); onMoved(result.message); }
     catch (err) { setError(err.message); }
     finally { setBusy(false); }
   }
-  return <Dialog label="Move torrent download" onClose={() => { if (!busy) onClose(); }}><h2>Move download</h2><p>{torrent.name || 'Torrent'}</p><p>{torrent.is_finished ? 'Deluge will move the downloaded files and keep tracking the torrent.' : 'Deluge will move the files to this folder when the download finishes.'}</p>
+  return <Dialog label="Move torrent download" onClose={() => { if (!busy) onClose(); }}><h2>Move download</h2><p>{torrent.name || 'Torrent'}</p><p>{torrent.is_finished ? 'The downloaded files will move to this folder.' : 'The files will move to this folder when the download finishes.'}</p>
     {error && <p className="error-text" role="alert">{error}{!folders && <button className="text-button" onClick={() => setRetry(r => r + 1)}>Retry</button>}</p>}
-    {folders && !moveEnabled && <p role="status">Folder moves are unavailable. Configure TorrentAPI and ensure Deluge sees the same absolute paths as this PC. For a remote daemon with matching shared mounts, set TORRENT_API_SHARED_FILESYSTEM=true on the server and restart Couch Cue.</p>}
-    {!folders ? <p role="status">{error ? 'Could not load folders.' : 'Loading folders…'}</p> : moveEnabled && <form onSubmit={move}><label htmlFor="move-destination">Destination on the PC</label><select id="move-destination" value={folder} disabled={busy || browsing} onChange={e => setFolder(e.target.value)}><option value="moviesFolder" disabled={!folders.moviesFolder}>Movies{!folders.moviesFolder ? ' — set in Options' : ''}</option><option value="tvFolder" disabled={!folders.tvFolder}>TV Show{!folders.tvFolder ? ' — set in Options' : ''}</option><option value="custom">Another folder…</option></select>{folder === 'custom' ? <div className="folder-path"><input aria-label="Destination folder path" value={custom} disabled={busy || browsing} onChange={e => setCustom(e.target.value)} placeholder="Absolute PC folder path"/><button type="button" className="secondary" disabled={busy || browsing} onClick={() => setBrowsing(true)}>Browse PC</button></div> : <p className="folder-current">{folders[folder]}</p>}<button className="primary full" disabled={busy || browsing || !(folder === 'custom' ? custom.trim() : folders[folder])}>{busy ? 'Requesting…' : torrent.is_finished ? 'Move download' : 'Move when finished'}</button></form>}
+    {folders && !moveEnabled && <p role="status">Folder moves are unavailable. Restart Couch Cue on your computer and try again.</p>}
+    {!folders ? <p role="status">{error ? 'Could not load folders.' : 'Loading folders…'}</p> : moveEnabled && <form onSubmit={move}><label htmlFor="move-destination">Destination on the PC</label><select id="move-destination" value={folder} disabled={busy || browsing} onChange={e => setFolder(e.target.value)}><option value="moviesFolder" disabled={!folders.moviesFolder}>Movies{!folders.moviesFolder ? ' — set in Settings' : ''}</option><option value="tvFolder" disabled={!folders.tvFolder}>TV Show{!folders.tvFolder ? ' — set in Settings' : ''}</option><option value="custom">Another folder…</option></select>{folder === 'custom' ? <div className="folder-path"><input aria-label="Destination folder path" value={custom} disabled={busy || browsing} onChange={e => setCustom(e.target.value)} placeholder="Absolute PC folder path"/><button type="button" className="secondary" disabled={busy || browsing} onClick={() => setBrowsing(true)}>Browse PC</button></div> : <p className="folder-current">{folders[folder]}</p>}<button className="primary full" disabled={busy || browsing || !(folder === 'custom' ? custom.trim() : folders[folder])}>{busy ? 'Requesting…' : torrent.is_finished ? 'Move download' : 'Move when finished'}</button></form>}
     {browsing && <FolderBrowser api={api} initialPath={custom} onClose={() => setBrowsing(false)} onSelect={path => { setCustom(path); setBrowsing(false); }}/>}
   </Dialog>;
 }

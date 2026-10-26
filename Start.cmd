@@ -5,6 +5,8 @@ where node >nul 2>&1
 if errorlevel 1 goto missing_node
 where npm.cmd >nul 2>&1
 if errorlevel 1 goto missing_node
+call node scripts/setup-python.cjs
+if errorlevel 1 goto failed
 if not exist node_modules (
   echo Installing dependencies...
   call npm ci

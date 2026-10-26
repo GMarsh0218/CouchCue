@@ -16,9 +16,9 @@ async function start(page, respond = () => undefined) {
     const url = new URL(request.url());
     let result = await respond(url, request);
     if (!result) {
-      if (url.pathname === '/api/status') result = reply({ name: 'Test PC', delugeConfigured: true, torrentMoveEnabled: true });
+      if (url.pathname === '/api/status') result = reply({ name: 'Test PC', online: true, torrentEngineReady: true, torrentEngineError: null, torrentMoveEnabled: true, canManageFolders: true });
       else if (url.pathname === '/api/search') result = reply({ items: [firstMovie], hasMore: false, pageComplete: true, warnings: [] });
-      else if (url.pathname === '/api/options') result = reply({ tvFolder: '', moviesFolder: 'C:\\Media' });
+      else if (url.pathname === '/api/options') result = reply({ tvFolder: '', moviesFolder: 'C:\\Media', downloadFolder: 'C:\\Downloads\\CouchCue', downloadLimitKiB: 0, uploadLimitKiB: 0, maxDownloads: 3, seedingMode: 'ratio', seedRatio: 1 });
       else if (url.pathname === '/api/folders') result = reply(folder(url.searchParams.get('path')));
       else if (url.pathname === '/api/selections') result = reply({ receiptId: 'test-receipt', handlerStatus: 'succeeded' });
       else if (['/api/inbox', '/api/torrents', '/api/seasons'].includes(url.pathname)) result = reply({ items: [] });
@@ -31,7 +31,7 @@ async function start(page, respond = () => undefined) {
 }
 
 async function openFolders(page) {
-  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Options', exact: true }).click();
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
   await page.getByRole('button', { name: 'Browse PC', exact: true }).nth(1).click();
 }
 
@@ -157,13 +157,13 @@ test('partial catalog pages must be retried and retain healthy provider results'
 test('remote move restrictions are explained without allowing a move request', async ({ page }) => {
   let moves = 0;
   await start(page, url => {
-    if (url.pathname === '/api/status') return reply({ name: 'Test PC', delugeConfigured: true, torrentMoveEnabled: false });
-    if (url.pathname === '/api/deluge/torrents') return reply({
+    if (url.pathname === '/api/status') return reply({ name: 'Test PC', online: true, torrentEngineReady: true, torrentEngineError: null, torrentMoveEnabled: false });
+    if (url.pathname === '/api/downloads') return reply({
       items: [{ torrent_id: 'ab'.repeat(20), name: 'Test download', progress: 100, state: 'Seeding', is_finished: true }], total: 1,
     });
-    if (url.pathname === '/api/deluge/move') { moves += 1; return reply({ message: 'Unexpected move' }); }
+    if (url.pathname === '/api/downloads/move') { moves += 1; return reply({ message: 'Unexpected move' }); }
   });
-  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Torrents', exact: true }).click();
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
   await page.getByRole('button', { name: 'Move download', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Move torrent download' });
   await expect(dialog.getByText('Folder moves are unavailable.', { exact: false })).toBeVisible();
@@ -187,7 +187,7 @@ test('persisted hook warnings remain visible in inbox and selected details', asy
   await start(page, url => url.pathname === '/api/inbox' ? reply({ items: [{
     ...firstMovie, receiptId: 'saved', receivedAt: '2026-10-24T12:00:00Z', handlerStatus: 'failed', handlerWarning: warning,
   }] }) : undefined);
-  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Sent to computer', exact: true }).click();
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Inbox', exact: true }).click();
   await expect(page.locator('.card')).toContainText(warning);
   await page.getByRole('heading', { name: 'First movie', exact: true }).click();
   await expect(page.getByRole('dialog', { name: 'First movie', exact: true })).toContainText(warning);
@@ -198,4 +198,201 @@ test('TV sorting scope is visible at phone widths', async ({ page }) => {
   await start(page);
   await page.getByRole('combobox', { name: 'Sort results' }).selectOption('rating');
   await expect(page.getByText('TV sorting compares loaded titles.', { exact: true })).toBeVisible();
+});
+
+
+test('remove torrent keeps files, prevents duplicate requests and refreshes the list', async ({ page }) => {
+  let removed = false, calls = 0, release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await start(page, async (url, request) => {
+    if (url.pathname === '/api/downloads') return reply({
+      items: removed ? [] : [{ torrent_id: 'ab'.repeat(20), name: 'Keep this movie', state: 'Seeding', progress: 100 }], total: removed ? 0 : 1,
+    });
+    if (url.pathname === '/api/downloads/remove') {
+      calls += 1;
+      expect(request.method()).toBe('POST');
+      expect(request.postDataJSON()).toEqual({ torrentId: 'ab'.repeat(20) });
+      await pending;
+      removed = true;
+      return reply({ message: 'Torrent removed. Downloaded files were kept.' });
+    }
+  });
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
+  await page.getByRole('button', { name: 'Remove torrent (keep files)', exact: true }).click();
+  try { await expect(page.getByRole('button', { name: 'Removing…', exact: true })).toBeDisabled(); }
+  finally { release(); }
+  await expect(page.getByText('Torrent removed. Downloaded files were kept.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Keep this movie' })).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Your download queue is empty.' })).toBeVisible();
+  expect(calls).toBe(1);
+});
+
+test('failed torrent removal leaves the torrent listed and allows retry', async ({ page }) => {
+  await start(page, url => {
+    if (url.pathname === '/api/downloads') return reply({ items: [{ torrent_id: 'ab'.repeat(20), name: 'Keep this movie', state: 'Seeding' }], total: 1 });
+    if (url.pathname === '/api/downloads/remove') return reply({ error: 'Removal unavailable. Restart Couch Cue.' }, 502);
+  });
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
+  await page.getByRole('button', { name: 'Remove torrent (keep files)', exact: true }).click();
+  await expect(page.getByRole('alert')).toHaveText('Removal unavailable. Restart Couch Cue.');
+  await expect(page.getByRole('heading', { name: 'Keep this movie' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Remove torrent (keep files)', exact: true })).toBeEnabled();
+});
+
+
+test('pause and resume refresh the queue and explain a reached ratio', async ({ page }) => {
+  let state = 'Paused', reason = 'ratio_reached';
+  const actions = [];
+  await start(page, (url, request) => {
+    if (url.pathname === '/api/downloads') return reply({ items: [{ torrent_id: 'ab'.repeat(20), name: 'Sharing movie', state, progress: 100, ratio: 1.25, pause_reason: reason, error: '' }], total: 1 });
+    if (['/api/downloads/pause', '/api/downloads/resume'].includes(url.pathname)) {
+      expect(request.postDataJSON()).toEqual({ torrentId: 'ab'.repeat(20) });
+      actions.push(url.pathname);
+      state = url.pathname.endsWith('/resume') ? 'Seeding' : 'Paused'; reason = '';
+      return reply({ message: state === 'Seeding' ? 'Download resumed.' : 'Download paused.' });
+    }
+  });
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
+  await expect(page.getByText('1.25', { exact: true })).toBeVisible();
+  await expect(page.getByText('Resume to continue sharing beyond the target ratio.', { exact: false })).toBeVisible();
+  await page.getByRole('button', { name: 'Resume', exact: true }).click();
+  await expect(page.getByText('Download resumed.', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeVisible();
+  expect(actions).toEqual(['/api/downloads/resume', '/api/downloads/pause']);
+});
+
+test('download options save numeric limits and all seeding modes', async ({ page }) => {
+  const saved = [];
+  await start(page, (url, request) => {
+    if (url.pathname === '/api/options' && request.method() === 'POST') { saved.push(request.postDataJSON()); return reply(request.postDataJSON()); }
+  });
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
+  await expect(page.getByLabel('Download folder', { exact: true })).not.toHaveValue('');
+  await page.getByLabel('Download speed limit (KiB/s)', { exact: true }).fill('512');
+  await page.getByLabel('Upload speed limit (KiB/s)', { exact: true }).fill('0');
+  await page.getByLabel('Simultaneous downloads', { exact: true }).fill('4');
+  await page.getByLabel('Target share ratio', { exact: true }).fill('1.5');
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await expect(page.getByText('Settings saved on your computer.', { exact: false })).toBeVisible();
+  expect(saved[0]).toMatchObject({ downloadLimitKiB: 512, uploadLimitKiB: 0, maxDownloads: 4, seedingMode: 'ratio', seedRatio: 1.5 });
+  for (const mode of ['unlimited', 'stop']) {
+    await page.getByLabel('After downloading', { exact: true }).selectOption(mode);
+    await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+    await expect(page.getByText('Settings saved on your computer.', { exact: false })).toBeVisible();
+    expect(saved.at(-1).seedingMode).toBe(mode);
+  }
+});
+
+test('an unavailable download engine leaves catalog and inbox usable', async ({ page }) => {
+  const unavailable = 'The download service could not start.';
+  await start(page, url => {
+    if (url.pathname === '/api/status') return reply({ name: 'Test PC', online: true, torrentEngineReady: false, torrentEngineError: unavailable, torrentMoveEnabled: false });
+    if (url.pathname === '/api/torrents') return reply({ items: [{ hash: 'ab'.repeat(20), quality: '1080p' }] });
+    if (url.pathname === '/api/inbox') return reply({ items: [firstMovie] });
+  });
+  await page.getByRole('heading', { name: 'First movie', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Download', exact: true })).toBeDisabled();
+  await expect(page.getByText(unavailable, { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Save to inbox', exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  const nav = page.getByRole('navigation', { name: 'Main navigation' });
+  await nav.getByRole('button', { name: 'Downloads', exact: true }).click();
+  await expect(page.getByRole('alert')).toHaveText(unavailable);
+  await nav.getByRole('button', { name: 'Inbox', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'First movie', exact: true })).toBeVisible();
+});
+
+test('a failed pause leaves controls available and shows the torrent error', async ({ page }) => {
+  await start(page, url => {
+    if (url.pathname === '/api/downloads') return reply({ items: [{ torrent_id: 'ab'.repeat(20), name: 'Problem download', state: 'Error', error: 'Disk is full.' }], total: 1 });
+    if (url.pathname === '/api/downloads/pause') return reply({ error: 'Could not pause this download.' }, 502);
+  });
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
+  await expect(page.getByText('Disk is full.', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  await expect(page.getByText('Could not pause this download.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Pause', exact: true })).toBeEnabled();
+});
+
+
+test('download adds the selected catalog version and handles a duplicate', async ({ page }) => {
+  let calls = 0;
+  await start(page, (url, request) => {
+    if (url.pathname === '/api/torrents') return reply({ items: [{ hash: 'ab'.repeat(20), quality: '1080p' }] });
+    if (url.pathname === '/api/downloads' && request.method() === 'POST') {
+      calls += 1;
+      expect(request.postDataJSON()).toEqual({ kind: 'movie', id: '1', hash: 'ab'.repeat(20) });
+      return reply({ torrentId: 'ab'.repeat(20), duplicate: true });
+    }
+  });
+  await page.getByRole('heading', { name: 'First movie', exact: true }).click();
+  await page.getByRole('button', { name: 'Download', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Already in downloads.', exact: true })).toBeDisabled();
+  expect(calls).toBe(1);
+});
+
+test('invalid limits and ratios cannot be saved', async ({ page }) => {
+  let saves = 0;
+  await start(page, (url, request) => {
+    if (url.pathname === '/api/options' && request.method() === 'POST') { saves += 1; return reply(request.postDataJSON()); }
+  });
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
+  const limit = page.getByLabel('Simultaneous downloads', { exact: true });
+  await limit.fill('101');
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  expect(await limit.evaluate(el => el.validity.rangeOverflow)).toBe(true);
+  await limit.fill('3');
+  await page.getByLabel('Target share ratio', { exact: true }).fill('0');
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('The share ratio must be greater than zero');
+  expect(saves).toBe(0);
+});
+
+test('phone settings show read-only folders and save only download preferences', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  let saved;
+  await start(page, (url, request) => {
+    if (url.pathname === '/api/status') return reply({ name: 'Test PC', online: true, torrentEngineReady: true, torrentMoveEnabled: false, canManageFolders: false });
+    if (url.pathname === '/api/options' && request.method() === 'POST') {
+      saved = request.postDataJSON();
+      return reply({ ...saved, tvFolder: '', moviesFolder: 'C:\\Media', downloadFolder: 'C:\\Downloads\\CouchCue' });
+    }
+    if (url.pathname === '/api/downloads') return reply({ total: 1, items: [{ torrent_id: 'ab'.repeat(20), name: 'Test download', state: 'Paused' }] });
+  });
+  await page.locator('.mobile-nav').getByRole('button', { name: 'Settings', exact: true }).click();
+  for (const label of ['TV Show folder', 'Movies folder', 'Download folder']) {
+    await expect(page.getByLabel(label, { exact: true })).toHaveAttribute('readonly', '');
+  }
+  await expect(page.getByRole('button', { name: 'Browse PC' })).toHaveCount(0);
+  await page.getByLabel('Simultaneous downloads', { exact: true }).fill('7');
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await expect(page.getByText('Settings saved on your computer.', { exact: false })).toBeVisible();
+  expect(saved.maxDownloads).toBe(7);
+  for (const key of ['tvFolder', 'moviesFolder', 'downloadFolder']) expect(saved).not.toHaveProperty(key);
+  await page.locator('.mobile-nav').getByRole('button', { name: 'Downloads', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Test download', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Move download', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeEnabled();
+});
+
+test('local library choices fill destinations and save only when requested', async ({ page }) => {
+  let saves = 0;
+  await start(page, (url, request) => {
+    if (url.pathname === '/api/media-libraries') return reply({ servers: ['Jellyfin', 'Plex'], warnings: [], items: [
+      { source: 'Jellyfin', name: 'Series', kind: 'tvFolder', path: 'D:\\Shows' },
+      { source: 'Plex', name: 'Cinema', kind: 'moviesFolder', path: 'D:\\Movies' },
+    ] });
+    if (url.pathname === '/api/options' && request.method() === 'POST') { saves++; return reply(request.postDataJSON()); }
+  });
+  await page.getByRole('navigation').getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('button', { name: 'Find Jellyfin / Plex folders' }).click();
+  await page.getByRole('button', { name: 'Use for TV', exact: true }).click();
+  await page.getByRole('button', { name: 'Use for Movies', exact: true }).click();
+  await expect(page.getByLabel('TV Show folder', { exact: true })).toHaveValue('D:\\Shows');
+  await expect(page.getByLabel('Movies folder', { exact: true })).toHaveValue('D:\\Movies');
+  expect(saves).toBe(0);
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await expect(page.getByText('Settings saved on your computer. Available to every paired device.', { exact: true })).toBeVisible();
+  expect(saves).toBe(1);
 });
