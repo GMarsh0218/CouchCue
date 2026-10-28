@@ -150,7 +150,7 @@ test('an expired pairing code replaces the title modal with pairing', async ({ p
   await page.getByRole('button', { name: 'Save to inbox', exact: true }).click();
   await expect(page.getByRole('dialog')).toHaveCount(1);
   await expect(page.getByRole('dialog', { name: 'Connect your computer' })).toBeVisible();
-  await page.getByLabel('Pairing code', { exact: true }).fill('replacement');
+  await page.getByLabel('Connect to PC', { exact: true }).fill('replacement');
 });
 
 test('editing or failing a folder lookup cannot select the old folder', async ({ page }) => {
