@@ -129,7 +129,7 @@ for (const [sort, label, highRating, highYear] of [['rating', 'Top rated', 10, 2
     await expect(page.getByRole('button', { name: /Explore more/ })).toBeEnabled();
     await page.getByRole('button', { name: /Explore more/ }).click();
     await expect(page.locator('.card h3')).toHaveText(['Later page winner', 'First movie']);
-    await expect(page.getByText('TV sorting compares loaded titles.', { exact: false })).toBeVisible();
+    await expect(page.getByRole('combobox', { name: 'Sort results' })).toHaveAccessibleDescription('TV titles are sorted within the results loaded so far. Load more to compare more titles.');
   });
 }
 
@@ -214,8 +214,24 @@ test('persisted hook warnings remain visible in inbox and selected details', asy
 test('TV sorting scope is visible at phone widths', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await start(page);
-  await page.getByRole('combobox', { name: 'Sort results' }).selectOption('rating');
-  await expect(page.getByText('TV sorting compares loaded titles.', { exact: true })).toBeVisible();
+  const sort = page.getByRole('combobox', { name: 'Sort results' });
+  for (const kind of ['Everything', 'TV shows']) {
+    await page.getByRole('button', { name: kind, exact: true }).click();
+    await expect(sort.locator('option[value="rating"]')).toHaveText('Rating (loaded)');
+    await expect(sort.locator('option[value="newest"]')).toHaveText('Year (loaded)');
+    for (const value of ['rating', 'newest']) {
+      await sort.selectOption(value);
+      await expect(page.locator('#catalog-sort-scope')).toBeVisible();
+      await expect(sort).toHaveAccessibleDescription('TV titles are sorted within the results loaded so far. Load more to compare more titles.');
+    }
+  }
+  await page.getByRole('button', { name: 'Movies', exact: true }).click();
+  await expect(sort.locator('option[value="rating"]')).toHaveText('Top rated');
+  await expect(sort.locator('option[value="newest"]')).toHaveText('Newest release');
+  await expect(page.locator('#catalog-sort-scope')).toHaveCount(0);
+  await page.getByRole('button', { name: 'TV shows', exact: true }).click();
+  await sort.selectOption('popular');
+  await expect(page.locator('#catalog-sort-scope')).toHaveCount(0);
 });
 
 
