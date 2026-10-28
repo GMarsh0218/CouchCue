@@ -42,7 +42,7 @@ ENGINE = None
 STOPPING = False
 OPTIONS_LOCK = threading.Lock()
 # Allow validated Unicode fields even when JSON uses surrogate-pair escapes.
-POST_BODY_LIMITS = {'/api/selections': 4096, '/api/downloads': 48 * 1024,
+POST_BODY_LIMITS = {'/api/selections': 4096, '/api/inbox/remove': 4096, '/api/downloads': 48 * 1024,
                     '/api/options': 96 * 1024, '/api/downloads/move': 32 * 1024,
                     '/api/downloads/remove': 4096, '/api/downloads/pause': 4096,
                     '/api/downloads/resume': 4096}
@@ -94,6 +94,8 @@ def init_storage(pairing_code=None):
             db.execute("ALTER TABLE selections ADD COLUMN handler_status TEXT NOT NULL DEFAULT 'unknown'")
         if 'handler_warning' not in columns:
             db.execute('ALTER TABLE selections ADD COLUMN handler_warning TEXT')
+        if 'removed' not in columns:
+            db.execute('ALTER TABLE selections ADD COLUMN removed INTEGER NOT NULL DEFAULT 0')
         db.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)')
 
 
@@ -335,14 +337,33 @@ def handler_outcome(status, warning):
     return result
 
 
+def selection_key(item):
+    return (item['kind'], str(item['id']), str((item.get('season') or {}).get('id') or ''))
+
+
+def remove_inbox_item(receipt_id):
+    """Hide every receipt for a saved title/season, retaining retry idempotency."""
+    with DB_LOCK, database() as db:
+        row = db.execute('SELECT payload,removed FROM selections WHERE id=?', (receipt_id,)).fetchone()
+        if row:
+            key = selection_key(json.loads(row[0]))
+            ids = [(saved_id,) for saved_id, payload in db.execute('SELECT id,payload FROM selections WHERE removed=0 ORDER BY created DESC,rowid DESC')
+                   if selection_key(json.loads(payload)) == key]
+            if ids and ids[0][0] != receipt_id:
+                return {'removed': False, 'stale': True}
+            if ids:
+                db.executemany('UPDATE selections SET removed=1 WHERE id=?', ids)
+    return {'removed': True}
+
+
 def inbox_items():
     """Show the latest receipt per title/season, including existing duplicates."""
     items, seen = [], set()
     with database() as db:
-        rows = db.execute('SELECT id,created,payload,handler_status,handler_warning FROM selections ORDER BY created DESC, rowid DESC')
+        rows = db.execute('SELECT id,created,payload,handler_status,handler_warning FROM selections WHERE removed=0 ORDER BY created DESC, rowid DESC')
         for receipt_id, created, payload, status, warning in rows:
             item = json.loads(payload)
-            key = (item['kind'], str(item['id']), str((item.get('season') or {}).get('id') or ''))
+            key = selection_key(item)
             if key in seen:
                 continue
             seen.add(key)
@@ -514,6 +535,11 @@ class Handler(BaseHTTPRequestHandler):
                 if set(payload) & {'tvFolder', 'moviesFolder', 'downloadFolder'} and not self.require_local_folders():
                     return
                 return self.json_response(200, save_options(payload))
+            if path == '/api/inbox/remove':
+                receipt_id = payload.get('receiptId')
+                if set(payload) != {'receiptId'} or not isinstance(receipt_id, str) or not re.fullmatch(r'[a-zA-Z0-9-]{1,80}', receipt_id):
+                    raise ValueError('Select a saved entry; only receiptId is accepted.')
+                return self.json_response(200, remove_inbox_item(receipt_id))
             if path in ('/api/downloads/pause', '/api/downloads/resume'):
                 torrent_id = payload.get('torrentId')
                 if set(payload) != {'torrentId'} or not isinstance(torrent_id, str) or not re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', torrent_id):

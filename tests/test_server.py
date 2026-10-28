@@ -452,6 +452,42 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(len({item['id'] for item in items}), 50)
         self.assertEqual(items[-1]['id'], '5')
 
+    def test_remove_saved_entry_hides_duplicates_and_preserves_retry_receipts(self):
+        show = {'id': '42', 'kind': 'tv', 'title': 'TV show'}
+        season_one = {**show, 'season': {'id': '12', 'number': 1}}
+        with patch.object(server, 'on_selection') as hook:
+            for item, receipt in ((season_one, 'old'), (season_one, 'new'),
+                                  ({**show, 'season': {'id': '13', 'number': 2}}, 'other-season'),
+                                  ({'id': '42', 'kind': 'movie', 'title': 'Movie'}, 'movie')):
+                server.receive_selection(item, receipt)
+            with patch.object(server, 'require_engine') as engine:
+                self.assertTrue(self.call('/api/inbox/remove', {'receiptId': 'new'})['removed'])
+                self.assertTrue(self.call('/api/inbox/remove', {'receiptId': 'new'})['removed'])
+                engine.assert_not_called()
+            self.assertEqual({item['receiptId'] for item in self.call('/api/inbox')['items']}, {'other-season', 'movie'})
+            self.assertTrue(server.receive_selection(season_one, 'old')['duplicate'])
+            self.assertEqual(hook.call_count, 4)
+            self.assertEqual(len(self.call('/api/inbox')['items']), 2)
+            server.receive_selection(season_one, 'fresh')
+            self.assertEqual(self.call('/api/inbox')['items'][0]['receiptId'], 'fresh')
+            self.assertEqual(self.call('/api/inbox/remove', {'receiptId': 'new'}), {'removed': False, 'stale': True})
+            self.assertEqual(self.call('/api/inbox')['items'][0]['receiptId'], 'fresh')
+            server.receive_selection(season_one, 'fresher')
+            self.assertEqual(self.call('/api/inbox/remove', {'receiptId': 'fresh'}), {'removed': False, 'stale': True})
+            self.assertEqual(self.call('/api/inbox')['items'][0]['receiptId'], 'fresher')
+            self.assertEqual(hook.call_count, 6)
+
+    def test_remove_saved_entry_requires_pairing_and_valid_payload(self):
+        with self.assertRaises(HTTPError) as error:
+            self.call('/api/inbox/remove', {'receiptId': 'saved'}, code='incorrect')
+        self.assertEqual(error.exception.code, 401)
+        for payload in ({}, {'receiptId': 1}, {'receiptId': '../entry'},
+                        {'receiptId': 'saved', 'deleteFiles': True}):
+            with self.assertRaises(HTTPError) as error:
+                self.call('/api/inbox/remove', payload)
+            self.assertEqual(error.exception.code, 400)
+        self.assertTrue(self.call('/api/inbox/remove', {'receiptId': 'missing'})['removed'])
+
     def test_movie_handoff_contains_assembled_magnets(self):
         movie = {'id': 42, 'title': 'Example & Co', 'year': 2024,
                  'torrents': [{'hash': 'ab' * 20, 'quality': '1080p'}]}
