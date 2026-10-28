@@ -121,8 +121,11 @@ queue or existing files.
 
 ## Inbox and selection hook
 
-The inbox retains the newest 50 unique title/season selections in
-`data/inbox.sqlite3`. Edit `on_selection.py` to customize the Python hook, then
+The inbox is a saved list showing the newest 50 unique title/season selections
+from `data/inbox.sqlite3`. Saving does not start a download. Use **Remove from
+saved list** to hide a title/season; downloads and files are kept. Older duplicate
+receipts are hidden too, while receipt history remains stored for retry safety.
+Edit `on_selection.py` to customize the Python hook, then
 restart. It receives title/catalog metadata (`id`, `kind`, `source`, `title`,
 `year`, `imdbId`, `poster`, `summary`, `genres`, `runtime`, `rating`) plus
 `receiptId` and `receivedAt`. A selected TV season adds its verified season
