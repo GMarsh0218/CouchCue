@@ -4,6 +4,9 @@ Status: proposed implementation; no runtime changes yet. Updated October 28, 202
 
 Branch: `codex/prowlarr-support`, created from `origin/master` at `2fc9364`.
 
+Reviewed by three GPT-6.1 Terra subagents at high reasoning effort: Prowlarr/API,
+embedded engine, and catalog/UI. Runtime implementation has not started.
+
 ## Intended behavior
 
 Keep CouchCue's poster catalog and title details. Replace the default YIFY/YTS
@@ -82,8 +85,10 @@ into `download_options()` or forwarding them to `ENGINE.update_settings()`.
 Proposed environment overrides: `PROWLARR_URL`, `PROWLARR_API_KEY`, and
 `TMDB_READ_ACCESS_TOKEN`. Explicit process/environment values override saved
 settings; show when a setting is controlled by the environment. Local settings
-use the existing SQLite store, with OS file permissions protecting data at rest.
-Do not imply that SQLite encrypts credentials.
+use the existing SQLite store. Verify or restrict access to credentials and
+durable torrent metadata, including SQLite journals/WAL and backups. The current
+storage inherits filesystem permissions; do not describe that as enforced
+user-only access or imply that SQLite encrypts credentials.
 
 Use `X-Api-Key` for Prowlarr requests. Fetch system status and configured indexers
 for Test connection; report invalid credentials, unreachable server, incompatible
@@ -125,6 +130,16 @@ Treat missing source on historical movie/TV payloads as YTS/TVmaze respectively;
 new requests must provide an allowed source. Preserve retries for existing saved
 request IDs without requiring a fresh YTS lookup.
 
+For legacy release lookup, accept a paired `receiptId` and load the snapshot on
+the server. Resolve its stored IMDb ID to a verified TMDB match, then bind the
+release to the original receipt and identity. Never accept a client-supplied IMDb
+ID as the mapping authority. Historical entries can be removed or downloaded;
+disable re-saving them in the dialog and offer finding the current catalog title
+instead. Match historical selection retries by request ID and normalized stored
+identity before catalog lookup, even for removed receipts or unavailable
+providers. Infer omitted source only for that verified historical retry, not for
+arbitrary new requests. Keep the existing transactional retry/hook guarantees.
+
 ### 3. Search and normalize Prowlarr releases
 
 Add a paired endpoint such as
@@ -133,9 +148,11 @@ Resolve title/season metadata on the server; never trust a phone-supplied title
 or upstream query as proof that a release belongs to a selection.
 
 Use Prowlarr's REST `GET /api/v1/search`, limiting searches to enabled torrent
-indexers and movie/TV categories. Use verified external IDs with supported search
-parameters when available, with one bounded title/year or show/season fallback.
-Validate capability handling against actual responses during implementation;
+indexers and movie/TV categories. The REST search resource exposes `query`,
+`type`, `indexerIds`, `categories`, `limit`, and `offset`; external IDs and seasons
+must use verified structured syntax inside `query`, not invented top-level REST
+parameters. Use one bounded title/year or show/season fallback where needed.
+Validate query syntax and capability handling against actual responses;
 indexers differ in their support for structured searches. For the MVP, default
 TV release lookup to an explicitly selected numbered season; prompt for a season
 instead of implying that an arbitrary release contains every season of a show.
@@ -159,6 +176,11 @@ bounded release cache. Scope release IDs to their title/season and configuration
 generation. Return neither download URLs nor credential-bearing GUIDs to clients.
 Expired IDs instruct the user to refresh releases. A Prowlarr restart or CouchCue
 restart can require a new search; already-started downloads remain independent.
+
+Synchronize cache/in-flight updates with the configuration generation: discard
+old search completions after a settings change and recheck the generation before
+adding a resolved source to the engine. Set stable error codes such as
+`setup_required`, `expired_release`, `rate_limited`, and `upstream_unavailable`.
 
 Handle timeouts, 401/403, rate limits, disabled indexers, malformed responses, and
 empty results explicitly. Prowlarr's search API does not guarantee per-indexer
@@ -186,6 +208,12 @@ preserve reverse-proxy prefixes, and attach the API key only to that origin.
 Handle HTTP redirects explicitly with a hop limit; strip Prowlarr authentication
 on any cross-origin redirect. Permit only HTTP(S) retrieval or a validated magnet
 terminal redirect, with protection against unrelated local-service targets.
+For HTTP(S) tracker redirects, deny loopback, link-local/metadata, and private
+targets by default. Deliberate LAN tracker hosts require a local-PC allowlist;
+validate resolved addresses and the actual connection destination at every hop
+to prevent DNS rebinding. If a reverse proxy causes Prowlarr to return a different
+origin, fail with a configuration error and instructions to correct its forwarded
+host/protocol setup; do not silently rebase or trust arbitrary upstream origins.
 Reject HTML login pages, XML errors, NZBs, oversized data, and invalid bencoding.
 Apply timeouts and body limits to every hop and sanitize errors before logging.
 
@@ -201,17 +229,32 @@ Extend the internal add contract to a validated magnet or torrent bytes. Parse
 torrent bytes into `torrent_info` / `add_torrent_params`, derive v1/v2 hashes from
 the content, and verify an advertised hash when one is supplied.
 
+Use an internal tagged source (`Magnet(uri)` or `TorrentBytes(bytes)`) with
+optional algorithm-tagged expected hashes. Preserve the existing public
+`torrentId`, but persist/index both v1 and v2 aliases for hybrid torrents and
+backfill known aliases for legacy rows. Match advertised hashes against the
+corresponding algorithm. A duplicate returns the existing queue item without
+silently merging trackers from another indexer or replacing its chosen source.
+
 Preserve original torrent metadata, trackers, passkeys, and private flags. Never
 add the old YTS public tracker list to Prowlarr results. Preserve magnet tracker
 parameters and supported v1/v2 identities; make the existing manual TV magnet
 validator generic without silently changing its supported format.
 
-Persist original torrent bytes or a durable protected metadata file before native
-add and before success is acknowledged. Recovery should prefer resume data, then
+Persist bounded original torrent bytes in SQLite atomically with the registry row
+before native add and before success is acknowledged. Validate native metadata
+on the worker before persisting; retain failed-add records and their retry
+behavior. Recovery should prefer validated resume data, then
 fall back to original torrent metadata or the original magnet as appropriate.
 Keep existing registry rows valid. Do not depend on the expiring Prowlarr URL for
 restart recovery. Check that private torrents do not gain public discovery and
 that tracker/passkey data is absent from API responses and diagnostic output.
+Validate resume hashes and required metadata against the stored source: a
+parseable resume blob can still belong to another torrent or lack metadata.
+Recheck existing files when recovering without usable resume data, preserving
+saved paths, pause state, counters, and interrupted-move handling. Delete source
+blobs/aliases with registry removal; late resume alerts cannot recreate them.
+Sanitize native exception and alert messages before storing or exposing errors.
 
 ### 6. Catalog UI, release picker, and setup
 
