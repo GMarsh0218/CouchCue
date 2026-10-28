@@ -97,7 +97,7 @@ def fake_lt():
         return types.SimpleNamespace(info_hashes=Hashes(), flags=0)
     def read(blob):
         data = json.loads(blob)
-        return types.SimpleNamespace(flags=0, **data)
+        return types.SimpleNamespace(flags=0, info_hashes=Hashes(), **data)
     return types.SimpleNamespace(session=Session, parse_magnet_uri=parse,
         torrent_flags=types.SimpleNamespace(auto_managed=1, paused=2),
         save_resume_flags_t=types.SimpleNamespace(save_info_dict=1),
@@ -291,12 +291,20 @@ class EngineTests(unittest.TestCase):
     def test_failed_native_add_is_not_acknowledged_as_duplicate(self):
         engine = self.engine()
         with patch.object(engine.session, 'add_torrent', side_effect=RuntimeError('disk unavailable')):
-            with self.assertRaisesRegex(TorrentError, 'disk unavailable'):
+            with self.assertRaisesRegex(TorrentError, 'folder access'):
                 self.add(engine)
-        with self.assertRaisesRegex(TorrentError, 'disk unavailable'):
+        with self.assertRaisesRegex(TorrentError, 'folder access'):
             self.add(engine)
         engine.resume(HASH)
         self.assertTrue(self.add(engine)['duplicate'])
+
+    def test_native_errors_do_not_expose_tracker_urls(self):
+        engine = self.engine()
+        with patch.object(engine.session, 'add_torrent', side_effect=RuntimeError('failed secret-passkey without a URL')):
+            with self.assertRaises(TorrentError) as error:
+                self.add(engine)
+        self.assertNotIn('secret-passkey', str(error.exception))
+        self.assertNotIn('secret-passkey', repr(engine.list_torrents()))
 
     def test_worker_failure_rejects_all_queued_requests(self):
         engine = self.engine()

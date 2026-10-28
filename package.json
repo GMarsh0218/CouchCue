@@ -11,8 +11,7 @@
     "build": "vite build",
     "start": "node scripts/python.cjs server.py",
     "test": "node scripts/python.cjs -m unittest discover -s tests -v",
-    "test:ui": "playwright test",
-    "check:yify": "node scripts/check-yify.cjs"
+    "test:ui": "playwright test"
   },
   "dependencies": {
     "react": "^19.2.0",

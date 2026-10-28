@@ -26,7 +26,7 @@ main > .search{margin-top:28px}
 .folder-browser { margin-top: 24px; padding: 18px; border: 1px solid #ddd; border-radius: 12px; }
 .folder-list { display: flex; flex-direction: column; max-height: 260px; overflow: auto; gap: 4px; }
 .folder-list button { display: flex; justify-content: space-between; padding: 10px; text-align: left; overflow-wrap: anywhere; }
-.folder-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.folder-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 @media (max-width: 600px) { .folder-path { flex-wrap: wrap; } .folder-path input { flex-basis: 100%; } }
 
 /* Navigation is unavailable until a computer connection is verified. */

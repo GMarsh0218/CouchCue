@@ -1,11 +1,12 @@
 # Prowlarr support implementation plan
 
-Status: proposed implementation; no runtime changes yet. Updated October 28, 2026.
+Status: implemented and locally verified; live provider setup remains to be tested.
+Updated October 28, 2026. See [verification notes](prowlarr-verification.md).
 
 Branch: `codex/prowlarr-support`, created from `origin/master` at `2fc9364`.
 
 Reviewed by three GPT-6.1 Terra subagents at high reasoning effort: Prowlarr/API,
-embedded engine, and catalog/UI. Runtime implementation has not started.
+embedded engine, and catalog/UI. Implementation also used those agents at high.
 
 ## Intended behavior
 
@@ -287,7 +288,8 @@ replacement and release retrieval complete before switching the default.
 
 ## Verification and completion criteria
 
-This branch currently contains planning only; runtime tests are for implementation.
+The criteria below guided implementation. Recorded results and remaining live
+verification are in [verification notes](prowlarr-verification.md).
 
 - Client fixtures cover URL prefixes, API authentication, indexer selection,
   torrent-only filtering, missing fields, structured-query fallback, timeouts,

@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 
 const movie = (id, title, rating = 8, year = 2025) => ({
-  id: String(id), kind: 'movie', title, rating, year,
+  id: String(id), kind: 'movie', source: 'tmdb', title, rating, year,
   genres: ['Drama'], summary: 'A test selection.', poster: null,
 });
 const firstMovie = movie(1, 'First movie');
@@ -19,10 +19,11 @@ async function start(page, respond = () => undefined) {
     if (!result) {
       if (url.pathname === '/api/status') result = reply({ name: 'Test PC', online: true, torrentEngineReady: true, torrentEngineError: null, torrentMoveEnabled: true, canManageFolders: true });
       else if (url.pathname === '/api/search') result = reply({ items: [firstMovie], hasMore: false, pageComplete: true, warnings: [] });
+      else if (url.pathname === '/api/integrations') result = reply({ prowlarrConfigured: false, tmdbConfigured: false, environmentControlled: [] });
       else if (url.pathname === '/api/options') result = reply({ tvFolder: '', moviesFolder: 'C:\\Media', downloadFolder: 'C:\\Downloads\\CouchCue', downloadLimitKiB: 0, uploadLimitKiB: 0, maxDownloads: 3, seedingMode: 'ratio', seedRatio: 1 });
       else if (url.pathname === '/api/folders') result = reply(folder(url.searchParams.get('path')));
       else if (url.pathname === '/api/selections') result = reply({ receiptId: 'test-receipt', handlerStatus: 'succeeded' });
-      else if (['/api/inbox', '/api/torrents', '/api/seasons'].includes(url.pathname)) result = reply({ items: [] });
+      else if (['/api/inbox', '/api/seasons'].includes(url.pathname)) result = reply({ items: [] });
       else result = reply({ error: `Unexpected test endpoint: ${url.pathname}` }, 500);
     }
     await route.fulfill({ status: result.status, contentType: 'application/json', body: JSON.stringify(result.body) });
@@ -70,9 +71,10 @@ for (const failure of ['network', 'server']) {
     let offline = false;
     await start(page, url => {
       if (url.pathname === '/api/status' && offline) return failure === 'network' ? { abort: true } : reply({ error: 'Temporarily unavailable' }, 503);
-      if (url.pathname === '/api/search') return reply({ items: [firstMovie, { ...movie(2, 'Test series'), kind: 'tv' }], hasMore: false });
+      if (url.pathname === '/api/search') return reply({ items: [firstMovie, { ...movie(2, 'Test series'), kind: 'tv', source: 'tvmaze' }], hasMore: false });
     });
     await page.getByRole('heading', { name: 'Test series', exact: true }).click();
+    await page.getByLabel('Download method').selectOption('manual');
     const magnet = page.getByLabel('TV magnet link', { exact: true });
     await magnet.fill('magnet:?xt=urn:btih:unsaved');
     offline = true;
@@ -403,7 +405,7 @@ test('an unavailable download engine leaves catalog and inbox usable', async ({ 
   const unavailable = 'The download service could not start.';
   await start(page, url => {
     if (url.pathname === '/api/status') return reply({ name: 'Test PC', online: true, torrentEngineReady: false, torrentEngineError: unavailable, torrentMoveEnabled: false });
-    if (url.pathname === '/api/torrents') return reply({ items: [{ hash: 'ab'.repeat(20), quality: '1080p' }] });
+    if (url.pathname === '/api/releases') return reply({ items: [{ releaseId: 'release-1', title: 'Film 1080p', indexer: 'Indexer', sizeBytes: 1024, seeds: 3 }] });
     if (url.pathname === '/api/inbox') return reply({ items: [firstMovie] });
   });
   await page.getByRole('heading', { name: 'First movie', exact: true }).click();
@@ -434,14 +436,16 @@ test('a failed pause leaves controls available and shows the torrent error', asy
 test('download adds the selected catalog version and handles a duplicate', async ({ page }) => {
   let calls = 0;
   await start(page, (url, request) => {
-    if (url.pathname === '/api/torrents') return reply({ items: [{ hash: 'ab'.repeat(20), quality: '1080p' }] });
+    if (url.pathname === '/api/releases') return reply({ items: [{ releaseId: 'release-1', title: 'Film 1080p', indexer: 'Indexer', sizeBytes: 1024, seeds: 3 }] });
     if (url.pathname === '/api/downloads' && request.method() === 'POST') {
       calls += 1;
-      expect(request.postDataJSON()).toEqual({ kind: 'movie', id: '1', hash: 'ab'.repeat(20) });
+      expect(request.postDataJSON()).toEqual({ source: 'tmdb', kind: 'movie', id: '1', releaseId: 'release-1' });
       return reply({ torrentId: 'ab'.repeat(20), duplicate: true });
     }
   });
   await page.getByRole('heading', { name: 'First movie', exact: true }).click();
+  await page.getByRole('button', { name: 'Find releases', exact: true }).click();
+  await page.getByLabel('Choose a release').selectOption('release-1');
   await page.getByRole('button', { name: 'Download', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Already in downloads.', exact: true })).toBeDisabled();
   expect(calls).toBe(1);

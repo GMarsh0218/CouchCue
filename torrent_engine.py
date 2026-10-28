@@ -11,6 +11,14 @@ import time
 from concurrent.futures import Future
 
 
+def _safe_error(value):
+    # Native exceptions and alerts may contain tracker secrets even without a URL.
+    # Only our own fixed messages are safe to relay to paired clients.
+    if isinstance(value, TorrentError):
+        return str(value)
+    return 'Torrent engine operation failed. Check folder access and available disk space.'
+
+
 class TorrentError(Exception):
     pass
 
@@ -112,6 +120,9 @@ class TorrentEngine:
             self.db.execute('PRAGMA journal_mode=WAL')
             self.db.execute('PRAGMA synchronous=FULL')
             self.db.execute('CREATE TABLE IF NOT EXISTS torrents (id TEXT PRIMARY KEY, record TEXT NOT NULL, resume BLOB)')
+            columns = {row[1] for row in self.db.execute('PRAGMA table_info(torrents)')}
+            if 'source' not in columns:
+                self.db.execute('ALTER TABLE torrents ADD COLUMN source BLOB')
             self.db.commit()
             self.session = self.lt.session(self._session_settings(self.settings))
             for tid, record, blob in self.db.execute('SELECT id,record,resume FROM torrents').fetchall():
@@ -120,7 +131,7 @@ class TorrentEngine:
                 try:
                     self._restore(tid, row, blob)
                 except Exception as exc:
-                    row['error'] = 'Recovery failed: ' + str(exc)
+                    row['error'] = 'Recovery failed: ' + _safe_error(exc)
                     self._save(tid)
             with self._guard:
                 self.ready = not self._closing
@@ -137,7 +148,7 @@ class TorrentEngine:
                     try:
                         future.set_result(getattr(self, '_cmd_' + method)(*args))
                     except Exception as exc:
-                        future.set_exception(exc if isinstance(exc, TorrentError) else TorrentError(str(exc)))
+                        future.set_exception(exc if isinstance(exc, TorrentError) else TorrentError(_safe_error(exc)))
                 self._alerts()
                 self._policy()
                 if time.monotonic() - checkpoint >= 30:
@@ -151,7 +162,7 @@ class TorrentEngine:
                 time.sleep(.05)
             self._checkpoint(request_resume=False)
         except Exception as exc:
-            self.error = str(exc)
+            self.error = _safe_error(exc)
         finally:
             with self._guard:
                 self.ready = False
@@ -186,20 +197,86 @@ class TorrentEngine:
             self.db.execute('INSERT INTO torrents(id,record) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record',
                             (tid, json.dumps(row)))
         else:
-            self.db.execute('INSERT INTO torrents VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record,resume=excluded.resume',
+            self.db.execute('INSERT INTO torrents(id,record,resume) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record,resume=excluded.resume',
                             (tid, json.dumps(row), blob))
         self.db.commit()
 
+    def _hashes(self, hashes):
+        result = {}
+        for algorithm in ('v1', 'v2'):
+            if getattr(hashes, 'has_' + algorithm, lambda: False)():
+                value = str(getattr(hashes, algorithm)).lower()
+                if not re.fullmatch('[0-9a-f]{%d}' % (40 if algorithm == 'v1' else 64), value):
+                    raise TorrentError('Invalid torrent identity.')
+                result[algorithm] = value
+        if not result:
+            raise TorrentError('Torrent has no supported info hash.')
+        return result
+
+    def _source_params(self, magnet=None, source=None):
+        try:
+            if source is not None:
+                info = self.lt.torrent_info(bytes(source))
+                params = self.lt.add_torrent_params()
+                params.ti = info
+                hashes = self._hashes(info.info_hashes())
+            else:
+                params = self.lt.parse_magnet_uri(magnet)
+                hashes = self._hashes(params.info_hashes)
+            return params, hashes
+        except TorrentError:
+            raise
+        except Exception as exc:
+            raise TorrentError('Invalid torrent source.') from exc
+
     def _restore(self, tid, row, blob):
+        source = self.db.execute('SELECT source FROM torrents WHERE id=?', (tid,)).fetchone()[0]
+        original, hashes = self._source_params(row.get('magnet'), source)
+        if tid not in hashes.values():
+            raise TorrentError('Stored torrent identity does not match its source.')
+        saved_hashes = row.get('hashes', {})
+        if any(saved_hashes.get(k) != v for k, v in hashes.items() if k in saved_hashes):
+            raise TorrentError('Stored torrent identity does not match its source.')
+        row['hashes'] = {**saved_hashes, **hashes}
         params = None
         if blob:
             try:
-                params = self.lt.read_resume_data(bytes(blob))
+                candidate = self.lt.read_resume_data(bytes(blob))
+                recovered_hashes = self._hashes(candidate.info_hashes)
+                metadata = getattr(candidate, 'ti', None)
+                if all(recovered_hashes.get(k) == v for k, v in hashes.items()):
+                    if metadata is not None:
+                        metadata_hashes = self._hashes(metadata.info_hashes())
+                        if not all(metadata_hashes.get(k) == v for k, v in hashes.items()):
+                            raise ValueError('Resume metadata identity mismatch')
+                        row['hashes'].update(metadata_hashes)
+                    if source is None or metadata is not None:
+                        if source is not None:
+                            # Resume fields can override the original torrent's announce
+                            # URLs and web seeds despite an unchanged info hash. The
+                            # durable file is authoritative for all outer metadata.
+                            candidate.ti = original.ti
+                            announces = list(original.ti.trackers())
+                            urls = [entry.url for entry in announces]
+                            tiers = [entry.tier for entry in announces]
+                            candidate.trackers = urls
+                            candidate.tracker_tiers = tiers
+                            outer = self.lt.bdecode(bytes(source))
+                            def seeds(key):
+                                values = outer.get(key, [])
+                                if isinstance(values, bytes):
+                                    values = [values]
+                                return [value.decode('utf-8') for value in values]
+                            candidate.url_seeds = seeds(b'url-list')
+                            candidate.http_seeds = seeds(b'httpseeds')
+                            candidate.flags |= (self.lt.torrent_flags.override_trackers |
+                                                self.lt.torrent_flags.override_web_seeds)
+                        params = candidate
             except Exception:
                 pass
         if params is None:
             blob = None
-            params = self.lt.parse_magnet_uri(row['magnet'])
+            params = original
         recheck = False
         if row.get('moving_to'):
             destination = row['moving_to']
@@ -234,38 +311,55 @@ class TorrentEngine:
         self._handles[tid] = handle
         if row.get('pause_reason'):
             self._stop(handle)
-        if recheck:
+        if recheck or (blob is None and source is not None):
             handle.force_recheck()
         self._save(tid)
 
     def _cmd_add(self, torrent, kind):
         if kind not in ('movie', 'tv'):
             raise TorrentError('Torrent kind must be movie or tv.')
-        magnet = torrent.get('magnetUri', '')
-        params = self.lt.parse_magnet_uri(magnet)
-        hashes = params.info_hashes
-        tid = str(hashes.v1 if hashes.has_v1() else hashes.v2).lower()
-        supplied = str(torrent.get('hash', tid)).lower()
-        if supplied != tid or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', tid):
-            raise TorrentError('Magnet info hash does not match the torrent.')
-        if tid in self._rows:
-            if tid not in self._handles:
-                raise TorrentError(self._rows[tid].get('error') or 'Torrent recovery failed. Resume it to retry.')
-            return {'torrentId': tid, 'duplicate': True}
+        if not isinstance(torrent, dict):
+            raise TorrentError('Invalid torrent source.')
+        magnet, source = torrent.get('magnetUri'), torrent.get('torrentBytes')
+        if (magnet is None) == (source is None):
+            raise TorrentError('Provide exactly one torrent source.')
+        if magnet is not None:
+            if not isinstance(magnet, str) or not magnet or len(magnet) > 16384 or any(ord(c) < 32 for c in magnet):
+                raise TorrentError('Invalid magnet link.')
+        elif not isinstance(source, bytes) or not source or len(source) > 10 * 1024 * 1024:
+            raise TorrentError('Invalid torrent file.')
+        params, hashes = self._source_params(magnet, source)
+        supplied = torrent.get('hash')
+        if supplied is not None and (not isinstance(supplied, str) or supplied.lower() not in hashes.values()):
+            raise TorrentError('Advertised info hash does not match the torrent.')
+        expected = torrent.get('expectedHashes', {})
+        if not isinstance(expected, dict) or any(k not in ('v1', 'v2') or not isinstance(v, str) or hashes.get(k) != v.lower() for k, v in expected.items()):
+            raise TorrentError('Advertised info hash does not match the torrent.')
+        tid = hashes.get('v1') or hashes['v2']
+        for existing_id, existing in self._rows.items():
+            existing_hashes = existing.get('hashes', {})
+            if existing_id in hashes.values() or any(existing_hashes.get(k) == v for k, v in hashes.items()):
+                if existing_id not in self._handles:
+                    raise TorrentError(existing.get('error') or 'Torrent recovery failed. Resume it to retry.')
+                existing.setdefault('hashes', {}).update(hashes)
+                self._save(existing_id)
+                return {'torrentId': existing_id, 'duplicate': True}
         root = Path(self.settings.get('downloadFolder') or self.data_dir / 'downloads').expanduser().resolve()
         staging = root / '.couchcue-staging' / tid
         staging.mkdir(parents=True, exist_ok=True)
         destination = self.settings.get('moviesFolder' if kind == 'movie' else 'tvFolder') or str(staging)
-        row = {'magnet': magnet, 'kind': kind, 'destination': str(Path(destination).expanduser().resolve()),
+        row = {'magnet': magnet, 'hashes': hashes, 'kind': kind, 'destination': str(Path(destination).expanduser().resolve()),
                'path': str(staging), 'pause_reason': '', 'ratio_override': False,
                'downloaded': 0, 'uploaded': 0, 'moving_to': '', 'error': '', 'name': torrent.get('title', tid)}
+        self.db.execute('INSERT INTO torrents(id,record,source) VALUES (?,?,?)',
+                        (tid, json.dumps(row), source))
+        self.db.commit()  # Source and registry commit before native add or acknowledgement.
         self._rows[tid] = row
-        self._save(tid)  # Registry is durable before the native add or HTTP acknowledgement.
         try:
             self._restore(tid, row, None)
             self._request_resume(tid)
         except Exception as exc:
-            row['error'] = 'Add failed: ' + str(exc)
+            row['error'] = 'Add failed: ' + _safe_error(exc)
             self._save(tid)
             raise TorrentError(row['error']) from exc
         return {'torrentId': tid, 'duplicate': False}
@@ -404,7 +498,7 @@ class TorrentEngine:
                 try:
                     self._move(tid, row['destination'])
                 except Exception as exc:
-                    row['error'] = str(exc)
+                    row['error'] = _safe_error(exc)
                     self._save(tid)
             if status.is_finished and not row.get('pause_reason') and not row.get('ratio_override'):
                 mode = self.settings.get('seedingMode', 'ratio')
@@ -452,12 +546,16 @@ class TorrentEngine:
                 self._request_resume(tid)
             elif name == 'storage_moved_failed_alert':
                 row['moving_to'] = ''
-                row['error'] = 'File move failed: ' + alert.message()
+                row['error'] = 'File move failed: ' + _safe_error(alert.message())
                 self._save(tid)
             elif name in ('torrent_finished_alert', 'metadata_received_alert', 'torrent_paused_alert'):
+                if name == 'metadata_received_alert':
+                    metadata = handle.torrent_file()
+                    if metadata is not None:
+                        row['hashes'] = self._hashes(metadata.info_hashes())
                 self._checkpoint()
             elif name in ('torrent_error_alert', 'file_error_alert'):
-                row['error'] = alert.message()
+                row['error'] = _safe_error(alert.message())
                 self._save(tid)
 
     def _cmd_list(self, limit, offset):

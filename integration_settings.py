@@ -1,0 +1,137 @@
+"""Computer-side integration settings, separate from download engine options."""
+from contextlib import contextmanager
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import threading
+
+from integration_errors import IntegrationError
+from prowlarr import normalize_url
+
+
+ENV = {'prowlarrUrl': 'PROWLARR_URL', 'prowlarrApiKey': 'PROWLARR_API_KEY',
+       'tmdbReadAccessToken': 'TMDB_READ_ACCESS_TOKEN'}
+DEFAULTS = {'prowlarrUrl': '', 'prowlarrApiKey': '', 'prowlarrIndexerIds': [],
+            'prowlarrRedirectHosts': [], 'tmdbReadAccessToken': ''}
+SECRETS = {'prowlarrApiKey', 'tmdbReadAccessToken'}
+
+
+def checked_url(value):
+    if value == '':
+        return ''
+    return normalize_url(value)
+
+
+def checked_hosts(values):
+    if not isinstance(values, list) or len(values) > 32:
+        raise ValueError('Enter at most 32 permitted redirect hostnames.')
+    result = []
+    for host in values:
+        if not isinstance(host, str) or len(host) > 253:
+            raise ValueError('Enter hostnames only for permitted redirects.')
+        host = host.strip().lower()
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            if not re.fullmatch(r'[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?', host) or '..' in host:
+                raise ValueError('Enter hostnames only for permitted redirects.') from None
+        if host not in result:
+            result.append(host)
+    return result
+
+
+class IntegrationSettings:
+    def __init__(self, data_dir):
+        self.data_dir = Path(data_dir)
+        self.path = self.data_dir / 'integrations.sqlite3'
+        self.guard = threading.RLock()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        with self._database() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS integrations (key TEXT PRIMARY KEY,value TEXT NOT NULL)')
+        if os.name != 'nt':
+            self.path.chmod(0o600)
+
+    @contextmanager
+    def _database(self):
+        db = sqlite3.connect(self.path)
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def config(self):
+        with self.guard, self._database() as db:
+            saved = {key: json.loads(value) for key, value in db.execute('SELECT key,value FROM integrations')}
+            values = {key: saved.get(key, value) for key, value in DEFAULTS.items()}
+            for key, env in ENV.items():
+                if env in os.environ:
+                    values[key] = os.environ[env]
+            values['generation'] = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+            return values
+
+    def snapshot(self, local=False):
+        values = self.config()
+        result = {'prowlarrConfigured': bool(values['prowlarrUrl'] and values['prowlarrApiKey']),
+                  'tmdbConfigured': bool(values['tmdbReadAccessToken']),
+                  'prowlarrApiKeySet': bool(values['prowlarrApiKey']),
+                  'tmdbReadAccessTokenSet': bool(values['tmdbReadAccessToken']),
+                  'environmentControlled': [key for key, env in ENV.items() if env in os.environ]}
+        if local:
+            try:
+                safe_url = checked_url(values['prowlarrUrl'])
+            except ValueError:
+                # Environment values are untrusted too. An invalid URL could
+                # embed credentials and must not be echoed back into the UI.
+                safe_url = ''
+            result.update({key: values[key] for key in ('prowlarrIndexerIds', 'prowlarrRedirectHosts')})
+            result['prowlarrUrl'] = safe_url
+        return result
+
+    def save(self, payload):
+        if not isinstance(payload, dict) or set(payload) - set(DEFAULTS):
+            raise ValueError('Unknown integration setting.')
+        updates = {}
+        for key, value in payload.items():
+            if key in ENV and ENV[key] in os.environ:
+                raise ValueError(f'{key} is controlled by an environment variable. Edit it on the PC and restart.')
+            if key in SECRETS:
+                if not isinstance(value, dict) or set(value) - {'action', 'value'}:
+                    raise ValueError('Choose keep, replace, or clear for credentials.')
+                action = value.get('action')
+                if action == 'keep':
+                    continue
+                if action == 'clear':
+                    updates[key] = ''
+                elif action == 'replace':
+                    secret = value.get('value')
+                    if not isinstance(secret, str) or not secret.strip() or len(secret) > (1024 if key == 'prowlarrApiKey' else 4096) or any(ord(c) < 33 or ord(c) == 127 for c in secret):
+                        raise ValueError('Enter a credential without spaces or control characters.')
+                    updates[key] = secret
+                else:
+                    raise ValueError('Choose keep, replace, or clear for credentials.')
+            elif key == 'prowlarrUrl':
+                updates[key] = checked_url(value)
+            elif key == 'prowlarrIndexerIds':
+                if not isinstance(value, list) or len(value) > 100 or any(type(i) is not int or i <= 0 for i in value):
+                    raise ValueError('Choose valid torrent indexer IDs.')
+                updates[key] = list(dict.fromkeys(value))
+            elif key == 'prowlarrRedirectHosts':
+                updates[key] = checked_hosts(value)
+        with self.guard, self._database() as db:
+            db.executemany('INSERT OR REPLACE INTO integrations VALUES (?,?)',
+                           [(key, json.dumps(value)) for key, value in updates.items()])
+        return self.snapshot(local=True)
+
+    @contextmanager
+    def current_generation(self, generation):
+        # Serialize the final native add with settings changes. Never hold this
+        # lock while contacting an upstream provider.
+        with self.guard:
+            if self.config()['generation'] != generation:
+                raise IntegrationError('Settings changed. Find releases again.', 'expired_release', 409)
+            yield

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { IntegrationSettings } from './IntegrationSettings';
 
 export function FolderBrowser({ api, initialPath = '', onSelect, onClose }) {
   const [listing, setListing] = useState(null);
@@ -94,6 +95,7 @@ export function OptionsPage({ api, canManageFolders = false }) {
   }
   const locked = saving || finding || Boolean(browsing);
   return <section className="options-page"><h2>Settings</h2><p>Downloads start in the download folder. Completed movies and TV shows move to their selected folders, if set. Folder changes apply to new downloads only; existing downloads keep their destination, including any folder chosen with Move download.</p>
+    <IntegrationSettings api={api} canManageIntegrations={canManageFolders}/>
     {!canManageFolders && <p className="notice">Folder locations are read-only here. Change them in Settings on the computer running Couch Cue.</p>}
     {error && <p className="error-text" role="alert">{error}{!folders && <button className="text-button" onClick={() => setRetry(r => r + 1)}>Reload</button>}</p>}
     {!folders ? <p role="status">{error ? 'Could not load options.' : 'Loading options…'}</p> : <form onSubmit={save}>{[['tvFolder', 'TV Show folder'], ['moviesFolder', 'Movies folder'], ['downloadFolder', 'Download folder']].map(([key, label]) => <div className="folder-setting" key={key}><label htmlFor={key}>{label}</label><div className="folder-path"><input id={key} required={key === 'downloadFolder'} value={folders[key]} readOnly={!canManageFolders} disabled={locked} onChange={e => edit(key, e.target.value)} placeholder="Select a folder on the PC"/>{canManageFolders && <button className="secondary" type="button" disabled={locked} onClick={() => setBrowsing(key)}>Browse PC</button>}</div></div>)}
