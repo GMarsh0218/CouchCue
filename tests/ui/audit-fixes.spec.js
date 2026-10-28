@@ -15,6 +15,7 @@ async function start(page, respond = () => undefined) {
     const request = route.request();
     const url = new URL(request.url());
     let result = await respond(url, request);
+    if (result?.abort) { await route.abort(); return; }
     if (!result) {
       if (url.pathname === '/api/status') result = reply({ name: 'Test PC', online: true, torrentEngineReady: true, torrentEngineError: null, torrentMoveEnabled: true, canManageFolders: true });
       else if (url.pathname === '/api/search') result = reply({ items: [firstMovie], hasMore: false, pageComplete: true, warnings: [] });
@@ -61,6 +62,86 @@ test('focus stays in the modal while Save disables and after it succeeds', async
   await page.getByRole('button', { name: 'Close dialog', exact: true }).click();
   expect(await page.locator('#root').evaluate(el => el.inert)).toBe(false);
   await expect(page.locator('.card').first()).toBeFocused();
+});
+
+for (const failure of ['network', 'server']) {
+  test(`a ${failure} status failure preserves TV details and magnet through recovery`, async ({ page }) => {
+    await page.clock.install();
+    let offline = false;
+    await start(page, url => {
+      if (url.pathname === '/api/status' && offline) return failure === 'network' ? { abort: true } : reply({ error: 'Temporarily unavailable' }, 503);
+      if (url.pathname === '/api/search') return reply({ items: [firstMovie, { ...movie(2, 'Test series'), kind: 'tv' }], hasMore: false });
+    });
+    await page.getByRole('heading', { name: 'Test series', exact: true }).click();
+    const magnet = page.getByLabel('TV magnet link', { exact: true });
+    await magnet.fill('magnet:?xt=urn:btih:unsaved');
+    offline = true;
+    await page.clock.fastForward(10000);
+    await expect(page.getByRole('dialog', { name: 'Test series', exact: true }).getByRole('status')).toContainText('Reconnecting…');
+    await expect(magnet).toHaveValue('magnet:?xt=urn:btih:unsaved');
+    await expect(page.getByRole('dialog', { name: 'Connect your computer' })).toHaveCount(0);
+    await page.clock.fastForward(10000);
+    await expect(magnet).toHaveValue('magnet:?xt=urn:btih:unsaved');
+    offline = false;
+    await page.clock.fastForward(10000);
+    await expect(page.getByText('Reconnecting…', { exact: false })).toHaveCount(0);
+    await expect(magnet).toHaveValue('magnet:?xt=urn:btih:unsaved');
+  });
+}
+
+test('reconnecting preserves unsaved settings without reloading or saving them', async ({ page }) => {
+  await page.clock.install();
+  let offline = false, reads = 0, saves = 0;
+  await start(page, (url, request) => {
+    if (url.pathname === '/api/status' && offline) return { abort: true };
+    if (url.pathname === '/api/options') { if (request.method() === 'POST') saves++; else reads++; }
+  });
+  await page.getByRole('navigation').getByRole('button', { name: 'Settings', exact: true }).click();
+  const limit = page.getByLabel('Simultaneous downloads', { exact: true });
+  await expect(limit).toHaveValue('3');
+  await limit.fill('7');
+  offline = true;
+  await page.clock.fastForward(10000);
+  await expect(page.getByRole('status')).toContainText('Reconnecting…');
+  await expect(limit).toHaveValue('7');
+  offline = false;
+  await page.clock.fastForward(10000);
+  await expect(page.getByText('Reconnecting…', { exact: false })).toHaveCount(0);
+  await expect(limit).toHaveValue('7');
+  expect(reads).toBe(1);
+  expect(saves).toBe(0);
+});
+
+test('an invalid status code opens pairing and stops retrying the rejected code', async ({ page }) => {
+  await page.clock.install();
+  let invalid = false, checks = 0;
+  await start(page, url => {
+    if (url.pathname === '/api/status') {
+      checks++;
+      if (invalid) return reply({ error: 'Invalid pairing code' }, 401);
+    }
+  });
+  invalid = true;
+  await page.clock.fastForward(10000);
+  await expect(page.getByRole('dialog', { name: 'Connect your computer' })).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem('couch-code'))).toBeNull();
+  await page.clock.fastForward(20000);
+  expect(checks).toBe(2);
+});
+
+test('explicit disconnect clears pairing and returns to the connect screen', async ({ page }) => {
+  await start(page);
+  await page.getByRole('button', { name: 'Computer connected', exact: true }).click();
+  await page.getByRole('button', { name: 'Disconnect this browser' }).click();
+  await expect(page.getByRole('button', { name: 'Connect your computer', exact: true })).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem('couch-code'))).toBeNull();
+});
+
+test('an invalid code from another API request also opens pairing', async ({ page }) => {
+  await start(page, url => url.pathname === '/api/inbox' ? reply({ error: 'Invalid pairing code' }, 401) : undefined);
+  await page.getByRole('navigation').getByRole('button', { name: 'Inbox', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: 'Connect your computer' })).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem('couch-code'))).toBeNull();
 });
 
 test('an expired pairing code replaces the title modal with pairing', async ({ page }) => {
