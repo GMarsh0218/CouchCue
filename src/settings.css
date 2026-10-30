@@ -1,0 +1,34 @@
+.settings-tabs {
+  display: flex;
+  gap: 4px;
+  margin: 20px 0 24px;
+  padding: 4px;
+  border: 1px solid #daded1;
+  border-radius: 9px;
+  background: #eeefe6;
+}
+
+.settings-tabs [role="tab"] {
+  flex: 1;
+  min-width: 0;
+  min-height: 42px;
+  padding: 10px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.settings-tabs [role="tab"]:hover { background: #e1e5d8; }
+.settings-tabs [aria-selected="true"] {
+  background: var(--green);
+  color: white;
+  font-weight: 600;
+}
+.settings-tabs [aria-selected="true"]:hover { background: #36533c; }
+.options-page [role="tabpanel"] > h3,
+.options-page [role="tabpanel"] > section > h3 { margin-top: 0; }
+.options-page [hidden] { display: none !important; }
+.settings-save { border-top: 1px solid #daded1; padding-top: 20px; margin-top: 24px; }
+.settings-save small { display: block; margin-top: 10px; color: var(--muted); line-height: 1.6; }
