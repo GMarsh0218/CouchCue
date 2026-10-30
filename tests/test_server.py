@@ -257,7 +257,16 @@ class ServerTests(unittest.TestCase):
             remove.assert_not_called()
             for length in (40, 64):
                 self.assertEqual(self.call('/api/downloads/remove', {'torrentId': 'a' * length}), {'message': 'Files kept.'})
-                remove.assert_called_with('a' * length)
+                remove.assert_called_with('a' * length, delete_files=False)
+
+    def test_remove_with_data_requires_boolean(self):
+        with patch.object(server, 'remove_torrent', return_value={'message': 'Deletion requested.'}) as remove:
+            self.call('/api/downloads/remove', {'torrentId': 'a' * 40, 'deleteFiles': True})
+            remove.assert_called_once_with('a' * 40, delete_files=True)
+            for value in ('true', 1, None):
+                with self.assertRaises(HTTPError) as error:
+                    self.call('/api/downloads/remove', {'torrentId': 'a' * 40, 'deleteFiles': value})
+                self.assertEqual(error.exception.code, 400)
 
     def test_media_folders_are_durable_and_shared(self):
         self.assertEqual(self.call('/api/options'), server.default_options())

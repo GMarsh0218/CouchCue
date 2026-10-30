@@ -80,8 +80,8 @@ class Session:
         alerts, self.alerts = self.alerts, []
         return alerts
 
-    def remove_torrent(self, handle):
-        self.removed.append(handle)
+    def remove_torrent(self, handle, flags=0):
+        self.removed.append((handle, flags))
 
     def apply_settings(self, settings):
         self.settings.update(settings)
@@ -99,6 +99,7 @@ def fake_lt():
         data = json.loads(blob)
         return types.SimpleNamespace(flags=0, info_hashes=Hashes(), **data)
     return types.SimpleNamespace(session=Session, parse_magnet_uri=parse,
+        options_t=types.SimpleNamespace(delete_files=1),
         torrent_flags=types.SimpleNamespace(auto_managed=1, paused=2),
         save_resume_flags_t=types.SimpleNamespace(save_info_dict=1),
         move_flags_t=types.SimpleNamespace(fail_if_exist=1), read_resume_data=read,
@@ -190,6 +191,14 @@ class EngineTests(unittest.TestCase):
         with closing(sqlite3.connect(self.root / 'data' / 'torrents.sqlite3')) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM torrents').fetchone()[0], 0)
         self.assertEqual(kept.read_bytes(), b'keep me')
+
+    def test_remove_with_data_passes_native_delete_flag(self):
+        engine = self.engine()
+        self.add(engine)
+        handle = engine._handles[HASH]
+        engine.remove(HASH, delete_files=True)
+        self.assertEqual(engine.session.removed, [(handle, 1)])
+        self.assertEqual(engine.list_torrents()['total'], 0)
 
     def test_conflicting_move_is_rejected_without_overwriting(self):
         engine = self.engine()

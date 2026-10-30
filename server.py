@@ -196,8 +196,8 @@ def relocate_torrent(torrent_id, destination):
     return require_engine().relocate(torrent_id, destination)
 
 
-def remove_torrent(torrent_id):
-    return require_engine().remove(torrent_id)
+def remove_torrent(torrent_id, delete_files=False):
+    return require_engine().remove(torrent_id, delete_files=delete_files)
 
 
 def browse_folders(value):
@@ -651,9 +651,9 @@ class Handler(BaseHTTPRequestHandler):
                 torrent_id = payload.get('torrentId')
                 if not isinstance(torrent_id, str) or not re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', torrent_id):
                     raise ValueError('Select a valid torrent.')
-                if set(payload) != {'torrentId'}:
-                    raise ValueError('Only torrentId is accepted. Downloaded files are always kept.')
-                return self.json_response(200, remove_torrent(torrent_id))
+                if set(payload) - {'torrentId', 'deleteFiles'} or not isinstance(payload.get('deleteFiles', False), bool):
+                    raise ValueError('Only torrentId and a boolean deleteFiles are accepted.')
+                return self.json_response(200, remove_torrent(torrent_id, delete_files=payload.get('deleteFiles', False)))
             if path == '/api/downloads/move':
                 if not self.require_local_folders():
                     return

@@ -69,8 +69,8 @@ class TorrentEngine:
     def relocate(self, torrent_id, destination):
         return self._call('relocate', torrent_id.lower(), destination)
 
-    def remove(self, torrent_id):
-        return self._call('remove', torrent_id.lower())
+    def remove(self, torrent_id, delete_files=False):
+        return self._call('remove', torrent_id.lower(), delete_files)
 
     def pause(self, torrent_id):
         return self._call('pause', torrent_id.lower())
@@ -399,10 +399,12 @@ class TorrentEngine:
         self._request_resume(tid)
         return {'message': 'Torrent resumed.'}
 
-    def _cmd_remove(self, tid):
+    def _cmd_remove(self, tid, delete_files=False):
         row, handle = self._get(tid)
         if row.get('moving_to'):
             raise TorrentError('Wait for the file move to finish before removing this torrent.')
+        if delete_files and not handle:
+            raise TorrentError('Resume this torrent before removing its data.')
         # Delete before removing the native handle. Late alerts must never recreate this row.
         self.db.execute('DELETE FROM torrents WHERE id=?', (tid,))
         self.db.commit()
@@ -412,7 +414,12 @@ class TorrentEngine:
         self._observed.pop(tid, None)
         self._bases.pop(tid, None)
         if handle:
-            self.session.remove_torrent(handle)  # No delete_files flag: user data is always kept.
+            if delete_files:
+                self.session.remove_torrent(handle, self.lt.options_t.delete_files)
+            else:
+                self.session.remove_torrent(handle)
+        if delete_files:
+            return {'message': 'Torrent removed. Deletion of downloaded files requested.'}
         return {'message': 'Torrent removed. Downloaded files were kept.'}
 
     def _cmd_settings(self, settings):

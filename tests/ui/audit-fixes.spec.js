@@ -525,3 +525,26 @@ test('local library choices fill destinations and save only when requested', asy
   await expect(page.getByText('Settings saved on your computer. Available to every paired device.', { exact: true })).toBeVisible();
   expect(saves).toBe(1);
 });
+test('remove torrent and data requires confirmation and sends explicit deletion flag', async ({ page }) => {
+  let calls = 0, removed = false;
+  await start(page, (url, request) => {
+    if (url.pathname === '/api/downloads') return reply({ items: removed ? [] : [{ torrent_id: 'ab'.repeat(20), name: 'Delete this movie', state: 'Seeding' }], total: removed ? 0 : 1 });
+    if (url.pathname === '/api/downloads/remove') {
+      calls++;
+      expect(request.postDataJSON()).toEqual({ torrentId: 'ab'.repeat(20), deleteFiles: true });
+      removed = true;
+      return reply({ message: 'Deletion requested.' });
+    }
+  });
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
+  const button = page.getByRole('button', { name: 'Remove torrent and data', exact: true });
+  page.once('dialog', dialog => dialog.dismiss());
+  await button.click();
+  expect(calls).toBe(0);
+  await expect(button).toBeEnabled();
+  page.once('dialog', dialog => dialog.accept());
+  await button.click();
+  await expect(page.getByText('Deletion requested.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Delete this movie' })).toHaveCount(0);
+  expect(calls).toBe(1);
+});
