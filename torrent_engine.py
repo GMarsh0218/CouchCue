@@ -352,15 +352,6 @@ class TorrentEngine:
         kept_path = next((record[0] for value in hashes.values()
                           if (record := self.db.execute('SELECT path FROM kept_torrent_paths WHERE hash=?', (value,)).fetchone())
                           and Path(record[0]).is_dir()), None)
-        # Older removals have no saved location. Torrent metadata lets us find
-        # files in the configured library; libtorrent verifies their contents.
-        metadata = getattr(params, 'ti', None)
-        if kept_path is None and metadata is not None and Path(destination).is_dir():
-            files = metadata.files()
-            names = [Path(files.file_path(i)) for i in range(files.num_files())]
-            if names and all(not name.is_absolute() and '..' not in name.parts for name in names):
-                if any((Path(destination) / name).is_file() for name in names):
-                    kept_path = str(Path(destination).expanduser().resolve())
         row = {'magnet': magnet, 'hashes': hashes, 'kind': kind, 'destination': str(Path(destination).expanduser().resolve()),
                'path': kept_path or str(staging), 'pause_reason': '', 'ratio_override': False,
                'downloaded': 0, 'uploaded': 0, 'moving_to': '', 'error': '', 'name': torrent.get('title', tid)}
@@ -599,11 +590,14 @@ class TorrentEngine:
             state = 'Error' if error else ('Paused' if reason else ('Queued' if paused else ('Seeding' if complete else 'Downloading')))
             if status and not error and not reason and not paused and not complete and not status.has_metadata:
                 state = 'Paused' if reason else 'Downloading metadata'
+            if status and not error and not reason and not paused and str(getattr(status, 'state', '')) in ('checking_files', 'checking_resume_data'):
+                state = 'Checking files'
             done = int(status.total_wanted_done) if status else 0
             wanted = int(status.total_wanted) if status else 0
             rate = int(status.download_payload_rate) if status else 0
             result.append({'torrent_id': tid, 'name': status.name if status and status.name else row['name'],
-                           'state': state, 'progress': float(status.progress) * 100 if status else 0,
+                           'state': state, # Native progress measures the check operation while verifying files.
+                           'progress': min(100, max(0, done / wanted * 100)) if wanted > 0 else 0,
                            'download_payload_rate': rate, 'upload_payload_rate': int(status.upload_payload_rate) if status else 0,
                            'eta': int((wanted - done) / rate) if rate else None,
                            'total_wanted': wanted, 'total_done': done,

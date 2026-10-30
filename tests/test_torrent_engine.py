@@ -150,6 +150,26 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(engine.session.settings['active_downloads'], 3)
         self.assertEqual(engine.session.settings['active_seeds'], 5)
 
+    def test_readded_torrent_progress_uses_verified_bytes_during_check(self):
+        engine = self.engine()
+        self.add(engine)
+        engine.remove(HASH)
+        self.add(engine)
+        handle = engine._handles[HASH]
+        status = handle.status()
+        status.state = 'checking_files'
+        status.progress = .417
+        status.total_wanted = 1700
+        status.total_wanted_done = 130
+        with patch.object(handle, 'status', return_value=status):
+            row = engine.list_torrents()['items'][0]
+            self.assertEqual(row['state'], 'Checking files')
+            self.assertAlmostEqual(row['progress'], 130 / 1700 * 100)
+            status.total_wanted_done = 0
+            self.assertEqual(engine.list_torrents()['items'][0]['progress'], 0)
+            status.total_wanted = 0
+            self.assertEqual(engine.list_torrents()['items'][0]['progress'], 0)
+
     def test_manual_pause_survives_restart_and_resume(self):
         engine = self.engine()
         self.add(engine)

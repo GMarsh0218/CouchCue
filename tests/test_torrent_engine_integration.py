@@ -137,21 +137,20 @@ class NativeTransferTests(unittest.TestCase):
                 self.assertEqual((destination / 'fixture.bin').read_bytes(), payload)
                 engine.remove(tid)
                 engine.close()
-                # Simulate files kept by a version without location history.
+                # A same-named library file does not establish torrent ownership.
                 with closing(sqlite3.connect(root / 'data' / 'torrents.sqlite3')) as db:
                     db.execute('DELETE FROM kept_torrent_paths')
                     db.commit()
+                unrelated = b'unrelated library content'
+                (destination / 'fixture.bin').write_bytes(unrelated)
                 engine = LocalEngine(root / 'data', engine.settings).start()
                 engine.add({'torrentBytes': lt.bencode(creator.generate())}, 'movie')
-                deadline = time.monotonic() + 15
-                while not engine.list_torrents()['items'][0]['is_finished']:
-                    if time.monotonic() > deadline:
-                        self.fail('legacy kept files were not verified')
-                    time.sleep(.05)
                 row = engine.list_torrents()['items'][0]
-                self.assertEqual(row['download_location'], str(destination))
+                self.assertEqual(row['download_location'], str(root / 'downloads' / '.couchcue-staging' / tid))
                 self.assertEqual(row['error'], '')
-                self.assertEqual(row['total_payload_download'], 0)
+                engine.remove(tid, delete_files=True)
+                engine.close()
+                self.assertEqual((destination / 'fixture.bin').read_bytes(), unrelated)
             finally:
                 engine.close()
                 seed.remove_torrent(handle)
