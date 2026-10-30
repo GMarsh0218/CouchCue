@@ -1,10 +1,12 @@
 """Local-only native libtorrent test: synthetic payload, no public tracker or swarm."""
 from pathlib import Path
+from contextlib import closing
 import tempfile
 import subprocess
 import sys
 import json
 import os
+import sqlite3
 import time
 import unittest
 
@@ -30,6 +32,14 @@ class LocalEngine(TorrentEngine):
 
     def _cmd_checkpoint(self):
         self._checkpoint()
+
+    def _cmd_metadata(self, tid):
+        info = self._handles[tid].torrent_file()
+        return info.priv(), [tracker.url for tracker in info.trackers()]
+
+    def _cmd_effective(self, tid):
+        handle = self._handles[tid]
+        return [(t['url'], t['tier']) for t in handle.trackers()], list(handle.url_seeds())
 
     def _cmd_connect(self, tid, endpoint):
         self._handles[tid].connect_peer(endpoint)
@@ -68,7 +78,7 @@ class NativeTransferTests(unittest.TestCase):
                         self.fail('local seed did not become ready: ' + repr((handle.status().state, str(handle.status().errc), seed.listen_port())) + ' alerts=' + '; '.join(a.message() for a in seed.pop_alerts()))
                     time.sleep(.05)
                 engine.start()
-                result = engine.add({'hash': tid, 'magnetUri': lt.make_magnet_uri(info)}, 'movie')
+                result = engine.add({'hash': tid, 'torrentBytes': lt.bencode(creator.generate())}, 'movie')
                 self.assertFalse(result['duplicate'])
                 engine._call('connect', tid, ('127.0.0.1', seed.listen_port()))
                 deadline = time.monotonic() + 40
@@ -113,6 +123,111 @@ class NativeTransferTests(unittest.TestCase):
                 seed.remove_torrent(handle)
                 del handle
                 del seed
+
+    def test_hybrid_torrent_duplicate_by_v2_magnet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / 'fixture.bin').write_bytes(b'hybrid fixture')
+            files = lt.file_storage()
+            files.add_file('fixture.bin', 14)
+            creator = lt.create_torrent(files, 16384)
+            lt.set_piece_hashes(creator, str(root))
+            source = lt.bencode(creator.generate())
+            info = lt.torrent_info(source)
+            hashes = info.info_hashes()
+            self.assertTrue(hashes.has_v1() and hashes.has_v2())
+            v1, v2 = str(hashes.v1), str(hashes.v2)
+            engine = LocalEngine(root / 'data', {'downloadFolder': str(root / 'downloads')}).start()
+            try:
+                added = engine.add({'torrentBytes': source, 'expectedHashes': {'v1': v1, 'v2': v2}}, 'movie')
+                duplicate = engine.add({'magnetUri': 'magnet:?xt=urn:btmh:1220' + v2}, 'movie')
+                self.assertEqual(duplicate, {'torrentId': added['torrentId'], 'duplicate': True})
+                engine.close()
+                engine = LocalEngine(root / 'data', engine.settings).start()
+                duplicate = engine.add({'magnetUri': 'magnet:?xt=urn:btmh:1220' + v2}, 'movie')
+                self.assertEqual(duplicate, {'torrentId': added['torrentId'], 'duplicate': True})
+            finally:
+                engine.close()
+
+    def test_resume_cannot_override_private_trackers_or_web_seeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / 'fixture.bin').write_bytes(b'private fixture')
+            files = lt.file_storage()
+            files.add_file('fixture.bin', 15)
+            creator = lt.create_torrent(files, 16384, flags=lt.create_torrent.v1_only)
+            creator.set_priv(True)
+            trackers = ['http://127.0.0.1:1/original-one/announce',
+                        'http://127.0.0.1:1/original-two/announce']
+            creator.add_tracker(trackers[0], 0)
+            creator.add_tracker(trackers[1], 1)
+            seed = 'http://127.0.0.1:1/original-web-seed/'
+            creator.add_url_seed(seed)
+            lt.set_piece_hashes(creator, str(root))
+            source = lt.bencode(creator.generate())
+            tid = str(lt.torrent_info(source).info_hashes().v1)
+            engine = LocalEngine(root / 'data', {'downloadFolder': str(root / 'downloads')}).start()
+            try:
+                engine.add({'torrentBytes': source}, 'movie')
+                engine.pause(tid)
+                original = engine._call('effective', tid)
+                self.assertEqual([t[0] for t in original[0]], trackers)
+                self.assertEqual(original[1], [seed])
+                engine.close()
+                with closing(sqlite3.connect(root / 'data' / 'torrents.sqlite3')) as db:
+                    blob = db.execute('SELECT resume FROM torrents').fetchone()[0]
+                    self.assertIsNotNone(blob)
+                    params = lt.read_resume_data(bytes(blob))
+                    params.trackers = ['http://127.0.0.1:1/changed-passkey/announce']
+                    params.tracker_tiers = [0]
+                    params.url_seeds = ['http://127.0.0.1:1/changed-web-seed/']
+                    db.execute('UPDATE torrents SET resume=?', (bytes(lt.write_resume_data_buf(params)),))
+                    db.commit()
+                engine = LocalEngine(root / 'data', engine.settings).start()
+                self.assertEqual(engine._call('effective', tid), original)
+                self.assertTrue(engine._call('metadata', tid)[0])
+                self.assertEqual(engine.list_torrents()['items'][0]['pause_reason'], 'manual')
+            finally:
+                engine.close()
+
+    def test_private_torrent_source_survives_corrupt_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            payload = root / 'fixture.bin'
+            payload.write_bytes(b'private fixture')
+            files = lt.file_storage()
+            files.add_file('fixture.bin', payload.stat().st_size)
+            creator = lt.create_torrent(files, 16384, flags=lt.create_torrent.v1_only)
+            creator.set_priv(True)
+            tracker = 'http://127.0.0.1:1/sentinel-passkey/announce'
+            creator.add_tracker(tracker, 0)
+            lt.set_piece_hashes(creator, str(root))
+            source = lt.bencode(creator.generate())
+            info = lt.torrent_info(source)
+            tid = str(info.info_hashes().v1)
+            engine = LocalEngine(root / 'data', {'downloadFolder': str(root / 'downloads')}).start()
+            try:
+                with self.assertRaises(Exception):
+                    engine.add({'torrentBytes': source, 'expectedHashes': {'v1': '0' * 40}}, 'movie')
+                self.assertEqual(engine.list_torrents()['total'], 0)
+                engine.add({'torrentBytes': source}, 'movie')
+                self.assertEqual(engine._call('metadata', tid), (True, [tracker]))
+                self.assertTrue(engine.add({'magnetUri': lt.make_magnet_uri(info)}, 'movie')['duplicate'])
+                self.assertNotIn('sentinel-passkey', repr(engine.list_torrents()))
+                engine.pause(tid)
+                engine.close()
+                with closing(sqlite3.connect(root / 'data' / 'torrents.sqlite3')) as db:
+                    self.assertEqual(db.execute('SELECT source FROM torrents').fetchone()[0], source)
+                    db.execute('UPDATE torrents SET resume=?', (b'corrupt',))
+                    db.commit()
+                engine = LocalEngine(root / 'data', engine.settings).start()
+                self.assertEqual(engine._call('metadata', tid), (True, [tracker]))
+                self.assertEqual(engine.list_torrents()['items'][0]['pause_reason'], 'manual')
+                engine.remove(tid)
+                with closing(sqlite3.connect(root / 'data' / 'torrents.sqlite3')) as db:
+                    self.assertEqual(db.execute('SELECT count(*) FROM torrents').fetchone()[0], 0)
+            finally:
+                engine.close()
 
     def test_abrupt_process_exit_recovers_partial_transfer(self):
         with tempfile.TemporaryDirectory() as tmp:

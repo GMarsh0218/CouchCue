@@ -170,6 +170,9 @@ class PairingCodeTests(unittest.TestCase):
 
 class ServerTests(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ, {k: v for k, v in os.environ.items() if k not in ('PROWLARR_URL', 'PROWLARR_API_KEY', 'TMDB_READ_ACCESS_TOKEN')}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
         for target, value in (('STOPPING', False), ('ENGINE', None)):
             state = patch.object(server, target, value)
             state.start()
@@ -397,9 +400,31 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 502)
             self.assertIn('Download engine unavailable', json.load(error.exception)['error'])
 
+    def test_integration_settings_require_pairing_and_local_peer_and_redact(self):
+        settings = {'prowlarrUrl': 'http://localhost:9696/prefix',
+                    'prowlarrApiKey': {'action': 'replace', 'value': 'private-key'},
+                    'tmdbReadAccessToken': {'action': 'replace', 'value': 'private-token'}}
+        with self.assertRaises(HTTPError) as error:
+            self.call('/api/integrations', settings, code='wrong')
+        self.assertEqual(error.exception.code, 401)
+        local = self.call('/api/integrations', settings)
+        self.assertEqual(local['prowlarrUrl'], settings['prowlarrUrl'])
+        self.assertNotIn('private-key', repr(local))
+        self.assertNotIn('private-token', repr(local))
+        with patch.object(server.Handler, 'can_manage_folders', return_value=False):
+            remote = self.call('/api/integrations')
+            self.assertNotIn('prowlarrUrl', remote)
+            self.assertTrue(remote['prowlarrConfigured'])
+            self.assertNotIn('private-key', repr(remote))
+            self.assertNotIn('private-token', repr(remote))
+            for path, body in (('/api/integrations', settings), ('/api/integrations/test', {'provider': 'tmdb'})):
+                with self.assertRaises(HTTPError) as error:
+                    self.call(path, body)
+                self.assertEqual(error.exception.code, 403)
+
     def test_handoff_is_durable_and_retry_does_not_repeat_hook(self):
-        item = {'id': '42', 'kind': 'movie', 'title': 'Test title', 'imdbId': 'tt123'}
-        payload = {'id': '42', 'kind': 'movie', 'requestId': 'a' * 32}
+        item = {'id': '42', 'source': 'tmdb', 'kind': 'movie', 'title': 'Test title', 'imdbId': 'tt123'}
+        payload = {'source': 'tmdb', 'id': '42', 'kind': 'movie', 'requestId': 'a' * 32}
         with patch.object(server, 'details', return_value=item) as lookup, patch.object(server, 'on_selection') as hook:
             receipt = self.call('/api/selections', payload)
             self.assertEqual(receipt['receiptId'], 'a' * 32)
@@ -409,6 +434,72 @@ class ServerTests(unittest.TestCase):
         inbox = self.call('/api/inbox')['items']
         self.assertEqual(len(inbox), 1)
         self.assertEqual(inbox[0]['title'], 'Test title')
+
+    def test_legacy_removed_receipt_retry_is_offline_and_source_aware(self):
+        old = {'id': '42', 'kind': 'movie', 'title': 'Legacy', 'imdbId': 'tt1234567'}
+        request_id = 'legacy-request-0001'
+        with patch.object(server, 'on_selection') as hook:
+            server.receive_selection(old, request_id)
+            self.call('/api/inbox/remove', {'receiptId': request_id})
+            with patch.object(server, 'details', side_effect=AssertionError('provider called')):
+                retry = self.call('/api/selections', {'kind': 'movie', 'id': '42', 'requestId': request_id})
+                self.assertTrue(retry['duplicate'])
+                with self.assertRaises(HTTPError) as error:
+                    self.call('/api/selections', {'source': 'tmdb', 'kind': 'movie', 'id': '42', 'requestId': request_id})
+                self.assertEqual(error.exception.code, 400)
+            hook.assert_called_once()
+        self.assertEqual(self.call('/api/inbox')['items'], [])
+
+    def test_missing_source_retry_cannot_reinterpret_legacy_id_as_tmdb(self):
+        item = {'source': 'tmdb', 'kind': 'movie', 'id': '42', 'title': 'Current'}
+        request_id = 'tmdb-request-00001'
+        with patch.object(server, 'on_selection') as hook:
+            server.receive_selection(item, request_id)
+            with patch.object(server, 'details', side_effect=AssertionError('provider called')):
+                with self.assertRaises(HTTPError) as error:
+                    self.call('/api/selections', {'kind': 'movie', 'id': '42', 'requestId': request_id})
+                self.assertEqual(error.exception.code, 400)
+            hook.assert_called_once()
+
+    def test_numeric_identity_is_canonical_for_retries_and_inbox(self):
+        item = {'source': 'tmdb', 'kind': 'movie', 'id': '42', 'title': 'Current'}
+        request_id = 'numeric-request-0001'
+        with patch.object(server, 'on_selection') as hook:
+            server.receive_selection(item, request_id)
+            with patch.object(server, 'details', side_effect=AssertionError('provider called')):
+                result = self.call('/api/selections', {'source': 'tmdb', 'kind': 'movie', 'id': '0042', 'requestId': request_id})
+                self.assertTrue(result['duplicate'])
+            server.receive_selection({**item, 'id': '0042'}, 'numeric-request-0002')
+            self.assertEqual(len(self.call('/api/inbox')['items']), 1)
+            self.assertEqual(hook.call_count, 2)
+
+    def test_inbox_distinguishes_legacy_and_tmdb_numeric_ids(self):
+        with patch.object(server, 'on_selection'):
+            server.receive_selection({'kind': 'movie', 'id': '42', 'title': 'Legacy'}, 'legacy')
+            server.receive_selection({'source': 'tmdb', 'kind': 'movie', 'id': '42', 'title': 'Current'}, 'current')
+        self.assertEqual({item['source'] for item in self.call('/api/inbox')['items']}, {'yts', 'tmdb'})
+        self.call('/api/inbox/remove', {'receiptId': 'current'})
+        self.assertEqual(self.call('/api/inbox')['items'][0]['source'], 'yts')
+
+    def test_legacy_release_lookup_requires_verified_imdb_mapping(self):
+        server.INTEGRATIONS.save({'releaseProvider': 'prowlarr'})
+        legacy = {'kind': 'movie', 'id': '42', 'title': 'Legacy', 'imdbId': 'tt1234567'}
+        with patch.object(server, 'on_selection'):
+            server.receive_selection(legacy, 'legacy')
+        client = MagicMock()
+        client.find_imdb.return_value = {'source': 'tmdb', 'kind': 'movie', 'id': '88', 'title': 'Mapped', 'imdbId': 'tt9999999'}
+        with patch.object(server, 'movie_client', return_value=client), patch.object(server.RELEASES, 'search', return_value={'items': []}) as search:
+            with self.assertRaises(HTTPError) as error:
+                self.call('/api/releases?receiptId=legacy')
+            self.assertEqual(error.exception.code, 409)
+            search.assert_not_called()
+            client.find_imdb.return_value['imdbId'] = 'tt1234567'
+            self.assertEqual(self.call('/api/releases?receiptId=legacy')['items'], [])
+            self.assertEqual(search.call_args.args[0]['id'], '88')
+            client.details.return_value = client.find_imdb.return_value
+            self.call('/api/releases?receiptId=legacy')
+            client.details.assert_called_once_with('88')
+        self.assertEqual(self.call('/api/inbox')['items'][0]['id'], '42')
 
     def test_invalid_selection_never_reaches_handler(self):
         with patch.object(server, 'details') as lookup:
@@ -488,16 +579,52 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 400)
         self.assertTrue(self.call('/api/inbox/remove', {'receiptId': 'missing'})['removed'])
 
-    def test_movie_handoff_contains_assembled_magnets(self):
-        movie = {'id': 42, 'title': 'Example & Co', 'year': 2024,
-                 'torrents': [{'hash': 'ab' * 20, 'quality': '1080p'}]}
-        with patch.object(server, 'remote_json', return_value={'status': 'ok', 'data': {'movie': movie}}), patch.object(server, 'on_selection') as hook:
-            self.call('/api/selections', {'kind': 'movie', 'id': '42', 'requestId': 'f' * 32})
+    def test_movie_handoff_is_metadata_only(self):
+        movie = {'id': '42', 'source': 'tmdb', 'kind': 'movie', 'title': 'Example & Co', 'year': 2024}
+        with patch.object(server, 'details', return_value=movie), patch.object(server, 'on_selection') as hook, \
+                patch.object(server.RELEASES, 'search') as search:
+            self.call('/api/selections', {'source': 'tmdb', 'kind': 'movie', 'id': '42', 'requestId': 'f' * 32})
             selection = hook.call_args.args[0]
-            self.assertTrue(selection['magnetUri'].startswith('magnet:?xt=urn:btih:' + 'AB' * 20))
-            self.assertEqual(selection['torrents'][0]['quality'], '1080p')
-            self.assertEqual(selection['magnetUri'], selection['torrents'][0]['magnetUri'])
-        self.assertEqual(self.call('/api/inbox')['items'][0]['magnetUri'], selection['magnetUri'])
+            self.assertEqual(selection['title'], movie['title'])
+            self.assertNotIn('magnetUri', selection)
+            self.assertNotIn('torrents', selection)
+            search.assert_not_called()
+        self.assertEqual(self.call('/api/inbox')['items'][0]['source'], 'tmdb')
+
+    def test_yts_catalog_save_search_and_download_without_api_keys(self):
+        from yts import YTSClient
+        movie = {'id': 42, 'title': 'YTS movie', 'imdb_code': 'tt1234567',
+                 'torrents': [{'hash': 'ab' * 20, 'quality': '1080p'}]}
+        client = YTSClient(lambda *_: {'status': 'ok', 'data': {'movie': movie, 'movies': [movie], 'movie_count': 1}})
+        server.INTEGRATIONS.save({'releaseProvider': 'auto', 'prowlarrUrl': '',
+                                  'tmdbReadAccessToken': {'action': 'clear'}})
+        engine = MagicMock(ready=True)
+        engine.add.return_value = {'torrentId': 'ab' * 20, 'duplicate': False}
+        with patch.object(server, 'YTSClient', return_value=client), patch('releases.YTSClient', return_value=client), \
+                patch.object(server, 'ENGINE', engine), patch.object(server, 'on_selection') as hook:
+            catalog = self.call('/api/search?kind=movie')['items'][0]
+            self.assertEqual(catalog['source'], 'yts')
+            reference = {'source': 'yts', 'kind': 'movie', 'id': '42'}
+            self.call('/api/selections', {**reference, 'requestId': 'new-yts-selection-0001'})
+            self.assertNotIn('torrents', hook.call_args.args[0])
+            releases = self.call('/api/releases?source=yts&kind=movie&id=42')
+            self.assertNotIn('magnet:', repr(releases))
+            self.call('/api/downloads', {**reference, 'releaseId': releases['items'][0]['releaseId']})
+            self.assertEqual(engine.add.call_args.args[0]['hash'], 'AB' * 20)
+            # A saved YTS receipt also works directly without TMDB mapping.
+            self.assertTrue(self.call('/api/releases?receiptId=new-yts-selection-0001')['items'])
+
+    def test_tmdb_catalog_can_use_yts_releases(self):
+        server.INTEGRATIONS.save({'releaseProvider': 'yts',
+                                  'tmdbReadAccessToken': {'action': 'replace', 'value': 'ab' * 16}})
+        client = MagicMock()
+        movie = {'source': 'tmdb', 'kind': 'movie', 'id': '42', 'title': 'TMDB movie'}
+        client.movies.return_value = ([movie], False)
+        with patch.object(server, 'movie_client', return_value=client), patch.object(server, 'YTSClient') as yts:
+            self.assertEqual(self.call('/api/search?kind=movie')['items'], [movie])
+            client.movies.assert_called_once_with('', 1, 'popular')
+            yts.assert_not_called()
+        self.assertEqual(server.INTEGRATIONS.config()['effectiveReleaseProvider'], 'yts')
 
     def test_hook_failure_still_saves_selection(self):
         item = {'id': '1', 'kind': 'tv', 'title': 'Example'}
@@ -530,9 +657,11 @@ class ServerTests(unittest.TestCase):
         prefix = 'magnet:?xt=urn:btih:' + 'ab' * 20 + '&tr=https://tracker/'
         uri = prefix + '\U0001f3ac' * (3500 - len(prefix))
         self.assertEqual(len(uri), 3500)
-        with patch.object(server, 'details', return_value={'title': 'Example'}), patch.object(server, 'send_magnet', return_value={'torrentId': 'ab' * 20}) as send:
-            self.assertEqual(self.call('/api/downloads', {'kind': 'tv', 'id': '1', 'magnetUri': uri})['torrentId'], 'ab' * 20)
-            send.assert_called_once()
+        engine = MagicMock(ready=True)
+        engine.add.return_value = {'torrentId': 'ab' * 20}
+        with patch.object(server, 'ENGINE', engine), patch.object(server, 'details', return_value={'title': 'Example'}):
+            self.assertEqual(self.call('/api/downloads', {'source': 'tvmaze', 'kind': 'tv', 'id': '1', 'magnetUri': uri})['torrentId'], 'ab' * 20)
+            engine.add.assert_called_once()
         folder = '\U0001f3ac' * 2048
         with patch.object(server, 'checked_folder', side_effect=lambda value: value) as check:
             payload = {'tvFolder': folder, 'moviesFolder': folder}
@@ -558,38 +687,72 @@ class ServerTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 400)
             self.assertEqual(move.call_count, 2)
 
-    def test_download_uses_verified_variant_and_requires_pairing(self):
-        torrent = {'hash': 'AB' * 20, 'magnetUri': 'magnet:?trusted'}
-        payload = {'kind': 'movie', 'id': '42', 'hash': 'ab' * 20, 'magnetUri': 'magnet:?untrusted'}
-        with patch.object(server, 'details', return_value={'torrents': [torrent]}), patch.object(server, 'send_magnet', return_value={'torrentId': 'ab' * 20}) as send:
-            self.assertEqual(self.call('/api/torrents?movieId=42')['items'], [torrent])
+    def test_release_search_and_download_bind_choice_to_title(self):
+        server.INTEGRATIONS.save({'releaseProvider': 'prowlarr'})
+        class FakeClient:
+            def __init__(self, *args, **kwargs): pass
+            def search(self, item, season):
+                return {'items': [{'title': 'Release', 'indexer': 'Test',
+                                   'downloadUrl': 'https://tracker.invalid/private-passkey'}]}
+            def resolve(self, release):
+                return {'torrentBytes': b'fixture'}
+        broker = server.ReleaseBroker(server.INTEGRATIONS, client_factory=FakeClient)
+        engine = MagicMock(ready=True)
+        engine.add.return_value = {'torrentId': 'ab' * 20, 'duplicate': False}
+        movie = {'source': 'tmdb', 'kind': 'movie', 'id': '42', 'title': 'Example'}
+        with patch.object(server, 'RELEASES', broker), patch.object(server, 'ENGINE', engine), patch.object(server, 'details', return_value=movie):
+            response = self.call('/api/releases?source=tmdb&kind=movie&id=42')
+            self.assertNotIn('private-passkey', repr(response))
+            rid = response['items'][0]['releaseId']
+            bad = {'source': 'tmdb', 'kind': 'movie', 'id': '43', 'releaseId': rid}
+            with self.assertRaises(HTTPError) as error:
+                self.call('/api/downloads', bad)
+            self.assertEqual(error.exception.code, 409)
+            engine.add.assert_not_called()
+            result = self.call('/api/downloads', {**bad, 'id': '42'})
+            self.assertEqual(result['torrentId'], 'ab' * 20)
+            engine.add.assert_called_once_with({'torrentBytes': b'fixture'}, 'movie')
+
+    def test_download_uses_server_owned_release_and_requires_pairing(self):
+        engine = MagicMock(ready=True)
+        torrent = {'torrentBytes': b'fixture'}
+        engine.add.return_value = {'torrentId': 'ab' * 20, 'duplicate': False}
+        payload = {'source': 'tmdb', 'kind': 'movie', 'id': '42', 'releaseId': 'opaque'}
+        broker = MagicMock()
+        broker.submit.side_effect = lambda release, binding, add: add(torrent)
+        with patch.object(server, 'ENGINE', engine), patch.object(server, 'RELEASES', broker):
             self.assertEqual(self.call('/api/downloads', payload)['torrentId'], 'ab' * 20)
-            send.assert_called_once_with(torrent, 'movie')
-            for bad in [{**payload, 'hash': 'cd' * 20}, {**payload, 'kind': 'tv'}, {**payload, 'id': '../1'}]:
+            engine.add.assert_called_once_with(torrent, 'movie')
+            self.assertEqual(broker.submit.call_args.args[:2], ('opaque', ('tmdb', 'movie', '42', '', '')))
+            for bad in ({**payload, 'url': 'http://evil'}, {**payload, 'magnetUri': 'magnet:?evil'},
+                        {**payload, 'id': '../1'}, {**payload, 'source': 'unknown'}):
                 with self.assertRaises(HTTPError) as error:
                     self.call('/api/downloads', bad)
                 self.assertEqual(error.exception.code, 400)
             with self.assertRaises(HTTPError) as error:
                 self.call('/api/downloads', payload, code='wrong')
             self.assertEqual(error.exception.code, 401)
-            self.assertEqual(send.call_count, 1)
+            self.assertEqual(engine.add.call_count, 1)
 
     def test_download_failure_is_actionable(self):
-        torrent = {'hash': 'AB' * 20, 'magnetUri': 'magnet:?trusted'}
-        with patch.object(server, 'details', return_value={'torrents': [torrent]}), patch.object(server, 'send_magnet', side_effect=server.TorrentError('Download engine failed.')):
+        engine = MagicMock(ready=True)
+        broker = MagicMock()
+        broker.submit.side_effect = server.TorrentError('Download engine failed.')
+        with patch.object(server, 'ENGINE', engine), patch.object(server, 'RELEASES', broker):
             with self.assertRaises(HTTPError) as error:
-                self.call('/api/downloads', {'kind': 'movie', 'id': '42', 'hash': 'ab' * 20})
+                self.call('/api/downloads', {'source': 'tmdb', 'kind': 'movie', 'id': '42', 'releaseId': 'opaque'})
             self.assertEqual(error.exception.code, 502)
             self.assertEqual(json.load(error.exception)['error'], 'Download engine failed.')
 
     def test_tv_series_and_season_are_actually_sent_to_engine(self):
-        payload = {'kind': 'tv', 'id': '42', 'magnetUri': 'magnet:?xt=urn:btih:' + 'ab' * 20}
-        with patch.object(server, 'details', return_value={'title': 'Example'}), patch.object(server, 'show_seasons', return_value=[{'id': '12', 'number': 2}]), patch.object(server, 'send_magnet', return_value={'torrentId': 'ab' * 20, 'duplicate': False}) as send:
+        payload = {'source': 'tvmaze', 'kind': 'tv', 'id': '42', 'magnetUri': 'magnet:?xt=urn:btih:' + 'ab' * 20}
+        engine = MagicMock(ready=True)
+        engine.add.return_value = {'torrentId': 'ab' * 20, 'duplicate': False}
+        with patch.object(server, 'ENGINE', engine), patch.object(server, 'details', return_value={'title': 'Example'}), patch.object(server, 'show_seasons', return_value=[{'id': '12', 'number': 2}]):
             self.assertEqual(self.call('/api/downloads', payload)['torrentId'], 'ab' * 20)
-            self.assertEqual(send.call_args.args[0]['hash'], 'AB' * 20)
+            self.assertEqual(engine.add.call_args.args[0]['hash'], 'AB' * 20)
             self.assertEqual(self.call('/api/downloads', {**payload, 'seasonId': '12'})['duplicate'], False)
-            self.assertIn('Season+2', send.call_args.args[0]['magnetUri'])
-            self.assertEqual(send.call_count, 2)
+            self.assertEqual(engine.add.call_args.args[0]['magnetUri'], payload['magnetUri'])
             for bad in ({**payload, 'seasonId': '999'}, {**payload, 'magnetUri': 'https://example.com'}, {**payload, 'magnetUri': ''}):
                 with self.assertRaises(HTTPError) as error:
                     self.call('/api/downloads', bad)
@@ -597,16 +760,19 @@ class ServerTests(unittest.TestCase):
             with self.assertRaises(HTTPError) as error:
                 self.call('/api/downloads', payload, code='wrong')
             self.assertEqual(error.exception.code, 401)
-            self.assertEqual(send.call_count, 2)
+            self.assertEqual(engine.add.call_count, 2)
 
     def test_tv_download_failure_and_duplicate_are_reported(self):
-        payload = {'kind': 'tv', 'id': '42', 'magnetUri': 'magnet:?xt=urn:btih:' + 'ab' * 20}
-        with patch.object(server, 'details', return_value={'title': 'Example'}), patch.object(server, 'send_magnet', side_effect=server.TorrentError('Download engine unavailable')):
+        payload = {'source': 'tvmaze', 'kind': 'tv', 'id': '42', 'magnetUri': 'magnet:?xt=urn:btih:' + 'ab' * 20}
+        engine = MagicMock(ready=True)
+        with patch.object(server, 'ENGINE', engine), patch.object(server, 'details', return_value={'title': 'Example'}):
+            engine.add.side_effect = server.TorrentError('Download engine unavailable')
             with self.assertRaises(HTTPError) as error:
                 self.call('/api/downloads', payload)
             self.assertEqual(error.exception.code, 502)
             self.assertEqual(json.load(error.exception)['error'], 'Download engine unavailable')
-        with patch.object(server, 'details', return_value={'title': 'Example'}), patch.object(server, 'send_magnet', return_value={'torrentId': 'ab' * 20, 'duplicate': True}):
+            engine.add.side_effect = None
+            engine.add.return_value = {'torrentId': 'ab' * 20, 'duplicate': True}
             self.assertTrue(self.call('/api/downloads', payload)['duplicate'])
 
     def test_partial_provider_failure_preserves_results(self):
@@ -644,9 +810,9 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(result['items'][0]['episodeCount'], 8)
 
     def test_season_handoff_and_retry_identity(self):
-        item = {'id': '42', 'kind': 'tv', 'title': 'Example'}
+        item = {'source': 'tvmaze', 'id': '42', 'kind': 'tv', 'title': 'Example'}
         seasons = [{'id': '12', 'number': 1}, {'id': '13', 'number': 2}]
-        payload = {'id': '42', 'kind': 'tv', 'seasonId': '12', 'requestId': 'c' * 32}
+        payload = {'source': 'tvmaze', 'id': '42', 'kind': 'tv', 'seasonId': '12', 'requestId': 'c' * 32}
         with patch.object(server, 'details', return_value=item), patch.object(server, 'show_seasons', return_value=seasons), patch.object(server, 'on_selection') as hook:
             self.call('/api/selections', payload)
             self.assertEqual(hook.call_args.args[0]['season']['number'], 1)
@@ -659,7 +825,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual({s['season']['number'] for s in self.call('/api/inbox')['items']}, {1, 2})
 
     def test_rejects_season_from_another_show_and_movie_season(self):
-        payload = {'id': '42', 'kind': 'tv', 'seasonId': '999', 'requestId': 'e' * 32}
+        payload = {'source': 'tvmaze', 'id': '42', 'kind': 'tv', 'seasonId': '999', 'requestId': 'e' * 32}
         with patch.object(server, 'details', return_value={'id': '42', 'kind': 'tv'}), patch.object(server, 'show_seasons', return_value=[{'id': '12', 'number': 1}]), patch.object(server, 'on_selection') as hook:
             with self.assertRaises(HTTPError) as error:
                 self.call('/api/selections', payload)

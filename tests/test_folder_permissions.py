@@ -36,6 +36,20 @@ class FolderPermissionTests(unittest.TestCase):
             browse.assert_not_called()
             move.assert_not_called()
 
+    def test_remote_cannot_change_or_test_integrations_with_forwarded_headers(self):
+        integrations = Mock()
+        integrations.snapshot.return_value = {'prowlarrConfigured': True, 'tmdbConfigured': True}
+        with patch.object(server, 'INTEGRATIONS', integrations):
+            status, snapshot = self.request('/api/integrations')
+            self.assertEqual(status, 200)
+            integrations.snapshot.assert_called_once_with(local=False)
+            self.assertNotIn('prowlarrUrl', snapshot)
+            for path, payload in (('/api/integrations', {'prowlarrUrl': 'http://localhost'}),
+                                  ('/api/integrations/test', {'provider': 'tmdb'})):
+                status, _ = self.request(path, payload)
+                self.assertEqual(status, 403)
+            integrations.save.assert_not_called()
+
     def test_remote_can_save_other_preferences(self):
         values = {'maxDownloads': 5, 'seedRatio': 1.5}
         with patch.object(server, 'save_options', return_value=values) as save:

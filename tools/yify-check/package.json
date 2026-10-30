@@ -1,5 +1,0 @@
-{
-  "name": "isolated-yify-compatibility-probe",
-  "private": true,
-  "dependencies": { "yify-api": "1.1.3" }
-}

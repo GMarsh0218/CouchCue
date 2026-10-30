@@ -23,16 +23,22 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from on_selection import on_selection
-from magnets import movie_torrents, tv_magnet
+from magnets import tv_magnet
 from torrent_engine import TorrentEngine, TorrentError
+from integration_errors import IntegrationError
+from integration_settings import IntegrationSettings
+from prowlarr import ProwlarrClient
+from releases import ReleaseBroker
+from tmdb import TMDBClient
+from yts import YTSClient
 from env_config import load_env
 from media_libraries import discover_libraries
 
 ROOT = Path(__file__).resolve().parent
 load_env(ROOT / '.env')
 DATA = ROOT / 'data'
-# Current base published at https://yts.gg/api (the yts.gg/api/v2 base is legacy).
-MOVIE_BASE = os.environ.get('YTS_API_BASE', 'https://movies-api.accel.li/api/v2/').rstrip('/')
+INTEGRATIONS = None
+RELEASES = None
 CACHE = {}
 CACHE_LOCK = threading.Lock()
 FAILURES = {}
@@ -45,7 +51,8 @@ OPTIONS_LOCK = threading.Lock()
 POST_BODY_LIMITS = {'/api/selections': 4096, '/api/inbox/remove': 4096, '/api/downloads': 48 * 1024,
                     '/api/options': 96 * 1024, '/api/downloads/move': 32 * 1024,
                     '/api/downloads/remove': 4096, '/api/downloads/pause': 4096,
-                    '/api/downloads/resume': 4096}
+                    '/api/downloads/resume': 4096, '/api/integrations': 16 * 1024,
+                    '/api/integrations/test': 4096}
 
 
 class ThreadingHTTPServer(HTTPServer):
@@ -76,7 +83,7 @@ def pairing_code_value(value):
 
 
 def init_storage(pairing_code=None):
-    global PAIRING_CODE
+    global PAIRING_CODE, INTEGRATIONS, RELEASES
     if pairing_code is not None:
         pairing_code_value(pairing_code)
     DATA.mkdir(exist_ok=True)
@@ -97,6 +104,9 @@ def init_storage(pairing_code=None):
         if 'removed' not in columns:
             db.execute('ALTER TABLE selections ADD COLUMN removed INTEGER NOT NULL DEFAULT 0')
         db.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)')
+        db.execute('CREATE TABLE IF NOT EXISTS movie_mappings (imdb TEXT PRIMARY KEY,tmdb TEXT NOT NULL)')
+    INTEGRATIONS = IntegrationSettings(DATA)
+    RELEASES = ReleaseBroker(INTEGRATIONS)
 
 
 def media_folders():
@@ -229,12 +239,8 @@ def plain(value):
     return html.unescape(re.sub('<[^>]+>', '', value or '')).strip()
 
 
-def movie_item(m):
-    return {'id': str(m['id']), 'kind': 'movie', 'source': 'yts', 'title': m['title'],
-            'year': m.get('year'), 'rating': m.get('rating'), 'runtime': m.get('runtime'),
-            'genres': m.get('genres', []), 'poster': m.get('large_cover_image') or m.get('medium_cover_image'),
-            'backdrop': m.get('background_image_original'), 'summary': plain(m.get('description_full') or m.get('summary')),
-            'imdbId': m.get('imdb_code'), 'language': m.get('language')}
+def movie_client():
+    return TMDBClient(INTEGRATIONS.config()['tmdbReadAccessToken'])
 
 
 def tv_item(s):
@@ -247,14 +253,12 @@ def tv_item(s):
 
 
 def movies(query, page, sort):
-    params = {'limit': 20, 'page': page, 'sort_by': {'popular': 'download_count', 'rating': 'rating', 'newest': 'year'}.get(sort, 'download_count')}
-    if query:
-        params['query_term'] = query
-    result = remote_json(MOVIE_BASE + '/list_movies.json?' + urlencode(params))
-    if result.get('status') != 'ok':
-        raise ValueError('Movie catalog returned an error')
-    data = result.get('data', {})
-    return [movie_item(m) for m in data.get('movies', [])], page * 20 < data.get('movie_count', 0)
+    config = INTEGRATIONS.config()
+    if not config['tmdbReadAccessToken'] and config['effectiveReleaseProvider'] == 'yts':
+        return YTSClient().movies(query, page, sort)
+    if page > 500:
+        return [], False
+    return movie_client().movies(query, page, sort)
 
 
 def shows(query, page, sort):
@@ -293,8 +297,9 @@ def search(query, kind, page, sort):
                 items, more = task.result()
                 results.append(items)
                 has_more = has_more or more
-            except Exception as error:
-                print(f'{label} catalog: {error}', flush=True)
+            except IntegrationError as error:
+                warnings.append(str(error))
+            except Exception:
                 warnings.append(f'{label} catalog is unavailable. Try again shortly.')
     # Interleave sources without losing each provider's relevance ordering.
     merged = []
@@ -311,13 +316,7 @@ def search(query, kind, page, sort):
 
 def details(kind, item_id):
     if kind == 'movie':
-        result = remote_json(MOVIE_BASE + '/movie_details.json?' + urlencode({'movie_id': item_id}))
-        if result.get('status') != 'ok' or not result.get('data', {}).get('movie', {}).get('id'):
-            raise ValueError('Movie not found')
-        movie = result['data']['movie']
-        torrents = movie_torrents(movie)
-        return {**movie_item(movie), 'torrents': torrents,
-                'magnetUri': torrents[0]['magnetUri'] if torrents else None}
+        return movie_client().details(item_id)
     return tv_item(remote_json(f'https://api.tvmaze.com/shows/{item_id}'))
 
 
@@ -338,7 +337,87 @@ def handler_outcome(status, warning):
 
 
 def selection_key(item):
-    return (item['kind'], str(item['id']), str((item.get('season') or {}).get('id') or ''))
+    def numeric(value):
+        return str(int(str(value))) if re.fullmatch(r'[0-9]{1,12}', str(value)) else str(value)
+    return (item.get('source') or ('yts' if item['kind'] == 'movie' else 'tvmaze'),
+            item['kind'], numeric(item['id']), numeric((item.get('season') or {}).get('id', '')))
+
+
+def title_reference(payload):
+    """Validate a catalog/receipt reference without contacting any provider."""
+    if 'receiptId' in payload:
+        receipt_id = payload['receiptId']
+        if not isinstance(receipt_id, str) or not re.fullmatch(r'[a-zA-Z0-9-]{1,80}', receipt_id):
+            raise ValueError('Invalid saved selection.')
+        if any(key in payload for key in ('source', 'kind', 'id', 'seasonId')):
+            raise ValueError('Use either a saved selection or a catalog reference.')
+        with database() as db:
+            row = db.execute('SELECT payload FROM selections WHERE id=?', (receipt_id,)).fetchone()
+        if not row:
+            raise ValueError('This saved selection is no longer available.')
+        item = json.loads(row[0])
+        return item, (*selection_key(item), receipt_id)
+    kind, source, item_id = payload.get('kind'), payload.get('source'), payload.get('id')
+    if kind not in ('movie', 'tv') or source not in (('tmdb', 'yts') if kind == 'movie' else ('tvmaze',)):
+        raise ValueError('Choose a title from the current catalog.')
+    if not isinstance(item_id, str) or not re.fullmatch(r'[0-9]{1,12}', item_id):
+        raise ValueError('Invalid title ID.')
+    season_id = payload.get('seasonId')
+    if season_id is not None and (kind != 'tv' or not isinstance(season_id, str) or not re.fullmatch(r'[0-9]{1,12}', season_id)):
+        raise ValueError('Invalid season selection.')
+    item = {'source': source, 'kind': kind, 'id': str(int(item_id))}
+    if season_id is not None:
+        item['season'] = {'id': str(int(season_id))}
+    return item, (*selection_key(item), '')
+
+
+def resolved_reference(payload, for_release=False):
+    reference, binding = title_reference(payload)
+    source, kind, item_id, season_id, _ = binding
+    if source == 'yts':
+        if not binding[-1] or INTEGRATIONS.config()['effectiveReleaseProvider'] == 'yts':
+            return YTSClient().details(item_id), None, binding
+        if not for_release:
+            return reference, None, binding
+        imdb = reference.get('imdbId')
+        if not isinstance(imdb, str) or not re.fullmatch(r'tt[0-9]{5,12}', imdb):
+            raise IntegrationError('Find this movie in the current catalog to choose a release.', 'legacy_title_unmapped', 409)
+        with database() as db:
+            mapped = db.execute('SELECT tmdb FROM movie_mappings WHERE imdb=?', (imdb,)).fetchone()
+        item = movie_client().details(mapped[0]) if mapped else movie_client().find_imdb(imdb)
+        if not item or item.get('imdbId') != imdb:
+            raise IntegrationError('Could not match this saved movie. Find it in the current catalog.', 'legacy_title_unmapped', 409)
+        with DB_LOCK, database() as db:
+            db.execute('INSERT OR REPLACE INTO movie_mappings VALUES (?,?)', (imdb, item['id']))
+    else:
+        item = details(kind, item_id)
+    season = None
+    if season_id:
+        season = next((s for s in show_seasons(item_id) if str(s['id']) == season_id), None)
+        if season is None:
+            raise ValueError('This season does not belong to the selected show')
+        item = {**item, 'season': season}
+    if for_release and kind == 'tv' and (season is None or type(season.get('number')) is not int or season['number'] < 0):
+        raise ValueError('Choose a numbered TV season before finding releases.')
+    return item, season, binding
+
+
+def selection_retry(payload):
+    request_id = payload.get('requestId')
+    if not isinstance(request_id, str) or not re.fullmatch(r'[a-zA-Z0-9-]{16,80}', request_id):
+        raise ValueError('Invalid request ID')
+    with DB_LOCK, database() as db:
+        prior = db.execute('SELECT payload,handler_status,handler_warning FROM selections WHERE id=?', (request_id,)).fetchone()
+    if prior:
+        old = json.loads(prior[0])
+        candidate = dict(payload)
+        candidate.setdefault('source', 'yts' if payload['kind'] == 'movie' else 'tvmaze')
+        if 'seasonId' in payload:
+            candidate['season'] = {'id': payload['seasonId']}
+        if selection_key(candidate) != selection_key(old):
+            raise ValueError('Request ID was already used for another title or season')
+        return {'receiptId': request_id, 'duplicate': True, **handler_outcome(prior[1], prior[2])}
+    return None
 
 
 def remove_inbox_item(receipt_id):
@@ -367,7 +446,8 @@ def inbox_items():
             if key in seen:
                 continue
             seen.add(key)
-            items.append({**item, 'receiptId': receipt_id, 'receivedAt': created,
+            item = {k: v for k, v in item.items() if k not in ('torrents', 'magnetUri')}
+            items.append({**item, 'source': selection_key(item)[0], 'receiptId': receipt_id, 'receivedAt': created,
                           **handler_outcome(status, warning)})
             if len(items) == 50:
                 break
@@ -381,7 +461,7 @@ def receive_selection(item, request_id):
         prior = db.execute('SELECT payload,handler_status,handler_warning FROM selections WHERE id=?', (request_id,)).fetchone()
         if prior:
             old = json.loads(prior[0])
-            if (old['id'], old['kind'], (old.get('season') or {}).get('id')) != (item['id'], item['kind'], (item.get('season') or {}).get('id')):
+            if selection_key(old) != selection_key(item):
                 raise ValueError('Request ID was already used for another title or season')
             return {'receiptId': request_id, 'duplicate': True, **handler_outcome(prior[1], prior[2])}
         db.execute("INSERT INTO selections (id,created,payload,handler_status) VALUES (?,?,?,'pending')", (request_id, now, json.dumps(item)))
@@ -457,6 +537,8 @@ class Handler(BaseHTTPRequestHandler):
                                                    'torrentMoveEnabled': self.can_manage_folders() and ENGINE is not None and ENGINE.ready})
                 if parsed.path == '/api/options':
                     return self.json_response(200, download_options())
+                if parsed.path == '/api/integrations':
+                    return self.json_response(200, INTEGRATIONS.snapshot(local=self.can_manage_folders()))
                 if parsed.path == '/api/media-libraries':
                     if not self.require_local_folders():
                         return
@@ -465,11 +547,15 @@ class Handler(BaseHTTPRequestHandler):
                     if not self.require_local_folders():
                         return
                     return self.json_response(200, browse_folders(args.get('path', [''])[0]))
-                if parsed.path == '/api/torrents':
-                    item_id = args.get('movieId', [''])[0]
-                    if not re.fullmatch(r'[0-9]{1,12}', item_id):
-                        raise ValueError('Invalid movie ID')
-                    return self.json_response(200, {'items': details('movie', item_id)['torrents']})
+                if parsed.path in ('/api/releases', '/api/details'):
+                    allowed = {'source', 'kind', 'id', 'seasonId', 'receiptId', 'refresh'}
+                    if set(args) - allowed or any(len(values) != 1 for values in args.values()):
+                        raise ValueError('Invalid title reference.')
+                    reference = {key: values[0] for key, values in args.items() if key != 'refresh'}
+                    item, season, binding = resolved_reference(reference, for_release=parsed.path == '/api/releases')
+                    if parsed.path == '/api/details':
+                        return self.json_response(200, item)
+                    return self.json_response(200, RELEASES.search(item, season, binding, refresh=args.get('refresh') == ['1']))
                 if parsed.path == '/api/downloads':
                     offset = int(args.get('offset', ['0'])[0])
                     if not 0 <= offset <= 1000000:
@@ -491,12 +577,13 @@ class Handler(BaseHTTPRequestHandler):
                 if parsed.path == '/api/inbox':
                     return self.json_response(200, {'items': inbox_items()})
                 return self.json_response(404, {'error': 'Endpoint not found'})
+            except IntegrationError as error:
+                return self.json_response(error.status, {'error': str(error), 'code': error.code})
             except TorrentError as error:
                 return self.json_response(502, {'error': str(error)})
             except ValueError as error:
                 return self.json_response(400, {'error': str(error)})
-            except Exception as error:
-                print(f'API error: {error}', flush=True)
+            except Exception:
                 return self.json_response(502, {'error': 'Could not reach the catalog. Please try again.'})
         path = (ROOT / 'dist' / parsed.path.lstrip('/')).resolve()
         if not path.is_relative_to((ROOT / 'dist').resolve()):
@@ -535,6 +622,19 @@ class Handler(BaseHTTPRequestHandler):
                 if set(payload) & {'tvFolder', 'moviesFolder', 'downloadFolder'} and not self.require_local_folders():
                     return
                 return self.json_response(200, save_options(payload))
+            if path in ('/api/integrations', '/api/integrations/test'):
+                if not self.can_manage_folders():
+                    return self.json_response(403, {'error': 'Configure connections in Settings on the PC running Couch Cue.'})
+                if path == '/api/integrations':
+                    return self.json_response(200, INTEGRATIONS.save(payload))
+                if set(payload) != {'provider'} or payload['provider'] not in ('prowlarr', 'tmdb'):
+                    raise ValueError('Choose a connection to test.')
+                config = INTEGRATIONS.config()
+                if payload['provider'] == 'prowlarr':
+                    return self.json_response(200, ProwlarrClient(config['prowlarrUrl'], config['prowlarrApiKey'],
+                        indexer_ids=config['prowlarrIndexerIds'], allowed_redirect_hosts=config['prowlarrRedirectHosts']).test_connection())
+                movie_client().movies('', 1, 'popular')
+                return self.json_response(200, {'ok': True})
             if path == '/api/inbox/remove':
                 receipt_id = payload.get('receiptId')
                 if set(payload) != {'receiptId'} or not isinstance(receipt_id, str) or not re.fullmatch(r'[a-zA-Z0-9-]{1,80}', receipt_id):
@@ -565,57 +665,40 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Select a destination folder.')
                 destination = checked_folder(payload.get('destination') if key == 'custom' else media_folders()[key])
                 return self.json_response(200, relocate_torrent(torrent_id, destination))
-            kind = payload.get('kind')
-            item_id = str(payload.get('id', ''))
-            request_id = str(payload.get('requestId', ''))
             if path == '/api/downloads':
-                torrent_hash = payload.get('hash')
-                if kind not in ('movie', 'tv') or not re.fullmatch(r'[0-9]{1,12}', item_id):
-                    raise ValueError('Select a movie or TV show to download')
-                if kind == 'tv':
-                    # A show/season is metadata, not a torrent. Require an actual
-                    # magnet and verify the season against the selected show.
-                    torrent = tv_magnet(payload.get('magnetUri'), 'TV selection')
-                    item = details('tv', item_id)
-                    season_id = payload.get('seasonId')
-                    name = item['title']
-                    if season_id is not None:
-                        if not re.fullmatch(r'[0-9]{1,12}', str(season_id)):
-                            raise ValueError('Invalid season selection')
-                        season = next((s for s in show_seasons(item_id) if s['id'] == str(season_id)), None)
-                        if season is None:
-                            raise ValueError('This season does not belong to the selected show')
-                        name += f" - Season {season['number']}"
-                    torrent = tv_magnet(payload.get('magnetUri'), name)
-                    return self.json_response(200, send_magnet(torrent, kind))
-                if not isinstance(torrent_hash, str) or not re.fullmatch(r'[0-9a-fA-F]{40}', torrent_hash):
-                    raise ValueError('Select a valid torrent variant')
-                item = details('movie', item_id)
-                torrent = next((t for t in item['torrents'] if t['hash'].upper() == torrent_hash.upper()), None)
-                if torrent is None:
-                    raise ValueError('This torrent is no longer listed for the selected movie. Reopen the movie and try again.')
-                return self.json_response(200, send_magnet(torrent, kind))
-            if kind not in ('movie', 'tv') or not re.fullmatch(r'[0-9]{1,12}', item_id):
+                if set(payload) - {'source', 'kind', 'id', 'seasonId', 'receiptId', 'releaseId', 'magnetUri'}:
+                    raise ValueError('Choose a current release or a manual TV magnet.')
+                if ('releaseId' in payload) == ('magnetUri' in payload):
+                    raise ValueError('Choose one release or one manual TV magnet.')
+                engine = require_engine()
+                if 'magnetUri' in payload:
+                    if payload.get('kind') != 'tv' or 'receiptId' in payload:
+                        raise ValueError('Manual magnets are available for TV selections.')
+                    tv_magnet(payload['magnetUri'], 'TV selection')
+                    item, season, _ = resolved_reference(payload)
+                    name = item['title'] + (f" - Season {season['number']}" if season else '')
+                    return self.json_response(200, engine.add(tv_magnet(payload['magnetUri'], name), 'tv'))
+                _, binding = title_reference(payload)
+                return self.json_response(200, RELEASES.submit(payload['releaseId'], binding,
+                    lambda torrent: engine.add(torrent, binding[1])))
+            if set(payload) - {'source', 'kind', 'id', 'requestId', 'seasonId'}:
+                raise ValueError('Invalid selection fields.')
+            if payload.get('kind') not in ('movie', 'tv') or not isinstance(payload.get('id'), str) or not re.fullmatch(r'[0-9]{1,12}', payload['id']):
                 raise ValueError('Invalid title')
-            if not re.fullmatch(r'[a-zA-Z0-9-]{16,80}', request_id):
-                raise ValueError('Invalid request ID')
-            season_id = payload.get('seasonId')
-            if season_id is not None and (kind != 'tv' or not re.fullmatch(r'[0-9]{1,12}', str(season_id))):
+            if 'seasonId' in payload and (payload['kind'] != 'tv' or not isinstance(payload['seasonId'], str) or not re.fullmatch(r'[0-9]{1,12}', payload['seasonId'])):
                 raise ValueError('Invalid season selection')
-            # Retrieve trusted catalog metadata; never execute commands supplied by a phone.
-            item = details(kind, item_id)
-            if season_id is not None:
-                season = next((s for s in show_seasons(item_id) if s['id'] == str(season_id)), None)
-                if season is None:
-                    raise ValueError('This season does not belong to the selected show')
-                item = {**item, 'season': season}
-            self.json_response(200, receive_selection(item, request_id))
+            retry = selection_retry(payload)
+            if retry:
+                return self.json_response(200, retry)
+            item, _, _ = resolved_reference(payload)
+            self.json_response(200, receive_selection(item, payload['requestId']))
+        except IntegrationError as error:
+            self.json_response(error.status, {'error': str(error), 'code': error.code})
         except TorrentError as error:
             self.json_response(502, {'error': str(error)})
         except (ValueError, TypeError) as error:
             self.json_response(400, {'error': str(error)})
-        except Exception as error:
-            print(f'Handoff error: {error}', flush=True)
+        except Exception:
             self.json_response(502, {'error': 'Could not verify this title or start the download. Please retry.' if path == '/api/downloads' else 'Could not save settings or complete this request. Please retry.'})
 
 
@@ -632,7 +715,7 @@ def main(argv=None, on_ready=None, stop_event=None):
     except ValueError as error:
         parser.error(str(error))
     try:
-        port = int(os.environ.get('PORT', '8000'))
+        port = int(os.environ.get('PORT', '8765'))
         if not 1 <= port <= 65535:
             raise ValueError
     except ValueError:

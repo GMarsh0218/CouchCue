@@ -14,7 +14,7 @@ async function openInbox(page, removeResponse = { removed: true }) {
     if (path === '/api/status') body = { name: 'PC', torrentEngineReady: true };
     else if (path === '/api/search') body = { items: [saved], hasMore: false };
     else if (path === '/api/inbox') body = { items: entries };
-    else if (path === '/api/torrents') body = { items: [] };
+    else if (path === '/api/releases') body = { items: [], warnings: [] };
     else if (path === '/api/inbox/remove') {
       removals.push(route.request().postDataJSON());
       body = removeResponse;
