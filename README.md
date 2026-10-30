@@ -6,7 +6,7 @@ on your computer. Browse movies from YTS or TMDB and shows from TVmaze.
 
 ## Set up and start
 
-Windows setup uses **CPython 3.12 x64** and **Node.js 20+**. From this folder run:
+Windows setup uses **CPython 3.12 x64** and **Node.js 22.12+**. From this folder run:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Build-Tray.ps1
@@ -26,10 +26,16 @@ same box. Right-click the icon and choose **Quit Couch Cue** to stop the server
 and save download state. Quit waits up to 30 seconds for shutdown before forcing
 an unresponsive child process to exit. No HTTP shutdown endpoint is exposed.
 
-Keep the executable in this folder with `.venv`, the Python files, `dist`, and
-`data`. Node is needed for setup and web builds; the tray executable runs Python
-directly. Quit before rebuilding. Stop any terminal server before using the tray.
+The desktop window is built in React and hosted by Electron, with a native Windows
+tray icon and folder picker. It shares the web app's settings form and Python backend.
+Keep the executable in this folder with `desktop-build`, `.venv`, the Python files,
+`dist`, and `data`. The small root executable launches the bundled Electron app;
+Node is needed only for setup and builds. Quit before rebuilding. Stop any terminal server before using the tray.
 The launcher does not add itself to Windows Startup.
+
+For desktop development, run `npm run build` then `npm run tray`. Rebuild after
+editing the React UI. `npm run build:tray` bundles the Windows desktop runtime;
+`Build-Tray.ps1` also sets up Python and creates the root `Couch Cue.exe` launcher.
 
 For a terminal launch, double-click `Start.cmd` or run `.\Start.cmd` in PowerShell.
 It performs setup if needed, installs web dependencies on first use, builds the

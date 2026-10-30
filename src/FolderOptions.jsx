@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { IntegrationSettings } from './IntegrationSettings';
+import './settings.css';
 
 export function FolderBrowser({ api, initialPath = '', onSelect, onClose }) {
   const [listing, setListing] = useState(null);
@@ -52,8 +53,22 @@ export function FolderBrowser({ api, initialPath = '', onSelect, onClose }) {
   </section>;
 }
 
+const settingsTabs = [['connections', 'Connections'], ['folders', 'Folders'], ['downloads', 'Downloads']];
+
 const defaults = { tvFolder: '', moviesFolder: '', downloadFolder: '', downloadLimitKiB: 0, uploadLimitKiB: 0, maxDownloads: 3, seedingMode: 'ratio', seedRatio: 1 };
-export function OptionsPage({ api, canManageFolders = false }) {
+export function OptionsPage({ api, canManageFolders = false, chooseFolder }) {
+  const [tab, setTab] = useState('connections');
+  function tabKeyDown(event, index) {
+    let next;
+    if (event.key === 'ArrowRight') next = (index + 1) % settingsTabs.length;
+    else if (event.key === 'ArrowLeft') next = (index + settingsTabs.length - 1) % settingsTabs.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = settingsTabs.length - 1;
+    else return;
+    event.preventDefault();
+    setTab(settingsTabs[next][0]);
+    event.currentTarget.parentElement.children[next].focus();
+  }
   const [folders, setFolders] = useState(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -62,6 +77,16 @@ export function OptionsPage({ api, canManageFolders = false }) {
   const [retry, setRetry] = useState(0);
   const [libraries, setLibraries] = useState(null);
   const [finding, setFinding] = useState(false);
+  const [picking, setPicking] = useState(false);
+  async function browseFolder(key) {
+    if (!chooseFolder) { setBrowsing(key); return; }
+    setPicking(true); setError('');
+    try {
+      const path = await chooseFolder(folders[key]);
+      if (path) edit(key, path);
+    } catch (err) { setError(err.message); }
+    finally { setPicking(false); }
+  }
   async function findLibraries() {
     setFinding(true); setError(''); setLibraries(null);
     try { setLibraries(await api('/media-libraries')); }
@@ -82,23 +107,30 @@ export function OptionsPage({ api, canManageFolders = false }) {
     for (const key of ['downloadLimitKiB', 'uploadLimitKiB', 'maxDownloads']) {
       values[key] = Number(folders[key]);
       if (String(folders[key]).trim() === '' || !Number.isSafeInteger(values[key]) || values[key] < (key === 'maxDownloads' ? 1 : 0) || values[key] > (key === 'maxDownloads' ? 100 : 2097151)) {
-        setError('Enter whole numbers: speed limits must be between 0 and 2,097,151 KiB/s, and simultaneous downloads between 1 and 100.'); return;
+        setTab('downloads'); setError('Enter whole numbers: speed limits must be between 0 and 2,097,151 KiB/s, and simultaneous downloads between 1 and 100.'); return;
       }
     }
     values.seedRatio = Number(folders.seedRatio);
-    if (!Number.isFinite(values.seedRatio) || values.seedRatio <= 0 || values.seedRatio > 1000) { setError('The share ratio must be greater than zero and no more than 1,000.'); return; }
-    if (canManageFolders && !values.downloadFolder.trim()) { setError('Choose a download folder.'); return; }
+    if (!Number.isFinite(values.seedRatio) || values.seedRatio <= 0 || values.seedRatio > 1000) { setTab('downloads'); setError('The share ratio must be greater than zero and no more than 1,000.'); return; }
+    if (canManageFolders && !values.downloadFolder.trim()) { setTab('folders'); setError('Choose a download folder.'); return; }
     setSaving(true);
     try { setFolders({ ...defaults, ...await api('/options', { method: 'POST', body: JSON.stringify(values) }) }); setMessage('Settings saved on your computer. Available to every paired device.'); }
     catch (err) { setError(err.message); }
     finally { setSaving(false); }
   }
-  const locked = saving || finding || Boolean(browsing);
-  return <section className="options-page"><h2>Settings</h2><p>Downloads start in the download folder. Completed movies and TV shows move to their selected folders, if set. Folder changes apply to new downloads only; existing downloads keep their destination, including any folder chosen with Move download.</p>
-    <IntegrationSettings api={api} canManageIntegrations={canManageFolders}/>
-    {!canManageFolders && <p className="notice">Folder locations are read-only here. Change them in Settings on the computer running Couch Cue.</p>}
+  const locked = saving || finding || picking || Boolean(browsing);
+  return <section className="options-page"><h2>Settings</h2>
+    <div className="settings-tabs" role="tablist" aria-label="Settings categories">{settingsTabs.map(([id, label], index) => <button key={id} type="button" role="tab" id={`settings-tab-${id}`} aria-controls={`settings-panel-${id}`} aria-selected={tab === id} tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)} onKeyDown={event => tabKeyDown(event, index)}>{label}</button>)}</div>
+    <div role="tabpanel" id="settings-panel-connections" aria-labelledby="settings-tab-connections" hidden={tab !== 'connections'} tabIndex={0}>
+      <IntegrationSettings api={api} canManageIntegrations={canManageFolders}/>
+    </div>
     {error && <p className="error-text" role="alert">{error}{!folders && <button className="text-button" onClick={() => setRetry(r => r + 1)}>Reload</button>}</p>}
-    {!folders ? <p role="status">{error ? 'Could not load options.' : 'Loading options…'}</p> : <form onSubmit={save}>{[['tvFolder', 'TV Show folder'], ['moviesFolder', 'Movies folder'], ['downloadFolder', 'Download folder']].map(([key, label]) => <div className="folder-setting" key={key}><label htmlFor={key}>{label}</label><div className="folder-path"><input id={key} required={key === 'downloadFolder'} value={folders[key]} readOnly={!canManageFolders} disabled={locked} onChange={e => edit(key, e.target.value)} placeholder="Select a folder on the PC"/>{canManageFolders && <button className="secondary" type="button" disabled={locked} onClick={() => setBrowsing(key)}>Browse PC</button>}</div></div>)}
+    {!folders ? <p role="status">{error ? 'Could not load options.' : 'Loading options…'}</p> : <form onSubmit={save} noValidate>
+      <div role="tabpanel" id="settings-panel-folders" aria-labelledby="settings-tab-folders" hidden={tab !== 'folders'} tabIndex={0}>
+      <h3>Folder locations</h3>
+      <p>Downloads start in the download folder. Completed movies and TV shows move to their selected folders, if set. Folder changes apply to new downloads only; existing downloads keep their destination, including any folder chosen with Move download.</p>
+      {!canManageFolders && <p className="notice">Folder locations are read-only here. Change them in Settings on the computer running Couch Cue.</p>}
+      {[['tvFolder', 'TV Show folder'], ['moviesFolder', 'Movies folder'], ['downloadFolder', 'Download folder']].map(([key, label]) => <div className="folder-setting" key={key}><label htmlFor={key}>{label}</label><div className="folder-path"><input id={key} required={key === 'downloadFolder'} value={folders[key]} readOnly={!canManageFolders} disabled={locked} onChange={e => edit(key, e.target.value)} placeholder="Select a folder on the PC"/>{canManageFolders && <button className="secondary" type="button" disabled={locked} onClick={() => browseFolder(key)}>Browse PC</button>}</div></div>)}
       {canManageFolders && <section aria-label="Import media library folders">
         <button type="button" className="secondary" disabled={locked} onClick={findLibraries}>{finding ? 'Finding libraries...' : 'Find Jellyfin / Plex folders'}</button>
         {libraries && <><p role="status">{libraries.items.length ? 'Choose a folder below, then Save settings to keep it.' : libraries.servers.length ? 'Local server data found, but no accessible TV or movie folders were found.' : 'No local Jellyfin or Plex library data found in the supported locations.'}</p>
@@ -106,10 +138,15 @@ export function OptionsPage({ api, canManageFolders = false }) {
           {libraries.warnings.map((warning, index) => <p key={index} className="error-text">{warning}</p>)}
         </>}
       </section>}
+      </div>
+      <div role="tabpanel" id="settings-panel-downloads" aria-labelledby="settings-tab-downloads" hidden={tab !== 'downloads'} tabIndex={0}>
+      <h3>Download limits</h3><p>Control transfer speeds and how many downloads run at once.</p>
       <div className="download-settings">{[['downloadLimitKiB', 'Download speed limit (KiB/s)', 0], ['uploadLimitKiB', 'Upload speed limit (KiB/s)', 0], ['maxDownloads', 'Simultaneous downloads', 1]].map(([key, label, min]) => <div className="folder-setting" key={key}><label htmlFor={key}>{label}</label><input id={key} type="number" required min={min} max={key === 'maxDownloads' ? 100 : 2097151} step="1" value={folders[key]} disabled={locked} onChange={e => edit(key, e.target.value)}/>{min === 0 && <small>0 means unlimited. 1 KiB/s = 1,024 bytes per second.</small>}</div>)}</div>
+      <h3>Sharing</h3><p>Choose how long to share files after downloading.</p>
       <div className="folder-setting"><label htmlFor="seedingMode">After downloading</label><select id="seedingMode" value={folders.seedingMode} disabled={locked} onChange={e => edit('seedingMode', e.target.value)}><option value="ratio">Share until target ratio</option><option value="unlimited">Keep sharing</option><option value="stop">Stop sharing</option></select><small>Sharing uploads downloaded files to other people.</small></div>
       {folders.seedingMode === 'ratio' && <div className="folder-setting"><label htmlFor="seedRatio">Target share ratio</label><input id="seedRatio" type="number" required min="0" max="1000" step="any" value={folders.seedRatio} disabled={locked} onChange={e => edit('seedRatio', e.target.value)}/><small>A ratio of 1 means you have uploaded as much as you downloaded. Downloads pause at the target. Choose Resume to keep sharing beyond it.</small></div>}
-      <button className="primary" disabled={locked}>{saving ? 'Saving…' : 'Save settings'}</button></form>}
+      </div>
+      <div className="settings-save" hidden={tab === 'connections'}><button className="primary" disabled={locked}>{saving ? 'Saving…' : 'Save settings'}</button><small>Saves folder and download preferences across both tabs.</small></div></form>}
     {message && <p role="status">{message}</p>}
     {canManageFolders && browsing && <FolderBrowser api={api} initialPath={folders[browsing]} onClose={() => setBrowsing('')} onSelect={path => { edit(browsing, path); setBrowsing(''); }}/>}
   </section>;

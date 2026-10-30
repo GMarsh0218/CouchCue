@@ -34,6 +34,7 @@ async function start(page, respond = () => undefined) {
 
 async function openFolders(page) {
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Folders', exact: true }).click();
   await page.getByRole('button', { name: 'Browse PC', exact: true }).nth(1).click();
 }
 
@@ -99,6 +100,7 @@ test('reconnecting preserves unsaved settings without reloading or saving them',
     if (url.pathname === '/api/options') { if (request.method() === 'POST') saves++; else reads++; }
   });
   await page.getByRole('navigation').getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Downloads', exact: true }).click();
   const limit = page.getByLabel('Simultaneous downloads', { exact: true });
   await expect(limit).toHaveValue('3');
   await limit.fill('7');
@@ -251,6 +253,7 @@ test('remote devices cannot open folder moves', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Move download', exact: true })).toHaveCount(0);
   await expect(page.getByRole('dialog', { name: 'Move torrent download' })).toHaveCount(0);
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Folders', exact: true }).click();
   await expect(page.getByText('Folder locations are read-only here.', { exact: false })).toBeVisible();
   expect(moves).toBe(0);
 });
@@ -385,6 +388,7 @@ test('download options save numeric limits and all seeding modes', async ({ page
     if (url.pathname === '/api/options' && request.method() === 'POST') { saved.push(request.postDataJSON()); return reply(request.postDataJSON()); }
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Downloads', exact: true }).click();
   await expect(page.getByLabel('Download folder', { exact: true })).not.toHaveValue('');
   await page.getByLabel('Download speed limit (KiB/s)', { exact: true }).fill('512');
   await page.getByLabel('Upload speed limit (KiB/s)', { exact: true }).fill('0');
@@ -456,6 +460,7 @@ test('invalid limits and ratios cannot be saved', async ({ page }) => {
     if (url.pathname === '/api/options' && request.method() === 'POST') { saves += 1; return reply(request.postDataJSON()); }
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Downloads', exact: true }).click();
   const limit = page.getByLabel('Simultaneous downloads', { exact: true });
   await limit.fill('101');
   await page.getByRole('button', { name: 'Save settings', exact: true }).click();
@@ -479,10 +484,12 @@ test('phone settings show read-only folders and save only download preferences',
     if (url.pathname === '/api/downloads') return reply({ total: 1, items: [{ torrent_id: 'ab'.repeat(20), name: 'Test download', state: 'Paused' }] });
   });
   await page.locator('.mobile-nav').getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Folders', exact: true }).click();
   for (const label of ['TV Show folder', 'Movies folder', 'Download folder']) {
     await expect(page.getByLabel(label, { exact: true })).toHaveAttribute('readonly', '');
   }
   await expect(page.getByRole('button', { name: 'Browse PC' })).toHaveCount(0);
+  await page.getByRole('tab', { name: 'Downloads', exact: true }).click();
   await page.getByLabel('Simultaneous downloads', { exact: true }).fill('7');
   await page.getByRole('button', { name: 'Save settings', exact: true }).click();
   await expect(page.getByText('Settings saved on your computer.', { exact: false })).toBeVisible();
@@ -504,6 +511,7 @@ test('local library choices fill destinations and save only when requested', asy
     if (url.pathname === '/api/options' && request.method() === 'POST') { saves++; return reply(request.postDataJSON()); }
   });
   await page.getByRole('navigation').getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Folders', exact: true }).click();
   await page.getByRole('button', { name: 'Find Jellyfin / Plex folders' }).click();
   await page.getByRole('button', { name: 'Use for TV', exact: true }).click();
   await page.getByRole('button', { name: 'Use for Movies', exact: true }).click();

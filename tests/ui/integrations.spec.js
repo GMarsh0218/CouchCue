@@ -38,6 +38,56 @@ async function openSettings(page, { local = true, controlled = [], onRequest = (
   await expect(page.getByText('Prowlarr: configured', { exact: false })).toBeVisible();
 }
 
+test('settings tabs support keyboard navigation and preserve drafts across categories', async ({ page }) => {
+  const posts = [];
+  await openSettings(page, { onRequest(url, request) {
+    if (request.method() === 'POST') posts.push({ path: url.pathname, body: request.postDataJSON() });
+  } });
+  const connections = page.getByRole('tab', { name: 'Connections', exact: true });
+  const folders = page.getByRole('tab', { name: 'Folders', exact: true });
+  const downloads = page.getByRole('tab', { name: 'Downloads', exact: true });
+  await expect(page.getByRole('tabpanel')).toHaveCount(1);
+  await page.getByLabel(/Prowlarr API key/).selectOption('replace');
+  await page.getByLabel('New Prowlarr API key').fill('unsaved-key');
+  await connections.focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(folders).toBeFocused();
+  await expect(folders).toHaveAttribute('aria-selected', 'true');
+  await page.getByLabel('Movies folder', { exact: true }).fill('D:\\Movies');
+  await folders.focus();
+  await page.keyboard.press('End');
+  await expect(downloads).toBeFocused();
+  await page.getByLabel('Simultaneous downloads', { exact: true }).fill('7');
+  await downloads.focus();
+  await page.keyboard.press('Home');
+  await expect(connections).toBeFocused();
+  await expect(page.getByLabel('New Prowlarr API key')).toHaveValue('unsaved-key');
+  await page.keyboard.press('ArrowLeft');
+  await expect(downloads).toBeFocused();
+  await expect(page.getByLabel('Simultaneous downloads', { exact: true })).toHaveValue('7');
+  expect(posts).toHaveLength(0);
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await expect(page.getByText('Settings saved on your computer.', { exact: false })).toBeVisible();
+  expect(posts).toEqual([{ path: '/api/options', body: { ...options, moviesFolder: 'D:\\Movies', maxDownloads: 7 } }]);
+});
+
+test('validation opens the category containing an invalid hidden field', async ({ page }) => {
+  await openSettings(page);
+  await page.getByRole('tab', { name: 'Downloads', exact: true }).click();
+  await page.getByLabel('Simultaneous downloads', { exact: true }).fill('0');
+  await page.getByRole('tab', { name: 'Folders', exact: true }).click();
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await expect(page.getByRole('tab', { name: 'Downloads', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('alert')).toContainText('Enter whole numbers');
+  await page.getByLabel('Simultaneous downloads', { exact: true }).fill('3');
+  await page.getByRole('tab', { name: 'Folders', exact: true }).click();
+  await page.getByLabel('Download folder', { exact: true }).fill('');
+  await page.getByRole('tab', { name: 'Downloads', exact: true }).click();
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await expect(page.getByRole('tab', { name: 'Folders', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('alert')).toHaveText('Choose a download folder.');
+});
+
 test('saved credentials stay masked and keep sends no credential value', async ({ page }) => {
   const posts = [];
   await openSettings(page, { onRequest(url, request) {
