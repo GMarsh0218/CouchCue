@@ -118,6 +118,40 @@ class NativeTransferTests(unittest.TestCase):
                 self.assertGreaterEqual(row['total_payload_download'], len(payload))
                 engine.remove(tid)
                 self.assertEqual((destination / 'fixture.bin').read_bytes(), payload)
+                engine.close()
+                engine = LocalEngine(root / 'data', engine.settings).start()
+                self.assertEqual(engine.list_torrents()['total'], 0)
+                result = engine.add({'torrentBytes': lt.bencode(creator.generate())}, 'movie')
+                self.assertFalse(result['duplicate'])
+                deadline = time.monotonic() + 15
+                while True:
+                    row = engine.list_torrents()['items'][0]
+                    self.assertEqual(row['error'], '')
+                    self.assertEqual(row['download_location'], str(destination))
+                    if row['is_finished']:
+                        break
+                    if time.monotonic() > deadline:
+                        self.fail('readded torrent did not verify kept files: ' + repr(row))
+                    time.sleep(.05)
+                self.assertEqual(row['total_payload_download'], 0)
+                self.assertEqual((destination / 'fixture.bin').read_bytes(), payload)
+                engine.remove(tid)
+                engine.close()
+                # Simulate files kept by a version without location history.
+                with closing(sqlite3.connect(root / 'data' / 'torrents.sqlite3')) as db:
+                    db.execute('DELETE FROM kept_torrent_paths')
+                    db.commit()
+                engine = LocalEngine(root / 'data', engine.settings).start()
+                engine.add({'torrentBytes': lt.bencode(creator.generate())}, 'movie')
+                deadline = time.monotonic() + 15
+                while not engine.list_torrents()['items'][0]['is_finished']:
+                    if time.monotonic() > deadline:
+                        self.fail('legacy kept files were not verified')
+                    time.sleep(.05)
+                row = engine.list_torrents()['items'][0]
+                self.assertEqual(row['download_location'], str(destination))
+                self.assertEqual(row['error'], '')
+                self.assertEqual(row['total_payload_download'], 0)
             finally:
                 engine.close()
                 seed.remove_torrent(handle)

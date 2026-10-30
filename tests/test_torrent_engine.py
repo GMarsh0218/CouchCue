@@ -200,6 +200,26 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(engine.session.removed, [(handle, 1)])
         self.assertEqual(engine.list_torrents()['total'], 0)
 
+    def test_readd_uses_kept_location_after_restart(self):
+        engine = self.engine()
+        self.add(engine)
+        destination = Path(self.settings['moviesFolder'])
+        destination.mkdir()
+        engine._handles[HASH].finished = True
+        self.wait_for(lambda: engine.list_torrents()['items'][0]['download_location'] == str(destination))
+        kept = destination / 'example.dat'
+        kept.write_bytes(b'keep me')
+        engine.remove(HASH)
+        engine.close()
+        restarted = self.engine()
+        self.assertEqual(restarted.list_torrents()['total'], 0)
+        self.assertFalse(self.add(restarted)['duplicate'])
+        self.assertEqual(restarted._handles[HASH].path, str(destination))
+        self.assertEqual(kept.read_bytes(), b'keep me')
+        restarted.remove(HASH, delete_files=True)
+        self.add(restarted)
+        self.assertIn('.couchcue-staging', restarted._handles[HASH].path)
+
     def test_conflicting_move_is_rejected_without_overwriting(self):
         engine = self.engine()
         self.add(engine)

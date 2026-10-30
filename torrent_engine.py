@@ -120,6 +120,7 @@ class TorrentEngine:
             self.db.execute('PRAGMA journal_mode=WAL')
             self.db.execute('PRAGMA synchronous=FULL')
             self.db.execute('CREATE TABLE IF NOT EXISTS torrents (id TEXT PRIMARY KEY, record TEXT NOT NULL, resume BLOB)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS kept_torrent_paths (hash TEXT PRIMARY KEY, path TEXT NOT NULL)')
             columns = {row[1] for row in self.db.execute('PRAGMA table_info(torrents)')}
             if 'source' not in columns:
                 self.db.execute('ALTER TABLE torrents ADD COLUMN source BLOB')
@@ -348,8 +349,20 @@ class TorrentEngine:
         staging = root / '.couchcue-staging' / tid
         staging.mkdir(parents=True, exist_ok=True)
         destination = self.settings.get('moviesFolder' if kind == 'movie' else 'tvFolder') or str(staging)
+        kept_path = next((record[0] for value in hashes.values()
+                          if (record := self.db.execute('SELECT path FROM kept_torrent_paths WHERE hash=?', (value,)).fetchone())
+                          and Path(record[0]).is_dir()), None)
+        # Older removals have no saved location. Torrent metadata lets us find
+        # files in the configured library; libtorrent verifies their contents.
+        metadata = getattr(params, 'ti', None)
+        if kept_path is None and metadata is not None and Path(destination).is_dir():
+            files = metadata.files()
+            names = [Path(files.file_path(i)) for i in range(files.num_files())]
+            if names and all(not name.is_absolute() and '..' not in name.parts for name in names):
+                if any((Path(destination) / name).is_file() for name in names):
+                    kept_path = str(Path(destination).expanduser().resolve())
         row = {'magnet': magnet, 'hashes': hashes, 'kind': kind, 'destination': str(Path(destination).expanduser().resolve()),
-               'path': str(staging), 'pause_reason': '', 'ratio_override': False,
+               'path': kept_path or str(staging), 'pause_reason': '', 'ratio_override': False,
                'downloaded': 0, 'uploaded': 0, 'moving_to': '', 'error': '', 'name': torrent.get('title', tid)}
         self.db.execute('INSERT INTO torrents(id,record,source) VALUES (?,?,?)',
                         (tid, json.dumps(row), source))
@@ -406,6 +419,12 @@ class TorrentEngine:
         if delete_files and not handle:
             raise TorrentError('Resume this torrent before removing its data.')
         # Delete before removing the native handle. Late alerts must never recreate this row.
+        for value in row.get('hashes', {}).values():
+            if delete_files:
+                self.db.execute('DELETE FROM kept_torrent_paths WHERE hash=?', (value,))
+            else:
+                self.db.execute('INSERT OR REPLACE INTO kept_torrent_paths(hash,path) VALUES (?,?)',
+                                (value, row['path']))
         self.db.execute('DELETE FROM torrents WHERE id=?', (tid,))
         self.db.commit()
         del self._rows[tid]
