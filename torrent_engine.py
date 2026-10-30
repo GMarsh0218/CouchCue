@@ -69,8 +69,8 @@ class TorrentEngine:
     def relocate(self, torrent_id, destination):
         return self._call('relocate', torrent_id.lower(), destination)
 
-    def remove(self, torrent_id):
-        return self._call('remove', torrent_id.lower())
+    def remove(self, torrent_id, delete_files=False):
+        return self._call('remove', torrent_id.lower(), delete_files)
 
     def pause(self, torrent_id):
         return self._call('pause', torrent_id.lower())
@@ -120,6 +120,7 @@ class TorrentEngine:
             self.db.execute('PRAGMA journal_mode=WAL')
             self.db.execute('PRAGMA synchronous=FULL')
             self.db.execute('CREATE TABLE IF NOT EXISTS torrents (id TEXT PRIMARY KEY, record TEXT NOT NULL, resume BLOB)')
+            self.db.execute('CREATE TABLE IF NOT EXISTS kept_torrent_paths (hash TEXT PRIMARY KEY, path TEXT NOT NULL)')
             columns = {row[1] for row in self.db.execute('PRAGMA table_info(torrents)')}
             if 'source' not in columns:
                 self.db.execute('ALTER TABLE torrents ADD COLUMN source BLOB')
@@ -348,8 +349,11 @@ class TorrentEngine:
         staging = root / '.couchcue-staging' / tid
         staging.mkdir(parents=True, exist_ok=True)
         destination = self.settings.get('moviesFolder' if kind == 'movie' else 'tvFolder') or str(staging)
+        kept_path = next((record[0] for value in hashes.values()
+                          if (record := self.db.execute('SELECT path FROM kept_torrent_paths WHERE hash=?', (value,)).fetchone())
+                          and Path(record[0]).is_dir()), None)
         row = {'magnet': magnet, 'hashes': hashes, 'kind': kind, 'destination': str(Path(destination).expanduser().resolve()),
-               'path': str(staging), 'pause_reason': '', 'ratio_override': False,
+               'path': kept_path or str(staging), 'pause_reason': '', 'ratio_override': False,
                'downloaded': 0, 'uploaded': 0, 'moving_to': '', 'error': '', 'name': torrent.get('title', tid)}
         self.db.execute('INSERT INTO torrents(id,record,source) VALUES (?,?,?)',
                         (tid, json.dumps(row), source))
@@ -399,11 +403,19 @@ class TorrentEngine:
         self._request_resume(tid)
         return {'message': 'Torrent resumed.'}
 
-    def _cmd_remove(self, tid):
+    def _cmd_remove(self, tid, delete_files=False):
         row, handle = self._get(tid)
         if row.get('moving_to'):
             raise TorrentError('Wait for the file move to finish before removing this torrent.')
+        if delete_files and not handle:
+            raise TorrentError('Resume this torrent before removing its data.')
         # Delete before removing the native handle. Late alerts must never recreate this row.
+        for value in row.get('hashes', {}).values():
+            if delete_files:
+                self.db.execute('DELETE FROM kept_torrent_paths WHERE hash=?', (value,))
+            else:
+                self.db.execute('INSERT OR REPLACE INTO kept_torrent_paths(hash,path) VALUES (?,?)',
+                                (value, row['path']))
         self.db.execute('DELETE FROM torrents WHERE id=?', (tid,))
         self.db.commit()
         del self._rows[tid]
@@ -412,7 +424,12 @@ class TorrentEngine:
         self._observed.pop(tid, None)
         self._bases.pop(tid, None)
         if handle:
-            self.session.remove_torrent(handle)  # No delete_files flag: user data is always kept.
+            if delete_files:
+                self.session.remove_torrent(handle, self.lt.options_t.delete_files)
+            else:
+                self.session.remove_torrent(handle)
+        if delete_files:
+            return {'message': 'Torrent removed. Deletion of downloaded files requested.'}
         return {'message': 'Torrent removed. Downloaded files were kept.'}
 
     def _cmd_settings(self, settings):
@@ -573,11 +590,14 @@ class TorrentEngine:
             state = 'Error' if error else ('Paused' if reason else ('Queued' if paused else ('Seeding' if complete else 'Downloading')))
             if status and not error and not reason and not paused and not complete and not status.has_metadata:
                 state = 'Paused' if reason else 'Downloading metadata'
+            if status and not error and not reason and not paused and str(getattr(status, 'state', '')) in ('checking_files', 'checking_resume_data'):
+                state = 'Checking files'
             done = int(status.total_wanted_done) if status else 0
             wanted = int(status.total_wanted) if status else 0
             rate = int(status.download_payload_rate) if status else 0
             result.append({'torrent_id': tid, 'name': status.name if status and status.name else row['name'],
-                           'state': state, 'progress': float(status.progress) * 100 if status else 0,
+                           'state': state, # Native progress measures the check operation while verifying files.
+                           'progress': min(100, max(0, done / wanted * 100)) if wanted > 0 else 0,
                            'download_payload_rate': rate, 'upload_payload_rate': int(status.upload_payload_rate) if status else 0,
                            'eta': int((wanted - done) / rate) if rate else None,
                            'total_wanted': wanted, 'total_done': done,

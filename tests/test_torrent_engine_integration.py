@@ -118,6 +118,39 @@ class NativeTransferTests(unittest.TestCase):
                 self.assertGreaterEqual(row['total_payload_download'], len(payload))
                 engine.remove(tid)
                 self.assertEqual((destination / 'fixture.bin').read_bytes(), payload)
+                engine.close()
+                engine = LocalEngine(root / 'data', engine.settings).start()
+                self.assertEqual(engine.list_torrents()['total'], 0)
+                result = engine.add({'torrentBytes': lt.bencode(creator.generate())}, 'movie')
+                self.assertFalse(result['duplicate'])
+                deadline = time.monotonic() + 15
+                while True:
+                    row = engine.list_torrents()['items'][0]
+                    self.assertEqual(row['error'], '')
+                    self.assertEqual(row['download_location'], str(destination))
+                    if row['is_finished']:
+                        break
+                    if time.monotonic() > deadline:
+                        self.fail('readded torrent did not verify kept files: ' + repr(row))
+                    time.sleep(.05)
+                self.assertEqual(row['total_payload_download'], 0)
+                self.assertEqual((destination / 'fixture.bin').read_bytes(), payload)
+                engine.remove(tid)
+                engine.close()
+                # A same-named library file does not establish torrent ownership.
+                with closing(sqlite3.connect(root / 'data' / 'torrents.sqlite3')) as db:
+                    db.execute('DELETE FROM kept_torrent_paths')
+                    db.commit()
+                unrelated = b'unrelated library content'
+                (destination / 'fixture.bin').write_bytes(unrelated)
+                engine = LocalEngine(root / 'data', engine.settings).start()
+                engine.add({'torrentBytes': lt.bencode(creator.generate())}, 'movie')
+                row = engine.list_torrents()['items'][0]
+                self.assertEqual(row['download_location'], str(root / 'downloads' / '.couchcue-staging' / tid))
+                self.assertEqual(row['error'], '')
+                engine.remove(tid, delete_files=True)
+                engine.close()
+                self.assertEqual((destination / 'fixture.bin').read_bytes(), unrelated)
             finally:
                 engine.close()
                 seed.remove_torrent(handle)

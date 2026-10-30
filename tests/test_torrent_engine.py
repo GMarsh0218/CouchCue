@@ -80,8 +80,8 @@ class Session:
         alerts, self.alerts = self.alerts, []
         return alerts
 
-    def remove_torrent(self, handle):
-        self.removed.append(handle)
+    def remove_torrent(self, handle, flags=0):
+        self.removed.append((handle, flags))
 
     def apply_settings(self, settings):
         self.settings.update(settings)
@@ -99,6 +99,7 @@ def fake_lt():
         data = json.loads(blob)
         return types.SimpleNamespace(flags=0, info_hashes=Hashes(), **data)
     return types.SimpleNamespace(session=Session, parse_magnet_uri=parse,
+        options_t=types.SimpleNamespace(delete_files=1),
         torrent_flags=types.SimpleNamespace(auto_managed=1, paused=2),
         save_resume_flags_t=types.SimpleNamespace(save_info_dict=1),
         move_flags_t=types.SimpleNamespace(fail_if_exist=1), read_resume_data=read,
@@ -149,6 +150,26 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(engine.session.settings['active_downloads'], 3)
         self.assertEqual(engine.session.settings['active_seeds'], 5)
 
+    def test_readded_torrent_progress_uses_verified_bytes_during_check(self):
+        engine = self.engine()
+        self.add(engine)
+        engine.remove(HASH)
+        self.add(engine)
+        handle = engine._handles[HASH]
+        status = handle.status()
+        status.state = 'checking_files'
+        status.progress = .417
+        status.total_wanted = 1700
+        status.total_wanted_done = 130
+        with patch.object(handle, 'status', return_value=status):
+            row = engine.list_torrents()['items'][0]
+            self.assertEqual(row['state'], 'Checking files')
+            self.assertAlmostEqual(row['progress'], 130 / 1700 * 100)
+            status.total_wanted_done = 0
+            self.assertEqual(engine.list_torrents()['items'][0]['progress'], 0)
+            status.total_wanted = 0
+            self.assertEqual(engine.list_torrents()['items'][0]['progress'], 0)
+
     def test_manual_pause_survives_restart_and_resume(self):
         engine = self.engine()
         self.add(engine)
@@ -190,6 +211,34 @@ class EngineTests(unittest.TestCase):
         with closing(sqlite3.connect(self.root / 'data' / 'torrents.sqlite3')) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM torrents').fetchone()[0], 0)
         self.assertEqual(kept.read_bytes(), b'keep me')
+
+    def test_remove_with_data_passes_native_delete_flag(self):
+        engine = self.engine()
+        self.add(engine)
+        handle = engine._handles[HASH]
+        engine.remove(HASH, delete_files=True)
+        self.assertEqual(engine.session.removed, [(handle, 1)])
+        self.assertEqual(engine.list_torrents()['total'], 0)
+
+    def test_readd_uses_kept_location_after_restart(self):
+        engine = self.engine()
+        self.add(engine)
+        destination = Path(self.settings['moviesFolder'])
+        destination.mkdir()
+        engine._handles[HASH].finished = True
+        self.wait_for(lambda: engine.list_torrents()['items'][0]['download_location'] == str(destination))
+        kept = destination / 'example.dat'
+        kept.write_bytes(b'keep me')
+        engine.remove(HASH)
+        engine.close()
+        restarted = self.engine()
+        self.assertEqual(restarted.list_torrents()['total'], 0)
+        self.assertFalse(self.add(restarted)['duplicate'])
+        self.assertEqual(restarted._handles[HASH].path, str(destination))
+        self.assertEqual(kept.read_bytes(), b'keep me')
+        restarted.remove(HASH, delete_files=True)
+        self.add(restarted)
+        self.assertIn('.couchcue-staging', restarted._handles[HASH].path)
 
     def test_conflicting_move_is_rejected_without_overwriting(self):
         engine = self.engine()
