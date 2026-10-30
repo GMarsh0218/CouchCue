@@ -101,7 +101,7 @@ function DownloadsPage({ api, code, configured, engineError, canManageFolders })
   const [error, setError] = useState('');
   const [updated, setUpdated] = useState(null);
   const [refresh, setRefresh] = useState(0);
-  const [filter, setFilter] = useState('movie');
+  const [filter, setFilter] = useState('all');
   useEffect(() => {
     if (!configured) { setLoading(false); return; }
     const controller = new AbortController();
