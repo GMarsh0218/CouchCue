@@ -137,7 +137,7 @@ test('explicit disconnect clears pairing and returns to the connect screen', asy
   await start(page);
   await page.getByRole('button', { name: 'Computer connected', exact: true }).click();
   await page.getByRole('button', { name: 'Disconnect this browser' }).click();
-  await expect(page.getByRole('button', { name: 'Connect your computer', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Enter connection code', exact: true })).toBeVisible();
   expect(await page.evaluate(() => sessionStorage.getItem('couch-code'))).toBeNull();
 });
 
@@ -154,7 +154,7 @@ test('an expired pairing code replaces the title modal with pairing', async ({ p
   await page.getByRole('button', { name: 'Save to inbox', exact: true }).click();
   await expect(page.getByRole('dialog')).toHaveCount(1);
   await expect(page.getByRole('dialog', { name: 'Connect your computer' })).toBeVisible();
-  await page.getByLabel('Connect to PC', { exact: true }).fill('replacement');
+  await page.getByLabel('Connection code', { exact: true }).fill('replacement');
 });
 
 test('editing or failing a folder lookup cannot select the old folder', async ({ page }) => {

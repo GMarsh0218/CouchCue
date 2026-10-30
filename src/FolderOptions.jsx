@@ -53,7 +53,12 @@ export function FolderBrowser({ api, initialPath = '', onSelect, onClose }) {
   </section>;
 }
 
-const settingsTabs = [['connections', 'Connections'], ['folders', 'Folders'], ['downloads', 'Downloads']];
+function TMDBLogo() {
+  const [failed, setFailed] = useState(false);
+  return failed ? 'TMDB' : <img src="https://www.themoviedb.org/assets/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg" alt="TMDB" width="68" style={{verticalAlign: 'middle'}} onError={() => setFailed(true)}/>;
+}
+
+const settingsTabs = [['connections', 'Connections'], ['folders', 'Folders'], ['downloads', 'Downloads'], ['credits', 'Credits']];
 
 const defaults = { tvFolder: '', moviesFolder: '', downloadFolder: '', downloadLimitKiB: 0, uploadLimitKiB: 0, maxDownloads: 3, seedingMode: 'ratio', seedRatio: 1 };
 export function OptionsPage({ api, canManageFolders = false, chooseFolder }) {
@@ -124,6 +129,12 @@ export function OptionsPage({ api, canManageFolders = false, chooseFolder }) {
     <div role="tabpanel" id="settings-panel-connections" aria-labelledby="settings-tab-connections" hidden={tab !== 'connections'} tabIndex={0}>
       <IntegrationSettings api={api} canManageIntegrations={canManageFolders}/>
     </div>
+    <div className="settings-credits" role="tabpanel" id="settings-panel-credits" aria-labelledby="settings-tab-credits" hidden={tab !== 'credits'} tabIndex={0}>
+      <h3>Credits</h3>
+      <p>Movie data from <a href="https://www.themoviedb.org" target="_blank" rel="noreferrer"><TMDBLogo/></a>.</p>
+      <p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
+      <p>TV data from <a href="https://www.tvmaze.com" target="_blank" rel="noreferrer">TVmaze</a>, licensed under <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noreferrer">CC BY-SA 4.0</a>.</p>
+    </div>
     {error && <p className="error-text" role="alert">{error}{!folders && <button className="text-button" onClick={() => setRetry(r => r + 1)}>Reload</button>}</p>}
     {!folders ? <p role="status">{error ? 'Could not load options.' : 'Loading options…'}</p> : <form onSubmit={save} noValidate>
       <div role="tabpanel" id="settings-panel-folders" aria-labelledby="settings-tab-folders" hidden={tab !== 'folders'} tabIndex={0}>
@@ -146,7 +157,7 @@ export function OptionsPage({ api, canManageFolders = false, chooseFolder }) {
       <div className="folder-setting"><label htmlFor="seedingMode">After downloading</label><select id="seedingMode" value={folders.seedingMode} disabled={locked} onChange={e => edit('seedingMode', e.target.value)}><option value="ratio">Share until target ratio</option><option value="unlimited">Keep sharing</option><option value="stop">Stop sharing</option></select><small>Sharing uploads downloaded files to other people.</small></div>
       {folders.seedingMode === 'ratio' && <div className="folder-setting"><label htmlFor="seedRatio">Target share ratio</label><input id="seedRatio" type="number" required min="0" max="1000" step="any" value={folders.seedRatio} disabled={locked} onChange={e => edit('seedRatio', e.target.value)}/><small>A ratio of 1 means you have uploaded as much as you downloaded. Downloads pause at the target. Choose Resume to keep sharing beyond it.</small></div>}
       </div>
-      <div className="settings-save" hidden={tab === 'connections'}><button className="primary" disabled={locked}>{saving ? 'Saving…' : 'Save settings'}</button><small>Saves folder and download preferences across both tabs.</small></div></form>}
+      <div className="settings-save" hidden={tab !== 'folders' && tab !== 'downloads'}><button className="primary" disabled={locked}>{saving ? 'Saving…' : 'Save settings'}</button><small>Saves folder and download preferences across both tabs.</small></div></form>}
     {message && <p role="status">{message}</p>}
     {canManageFolders && browsing && <FolderBrowser api={api} initialPath={folders[browsing]} onClose={() => setBrowsing('')} onSelect={path => { edit(browsing, path); setBrowsing(''); }}/>}
   </section>;

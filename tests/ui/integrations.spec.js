@@ -46,6 +46,7 @@ test('settings tabs support keyboard navigation and preserve drafts across categ
   const connections = page.getByRole('tab', { name: 'Connections', exact: true });
   const folders = page.getByRole('tab', { name: 'Folders', exact: true });
   const downloads = page.getByRole('tab', { name: 'Downloads', exact: true });
+  const credits = page.getByRole('tab', { name: 'Credits', exact: true });
   await expect(page.getByRole('tabpanel')).toHaveCount(1);
   await page.getByLabel(/Prowlarr API key/).selectOption('replace');
   await page.getByLabel('New Prowlarr API key').fill('unsaved-key');
@@ -56,12 +57,20 @@ test('settings tabs support keyboard navigation and preserve drafts across categ
   await page.getByLabel('Movies folder', { exact: true }).fill('D:\\Movies');
   await folders.focus();
   await page.keyboard.press('End');
+  await expect(credits).toBeFocused();
+  await expect(page.getByRole('tabpanel')).toContainText('This product uses the TMDB API but is not endorsed or certified by TMDB.');
+  await expect(page.getByRole('tabpanel').getByRole('link', { name: 'TVmaze', exact: true })).toHaveAttribute('href', 'https://www.tvmaze.com');
+  await expect(page.getByRole('button', { name: 'Save settings', exact: true })).toBeHidden();
+  await expect(page.locator('footer')).not.toContainText('Movie data');
+  await page.keyboard.press('ArrowLeft');
   await expect(downloads).toBeFocused();
   await page.getByLabel('Simultaneous downloads', { exact: true }).fill('7');
   await downloads.focus();
   await page.keyboard.press('Home');
   await expect(connections).toBeFocused();
   await expect(page.getByLabel('New Prowlarr API key')).toHaveValue('unsaved-key');
+  await page.keyboard.press('ArrowLeft');
+  await expect(credits).toBeFocused();
   await page.keyboard.press('ArrowLeft');
   await expect(downloads).toBeFocused();
   await expect(page.getByLabel('Simultaneous downloads', { exact: true })).toHaveValue('7');
