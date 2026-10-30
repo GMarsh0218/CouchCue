@@ -301,7 +301,9 @@ test('TV sorting scope is visible at phone widths', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await start(page);
   const sort = page.getByRole('combobox', { name: 'Sort results' });
-  for (const kind of ['Everything', 'TV shows']) {
+  await expect(page.getByRole('button', { name: 'Everything', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Movies', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  for (const kind of ['TV shows']) {
     await page.getByRole('button', { name: kind, exact: true }).click();
     await expect(sort.locator('option[value="rating"]')).toHaveText('Rating (loaded)');
     await expect(sort.locator('option[value="newest"]')).toHaveText('Year (loaded)');
