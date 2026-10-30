@@ -214,7 +214,8 @@ for (const [sort, label, highRating, highYear] of [['rating', 'Top rated', 10, 2
     await expect(page.getByRole('button', { name: /Explore more/ })).toBeEnabled();
     await page.getByRole('button', { name: /Explore more/ }).click();
     await expect(page.locator('.card h3')).toHaveText(['Later page winner', 'First movie']);
-    await expect(page.getByRole('combobox', { name: 'Sort results' })).toHaveAccessibleDescription('TV titles are sorted within the results loaded so far. Load more to compare more titles.');
+    await expect(page.getByRole('combobox', { name: 'Sort results' })).toHaveAccessibleDescription('');
+    await expect(page.locator('#catalog-sort-scope')).toHaveCount(0);
   });
 }
 

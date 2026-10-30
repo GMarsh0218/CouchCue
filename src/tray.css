@@ -19,3 +19,5 @@ main{min-height:0;overflow:auto;padding:20px 24px}
 footer{padding:12px 24px}
 @media(max-height:680px){header{padding:10px 24px}main{padding:12px 24px}.connect-panel h1{font-size:25px}.connect-panel>p{margin:6px 0}.qr-card{margin-top:8px}.pairing-card{padding:8px 12px;margin-top:6px}.connect-panel .wifi-note{margin:8px 0}footer{padding:9px 24px}}
 @media(max-height:680px){.qr-card{width:clamp(116px,calc(100dvh - 470px),190px);height:clamp(116px,calc(100dvh - 470px),190px);padding:4px}.connect-panel h1{font-size:23px;line-height:1.1}.pairing-card{padding:6px 12px}.pairing-card input{font-size:24px}}
+
+.folder-setting > select + input { margin-top: 10px; }

@@ -44,4 +44,6 @@ main > .search{margin-top:28px}
 
 @media(max-width:700px){.dialog form input#pair-code{font-size:16px}}
 .release-controls{display:flex;align-items:center;gap:8px}.release-controls .release-refresh{display:inline-flex;align-items:center;justify-content:center;flex:0 0 46px;height:46px;padding:0}.release-controls select{flex:1;width:0;min-width:0}
+
+.folder-setting > select + input { margin-top: 10px; }
 .settings-tabs{display:flex;gap:8px;border-bottom:1px solid #d6dccd;margin:20px 0 24px;overflow-x:auto}.settings-tabs button{border:0;border-bottom:3px solid transparent;background:transparent;color:var(--muted);font:inherit;font-weight:600;padding:12px 16px;cursor:pointer;white-space:nowrap}.settings-tabs button[aria-selected="true"]{color:var(--green);border-bottom-color:var(--green)}.settings-tabs button:focus-visible{outline:2px solid var(--green);outline-offset:-3px}

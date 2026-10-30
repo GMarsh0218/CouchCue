@@ -96,7 +96,7 @@ Path('stopped.txt').write_text('graceful')
     ]);
     await desktop.evaluate(({ dialog }) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: ['C:\\Chosen'] }); });
     await page.getByRole('tab', { name: 'Folders', exact: true }).click();
-    await page.getByRole('button', { name: 'Browse PC', exact: true }).last().click();
+    await page.locator('.folder-setting').filter({ has: page.locator('#downloadFolder') }).getByRole('button', { name: 'Browse PC', exact: true }).click();
     await page.waitForFunction(() => document.getElementById('downloadFolder').value === 'C:\\Chosen');
     await page.getByRole('tab', { name: 'Downloads', exact: true }).click();
     await page.getByLabel('Simultaneous downloads', { exact: true }).fill('7');
