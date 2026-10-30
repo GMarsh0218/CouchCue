@@ -46,7 +46,13 @@ class TMDBClient:
     def _get(self, path, params=None):
         if not self._token:
             raise IntegrationError('Set up TMDB on the computer to browse movies.', 'setup_required', 503)
-        query = urlencode(sorted((params or {}).items()))
+        params = dict(params or {})
+        headers = {'Accept': 'application/json'}
+        if re.fullmatch(r'[0-9a-fA-F]{32}', self._token):
+            params['api_key'] = self._token
+        else:
+            headers['Authorization'] = 'Bearer ' + self._token
+        query = urlencode(sorted(params.items()))
         key = (self._fingerprint, self._namespace, path, query)
         now = time.monotonic()
         with _LOCK:
@@ -54,8 +60,7 @@ class TMDBClient:
             if cached and cached[0] > now:
                 return cached[1]
         try:
-            data = self._transport(_BASE + path + ('?' + query if query else ''),
-                                   {'Authorization': 'Bearer ' + self._token, 'Accept': 'application/json'})
+            data = self._transport(_BASE + path + ('?' + query if query else ''), headers)
             if not isinstance(data, dict):
                 raise ValueError('Invalid response')
         except HTTPError as error:

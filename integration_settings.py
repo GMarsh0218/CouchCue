@@ -7,7 +7,10 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import socket
 import threading
+import time
+from urllib.parse import urlsplit
 
 from integration_errors import IntegrationError
 from prowlarr import normalize_url
@@ -16,7 +19,7 @@ from prowlarr import normalize_url
 ENV = {'prowlarrUrl': 'PROWLARR_URL', 'prowlarrApiKey': 'PROWLARR_API_KEY',
        'tmdbReadAccessToken': 'TMDB_READ_ACCESS_TOKEN'}
 DEFAULTS = {'prowlarrUrl': '', 'prowlarrApiKey': '', 'prowlarrIndexerIds': [],
-            'prowlarrRedirectHosts': [], 'tmdbReadAccessToken': ''}
+            'prowlarrRedirectHosts': [], 'tmdbReadAccessToken': '', 'releaseProvider': 'auto'}
 SECRETS = {'prowlarrApiKey', 'tmdbReadAccessToken'}
 
 
@@ -49,6 +52,7 @@ class IntegrationSettings:
         self.data_dir = Path(data_dir)
         self.path = self.data_dir / 'integrations.sqlite3'
         self.guard = threading.RLock()
+        self._availability = {}
         self.data_dir.mkdir(parents=True, exist_ok=True)
         with self._database() as db:
             db.execute('CREATE TABLE IF NOT EXISTS integrations (key TEXT PRIMARY KEY,value TEXT NOT NULL)')
@@ -71,12 +75,36 @@ class IntegrationSettings:
             for key, env in ENV.items():
                 if env in os.environ:
                     values[key] = os.environ[env]
+            values['effectiveReleaseProvider'] = self.effective_provider(values)
             values['generation'] = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
             return values
 
+    def effective_provider(self, values):
+        if values['releaseProvider'] != 'auto':
+            return values['releaseProvider']
+        if not values['prowlarrUrl'] or not values['prowlarrApiKey']:
+            return 'yts'
+        try:
+            url = urlsplit(checked_url(values['prowlarrUrl']))
+            address = (url.hostname, url.port or (443 if url.scheme == 'https' else 80))
+            cached = self._availability.get(address)
+            if cached and cached[0] > time.monotonic():
+                return cached[1]
+            try:
+                with socket.create_connection(address, timeout=0.5):
+                    provider = 'prowlarr'
+            except OSError:
+                provider = 'yts'
+            self._availability = {address: (time.monotonic() + 10, provider)}
+            return provider
+        except ValueError:
+            return 'yts'
+
     def snapshot(self, local=False):
         values = self.config()
-        result = {'prowlarrConfigured': bool(values['prowlarrUrl'] and values['prowlarrApiKey']),
+        result = {'releaseProvider': values['releaseProvider'],
+                  'effectiveReleaseProvider': values['effectiveReleaseProvider'],
+                  'prowlarrConfigured': bool(values['prowlarrUrl'] and values['prowlarrApiKey']),
                   'tmdbConfigured': bool(values['tmdbReadAccessToken']),
                   'prowlarrApiKeySet': bool(values['prowlarrApiKey']),
                   'tmdbReadAccessTokenSet': bool(values['tmdbReadAccessToken']),
@@ -116,6 +144,10 @@ class IntegrationSettings:
                     raise ValueError('Choose keep, replace, or clear for credentials.')
             elif key == 'prowlarrUrl':
                 updates[key] = checked_url(value)
+            elif key == 'releaseProvider':
+                if value not in ('auto', 'yts', 'prowlarr'):
+                    raise ValueError('Choose Automatic, YTS, or Prowlarr.')
+                updates[key] = value
             elif key == 'prowlarrIndexerIds':
                 if not isinstance(value, list) or len(value) > 100 or any(type(i) is not int or i <= 0 for i in value):
                     raise ValueError('Choose valid torrent indexer IDs.')

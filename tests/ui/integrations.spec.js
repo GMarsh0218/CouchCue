@@ -52,6 +52,35 @@ test('saved credentials stay masked and keep sends no credential value', async (
   expect(JSON.stringify(posts[0])).not.toContain('secret');
 });
 
+test('release source defaults to automatic and saves an explicit YTS selection', async ({ page }) => {
+  const posts = [];
+  await openSettings(page, { onRequest(url, request) {
+    if (url.pathname === '/api/integrations' && request.method() === 'POST') posts.push(request.postDataJSON());
+  } });
+  await expect(page.getByLabel('Release source')).toHaveValue('auto');
+  await page.getByLabel('Release source').selectOption('yts');
+  await page.getByRole('button', { name: 'Save connections' }).click();
+  await expect(page.getByText('Connection settings saved.')).toBeVisible();
+  expect(posts[0].releaseProvider).toBe('yts');
+  await expect(page.getByLabel('Release source')).toHaveValue('yts');
+});
+
+test('TMDB API key is saved before testing and masked afterward', async ({ page }) => {
+  const events = [];
+  await openSettings(page, { onRequest(url, request) {
+    if (url.pathname === '/api/integrations' && request.method() === 'POST') events.push(['save', request.postDataJSON()]);
+    if (url.pathname === '/api/integrations/test') events.push(['test', request.postDataJSON()]);
+  } });
+  await page.getByLabel(/^TMDB API key or Read Access Token/).selectOption('replace');
+  await page.getByLabel('New TMDB API key or Read Access Token').fill('ab'.repeat(16));
+  await page.getByRole('button', { name: 'Test TMDB' }).click();
+  await expect(page.getByText('TMDB connection succeeded.')).toBeVisible();
+  expect(events.map(e => e[0])).toEqual(['save', 'test']);
+  expect(events[0][1].tmdbReadAccessToken).toEqual({ action: 'replace', value: 'ab'.repeat(16) });
+  expect(events[1][1]).toEqual({ provider: 'tmdb' });
+  await expect(page.locator('input[type=password]')).toHaveCount(0);
+});
+
 test('environment-controlled settings are disabled and omitted from saves', async ({ page }) => {
   const posts = [];
   await openSettings(page, { controlled: ['prowlarrUrl', 'prowlarrApiKey', 'tmdbReadAccessToken'], onRequest(url, request) {
@@ -59,11 +88,11 @@ test('environment-controlled settings are disabled and omitted from saves', asyn
   } });
   await expect(page.getByLabel(/Prowlarr URL/)).toBeDisabled();
   await expect(page.getByLabel(/Prowlarr API key/)).toBeDisabled();
-  await expect(page.getByLabel(/TMDB Read Access Token/)).toBeDisabled();
+  await expect(page.getByLabel(/TMDB API key or Read Access Token/)).toBeDisabled();
   await page.getByLabel(/Indexer IDs/).fill('4, 5');
   await page.getByRole('button', { name: 'Save connections' }).click();
   await expect(page.getByText('Connection settings saved.')).toBeVisible();
-  expect(posts[0]).toEqual({ prowlarrIndexerIds: [4, 5], prowlarrRedirectHosts: [] });
+  expect(posts[0]).toEqual({ prowlarrIndexerIds: [4, 5], prowlarrRedirectHosts: [], releaseProvider: 'auto' });
 });
 
 test('phone shows readiness and cannot mutate connection settings', async ({ page }) => {

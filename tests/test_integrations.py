@@ -15,6 +15,28 @@ class IntegrationSettingsTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.settings = IntegrationSettings(self.temp.name)
 
+    def test_automatic_defaults_to_yts_and_detects_running_prowlarr(self):
+        self.assertEqual(self.settings.config()['effectiveReleaseProvider'], 'yts')
+        with patch('integration_settings.socket.create_connection', side_effect=OSError('not running')):
+            self.settings.save({'prowlarrUrl': 'http://localhost:9696',
+                                'prowlarrApiKey': {'action': 'replace', 'value': 'key'}})
+            self.assertEqual(self.settings.config()['effectiveReleaseProvider'], 'yts')
+        self.settings._availability.clear()
+        with patch('integration_settings.socket.create_connection') as connection:
+            self.assertEqual(self.settings.config()['effectiveReleaseProvider'], 'prowlarr')
+            connection.assert_called_once_with(('localhost', 9696), timeout=0.5)
+            self.settings.config()
+            connection.assert_called_once()
+
+    def test_explicit_provider_persists_and_bypasses_detection(self):
+        for provider in ('yts', 'prowlarr'):
+            self.settings.save({'releaseProvider': provider})
+            with patch('integration_settings.socket.create_connection', side_effect=AssertionError('must not probe')):
+                restored = IntegrationSettings(self.temp.name)
+                self.assertEqual(restored.snapshot()['effectiveReleaseProvider'], provider)
+        with self.assertRaises(ValueError):
+            self.settings.save({'releaseProvider': 'unknown'})
+
     def test_keep_replace_clear_persist_and_redact(self):
         self.settings.save({'prowlarrUrl': 'http://localhost:9696/prefix/',
             'prowlarrApiKey': {'action': 'replace', 'value': 'private-key'},

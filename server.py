@@ -30,6 +30,7 @@ from integration_settings import IntegrationSettings
 from prowlarr import ProwlarrClient
 from releases import ReleaseBroker
 from tmdb import TMDBClient
+from yts import YTSClient
 from env_config import load_env
 from media_libraries import discover_libraries
 
@@ -252,6 +253,9 @@ def tv_item(s):
 
 
 def movies(query, page, sort):
+    config = INTEGRATIONS.config()
+    if not config['tmdbReadAccessToken'] and config['effectiveReleaseProvider'] == 'yts':
+        return YTSClient().movies(query, page, sort)
     if page > 500:
         return [], False
     return movie_client().movies(query, page, sort)
@@ -354,7 +358,7 @@ def title_reference(payload):
         item = json.loads(row[0])
         return item, (*selection_key(item), receipt_id)
     kind, source, item_id = payload.get('kind'), payload.get('source'), payload.get('id')
-    if kind not in ('movie', 'tv') or source != ('tmdb' if kind == 'movie' else 'tvmaze'):
+    if kind not in ('movie', 'tv') or source not in (('tmdb', 'yts') if kind == 'movie' else ('tvmaze',)):
         raise ValueError('Choose a title from the current catalog.')
     if not isinstance(item_id, str) or not re.fullmatch(r'[0-9]{1,12}', item_id):
         raise ValueError('Invalid title ID.')
@@ -371,6 +375,8 @@ def resolved_reference(payload, for_release=False):
     reference, binding = title_reference(payload)
     source, kind, item_id, season_id, _ = binding
     if source == 'yts':
+        if not binding[-1] or INTEGRATIONS.config()['effectiveReleaseProvider'] == 'yts':
+            return YTSClient().details(item_id), None, binding
         if not for_release:
             return reference, None, binding
         imdb = reference.get('imdbId')
@@ -709,7 +715,7 @@ def main(argv=None, on_ready=None, stop_event=None):
     except ValueError as error:
         parser.error(str(error))
     try:
-        port = int(os.environ.get('PORT', '8000'))
+        port = int(os.environ.get('PORT', '8765'))
         if not 1 <= port <= 65535:
             raise ValueError
     except ValueError:

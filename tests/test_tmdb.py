@@ -54,6 +54,24 @@ class TMDBTests(unittest.TestCase):
         movie = self.client.details('12')
         self.assertEqual((movie['runtime'], movie['imdbId']), (100, 'tt12345'))
 
+    def test_v3_api_key_uses_query_auth_for_all_requests(self):
+        api_key = 'ab' * 16
+        client = TMDBClient(api_key, self.fixtures)
+        client.movies('Film', 1, 'popular')
+        client.details('12')
+        for url, headers in self.fixtures.calls:
+            self.assertEqual(parse_qs(urlsplit(url).query)['api_key'], [api_key])
+            self.assertNotIn('Authorization', headers)
+
+    def test_api_key_errors_do_not_expose_credential(self):
+        api_key = 'cd' * 16
+        def fail(url, headers):
+            raise HTTPError(url, 401, 'invalid key ' + api_key, {}, None)
+        with self.assertRaises(IntegrationError) as caught:
+            TMDBClient(api_key, fail).details('12')
+        self.assertEqual(caught.exception.code, 'invalid_credentials')
+        self.assertNotIn(api_key, str(caught.exception))
+
     def test_find_requires_unique_verified_external_id(self):
         self.assertEqual(self.client.find_imdb('tt12345')['id'], '12')
         self.assertIsNone(self.client.find_imdb('invalid'))

@@ -22,6 +22,7 @@ internal sealed partial class TrayApp
     private readonly HashSet<string> integrationControlled = new HashSet<string>();
     private Label integrationMessage;
     private Button integrationSave, integrationTestProwlarr, integrationTestTmdb;
+    private ComboBox releaseProvider;
     private bool integrationLoaded, integrationBusy;
 
 
@@ -197,11 +198,17 @@ internal sealed partial class TrayApp
     {
         layout.Controls.Add(new Label { Text = "Connections", Font = new Font("Segoe UI", 16, FontStyle.Bold), AutoSize = true, Margin = new Padding(3, 18, 3, 6) });
         layout.Controls.Add(new Label { Text = "Configure Prowlarr and TMDB on this PC. Testing saves the connection settings first.", AutoSize = true, MaximumSize = new Size(510, 0) });
+        layout.Controls.Add(new Label { Text = "Release source", AutoSize = true });
+        releaseProvider = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300, AccessibleName = "Release source", Enabled = false };
+        releaseProvider.Items.AddRange(new object[] { "Automatic", "YTS", "Prowlarr" });
+        releaseProvider.SelectedIndex = 0;
+        layout.Controls.Add(releaseProvider);
+        layout.Controls.Add(new Label { Text = "Automatic uses configured Prowlarr while reachable, otherwise YTS. YTS provides movies only; TV needs Prowlarr or a manual magnet. Choose Save connections to apply.", AutoSize = true, MaximumSize = new Size(510, 0) });
         AddIntegrationText(layout, "prowlarrUrl", "Prowlarr URL", false);
         AddIntegrationSecret(layout, "prowlarrApiKey", "Prowlarr API key");
         AddIntegrationText(layout, "prowlarrIndexerIds", "Indexer IDs (optional, comma-separated; blank means all)", false);
         AddIntegrationText(layout, "prowlarrRedirectHosts", "Allowed private redirect hosts (advanced, comma-separated)", false);
-        AddIntegrationSecret(layout, "tmdbReadAccessToken", "TMDB Read Access Token");
+        AddIntegrationSecret(layout, "tmdbReadAccessToken", "TMDB API key or Read Access Token");
         var buttons = new FlowLayoutPanel { AutoSize = true, WrapContents = true, MaximumSize = new Size(510, 0) };
         integrationSave = new Button { Text = "Save connections", AutoSize = true, Enabled = false };
         integrationTestProwlarr = new Button { Text = "Test Prowlarr", AutoSize = true, Enabled = false };
@@ -245,6 +252,7 @@ internal sealed partial class TrayApp
         integrationSave.Enabled = enabled && integrationLoaded;
         integrationTestProwlarr.Enabled = enabled && integrationLoaded;
         integrationTestTmdb.Enabled = enabled && integrationLoaded;
+        releaseProvider.Enabled = enabled && integrationLoaded;
         foreach (var field in integrationInputs)
             field.Value.Enabled = enabled && integrationLoaded && !integrationControlled.Contains(field.Key) && (!secretActions.ContainsKey(field.Key) || secretActions[field.Key].SelectedIndex == 1);
         foreach (var field in secretActions) field.Value.Enabled = enabled && integrationLoaded && !integrationControlled.Contains(field.Key);
@@ -254,6 +262,8 @@ internal sealed partial class TrayApp
     {
         integrationControlled.Clear();
         var json = new JavaScriptSerializer();
+        string provider = data.ContainsKey("releaseProvider") ? Convert.ToString(data["releaseProvider"]) : "auto";
+        releaseProvider.SelectedIndex = provider == "yts" ? 1 : provider == "prowlarr" ? 2 : 0;
         foreach (object raw in json.ConvertToType<object[]>(data["environmentControlled"])) integrationControlled.Add(Convert.ToString(raw));
         integrationInputs["prowlarrUrl"].Text = Convert.ToString(data["prowlarrUrl"]);
         foreach (string key in new[] { "prowlarrIndexerIds", "prowlarrRedirectHosts" }) {
@@ -264,6 +274,7 @@ internal sealed partial class TrayApp
         integrationLoaded = true;
         var controlled = integrationControlled.Count > 0 ? " Environment-controlled: " + String.Join(", ", new List<string>(integrationControlled).ToArray()) + "." : "";
         integrationMessage.Text = "Prowlarr: " + (Convert.ToBoolean(data["prowlarrConfigured"]) ? "configured" : "setup needed") + "; TMDB: " + (Convert.ToBoolean(data["tmdbConfigured"]) ? "configured" : "setup needed") + "." + controlled;
+        if (data.ContainsKey("effectiveReleaseProvider")) integrationMessage.Text += " Current release source: " + (Convert.ToString(data["effectiveReleaseProvider"]) == "prowlarr" ? "Prowlarr" : "YTS") + ".";
     }
 
     private void IntegrationAsync(Func<Dictionary<string, object>> work, Action<Dictionary<string, object>> completed)
@@ -295,6 +306,7 @@ internal sealed partial class TrayApp
         if (!integrationLoaded || integrationBusy) return;
         var values = new Dictionary<string, object>();
         try {
+            values["releaseProvider"] = releaseProvider.SelectedIndex == 1 ? "yts" : releaseProvider.SelectedIndex == 2 ? "prowlarr" : "auto";
             if (!integrationControlled.Contains("prowlarrUrl")) values["prowlarrUrl"] = integrationInputs["prowlarrUrl"].Text.Trim();
             var ids = new List<int>();
             string rawIds = integrationInputs["prowlarrIndexerIds"].Text.Trim();

@@ -6,6 +6,7 @@ import time
 
 from integration_errors import IntegrationError
 from prowlarr import ProwlarrClient
+from yts import YTSClient
 
 
 PUBLIC_FIELDS = ('title', 'indexer', 'sizeBytes', 'seeds', 'peers', 'publishedAt',
@@ -24,6 +25,8 @@ class ReleaseBroker:
         self.adds = {}
 
     def _client(self, config):
+        if config['effectiveReleaseProvider'] == 'yts':
+            return YTSClient()
         return self.client_factory(config['prowlarrUrl'], config['prowlarrApiKey'],
                                    indexer_ids=config['prowlarrIndexerIds'],
                                    allowed_redirect_hosts=config['prowlarrRedirectHosts'])

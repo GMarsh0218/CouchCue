@@ -18,6 +18,7 @@ data/
 !.env.example
 
 # Test and coverage output
+.test-temp/
 test-results/
 playwright-report/
 blob-report/

@@ -28,7 +28,7 @@ async function setup(page, handler = () => null) {
   await expect(page.getByRole('heading', { name: 'Movie', exact: true })).toBeVisible();
 }
 
-test('save is independent, and release search requires an explicit selection', async ({ page }) => {
+test('opening a movie searches once without downloading, and saving stays independent', async ({ page }) => {
   let searches = 0, saves = [], adds = [];
   await setup(page, (url, req) => {
     if (url.pathname === '/api/releases') searches++;
@@ -38,15 +38,62 @@ test('save is independent, and release search requires an explicit selection', a
   await page.getByRole('heading', { name: 'Movie', exact: true }).click();
   await page.getByRole('button', { name: 'Save to inbox', exact: true }).click();
   await expect(page.getByText('Saved to inbox.')).toBeVisible();
-  expect(searches).toBe(0);
+  await expect.poll(() => searches).toBe(1);
+  expect(adds).toEqual([]);
   expect(saves[0]).toMatchObject({ source: 'tmdb', kind: 'movie', id: '1' });
-  await page.getByRole('button', { name: 'Find releases', exact: true }).click();
-  await expect(page.getByLabel('Choose a release')).toHaveValue('');
+  await expect(page.getByRole('combobox', { name: 'Release', exact: true })).toHaveValue('');
   await expect(page.getByRole('button', { name: 'Download', exact: true })).toBeDisabled();
-  await page.getByLabel('Choose a release').selectOption('opaque');
+  await page.getByRole('combobox', { name: 'Release', exact: true }).selectOption('opaque');
   await page.getByRole('button', { name: 'Download', exact: true }).click();
   await expect(page.getByText('Added to downloads.', { exact: true }).first()).toBeVisible();
   expect(adds).toEqual([{ source: 'tmdb', kind: 'movie', id: '1', releaseId: 'opaque' }]);
+});
+
+test('YTS catalog movies can be saved and downloaded without a legacy receipt', async ({ page }) => {
+  let params, add, save;
+  await setup(page, (url, req) => {
+    if (url.pathname === '/api/search') return { items: [{ ...movie, source: 'yts' }], pageComplete: true, hasMore: false };
+    if (url.pathname === '/api/releases') params = Object.fromEntries(url.searchParams);
+    if (url.pathname === '/api/downloads' && req.method() === 'POST') add = req.postDataJSON();
+    if (url.pathname === '/api/selections') save = req.postDataJSON();
+  });
+  await page.getByRole('heading', { name: 'Movie', exact: true }).click();
+  await page.getByRole('button', { name: 'Save to inbox', exact: true }).click();
+  await expect.poll(() => save?.source).toBe('yts');
+  await page.getByRole('combobox', { name: 'Release', exact: true }).selectOption('opaque');
+  await page.getByRole('button', { name: 'Download', exact: true }).click();
+  await expect.poll(() => add).toEqual({ source: 'yts', kind: 'movie', id: '1', releaseId: 'opaque' });
+  expect(params).toEqual({ source: 'yts', kind: 'movie', id: '1' });
+});
+
+test('refresh icon sits left of the accessible selector and clears stale choices', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  let searches = 0;
+  await setup(page, url => {
+    if (url.pathname === '/api/releases') {
+      searches++;
+      if (searches > 1) expect(url.searchParams.get('refresh')).toBe('1');
+      return { items: [{ ...release, releaseId: `choice-${searches}` }], warnings: [] };
+    }
+  });
+  await page.getByRole('heading', { name: 'Movie', exact: true }).click();
+  const selector = page.getByRole('combobox', { name: 'Release', exact: true });
+  const refresh = page.getByRole('button', { name: 'Refresh releases', exact: true });
+  await selector.selectOption('choice-1');
+  await expect(refresh).toHaveText('');
+  await expect(refresh.locator('svg')).toBeVisible();
+  const buttonBox = await refresh.boundingBox();
+  const selectBox = await selector.boundingBox();
+  expect(buttonBox.x + buttonBox.width).toBeLessThanOrEqual(selectBox.x);
+  expect(Math.abs(buttonBox.y - selectBox.y)).toBeLessThan(1);
+  expect(selectBox.x + selectBox.width).toBeLessThanOrEqual(360);
+  await expect(page.getByText('Choose a release', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('Review the full release name before choosing.', { exact: false })).toHaveCount(0);
+  await expect(page.getByText('Uses your download and seeding preferences in Settings.', { exact: true })).toHaveCount(0);
+  await refresh.click();
+  await expect(selector.locator('option[value="choice-2"]')).toHaveCount(1);
+  await expect(selector).toHaveValue('');
+  await expect(page.getByRole('button', { name: 'Download', exact: true })).toBeDisabled();
 });
 
 test('season change discards pending releases and manual mode stays separate', async ({ page }) => {
@@ -61,15 +108,17 @@ test('season change discards pending releases and manual mode stays separate', a
     if (url.pathname === '/api/downloads' && req.method() === 'POST') adds.push(req.postDataJSON());
   });
   await page.getByRole('heading', { name: 'Show', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Find releases' })).toBeDisabled();
+  await expect(page.getByText('Choose a numbered season to find releases.', { exact: false })).toBeVisible();
+  expect(seen).toEqual([]);
   await page.getByLabel('Choose a season').selectOption('20');
-  await page.getByRole('button', { name: 'Find releases' }).click();
+  await expect.poll(() => seen).toEqual(['20']);
   await page.getByLabel('Choose a season').selectOption('21');
   releaseFirst();
-  await page.getByRole('button', { name: 'Find releases' }).click();
-  await expect(page.getByLabel('Choose a release')).not.toContainText('Stale season');
+  await expect(page.getByRole('combobox', { name: 'Release', exact: true })).toContainText(release.title);
+  await expect(page.getByRole('combobox', { name: 'Release', exact: true })).not.toContainText('Stale season');
   expect(seen).toEqual(['20', '21']);
   await page.getByLabel('Download method').selectOption('manual');
+  expect(seen).toEqual(['20', '21']);
   await page.getByLabel('TV magnet link').fill('magnet:?xt=urn:btih:' + 'a'.repeat(40));
   await page.getByRole('button', { name: 'Download', exact: true }).click();
   await expect.poll(() => adds.length).toBe(1);
@@ -86,8 +135,7 @@ test('legacy receipt uses server-owned identity and cannot be re-saved', async (
   await page.getByRole('heading', { name: 'Old movie', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Save to inbox' })).toBeDisabled();
   await expect(page.getByText('To save this movie again, find its current listing in Discover.')).toBeVisible();
-  await page.getByRole('button', { name: 'Find releases' }).click();
-  await page.getByLabel('Choose a release').selectOption('opaque');
+  await page.getByRole('combobox', { name: 'Release', exact: true }).selectOption('opaque');
   await page.getByRole('button', { name: 'Download', exact: true }).click();
   await expect.poll(() => add).toEqual({ receiptId: 'old-receipt', releaseId: 'opaque' });
   expect(params).toEqual({ receiptId: 'old-receipt' });
@@ -105,11 +153,10 @@ test('setup and expired release errors allow refresh without starting automatica
     if (url.pathname === '/api/downloads' && req.method() === 'POST') { addCount++; return { status: 409, body: { error: 'Release expired. Refresh releases.' } }; }
   });
   await page.getByRole('heading', { name: 'Movie', exact: true }).click();
-  await page.getByRole('button', { name: 'Find releases' }).click();
   await expect(page.getByRole('alert')).toContainText('Set up Prowlarr on your computer.');
   await expect(page.getByRole('button', { name: 'Open settings' })).toBeVisible();
   await page.getByRole('button', { name: 'Refresh releases' }).click();
-  await page.getByLabel('Choose a release').selectOption('opaque');
+  await page.getByRole('combobox', { name: 'Release', exact: true }).selectOption('opaque');
   await page.getByRole('button', { name: 'Download', exact: true }).click();
   await expect(page.getByRole('alert')).toHaveText('Release expired. Refresh releases.');
   await expect(page.getByRole('button', { name: 'Download', exact: true })).toBeDisabled();

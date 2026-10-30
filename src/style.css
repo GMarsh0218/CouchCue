@@ -43,3 +43,4 @@ main > .search{margin-top:28px}
 .card-container{min-width:0}.card-container>.card{width:100%;display:block}.inbox-intro{margin-bottom:28px}.inbox-intro h1{font-size:clamp(34px,4vw,54px);margin:10px 0;letter-spacing:-1px}.inbox-intro .section-heading{flex-wrap:wrap;margin-bottom:0}.inbox-intro>p{margin-top:12px}.inbox-remove{display:block;min-height:44px;margin-top:10px;padding:8px 0;text-align:left;font-size:11px;text-decoration:underline}
 
 @media(max-width:700px){.dialog form input#pair-code{font-size:16px}}
+.release-controls{display:flex;align-items:center;gap:8px}.release-controls .release-refresh{display:inline-flex;align-items:center;justify-content:center;flex:0 0 46px;height:46px;padding:0}.release-controls select{flex:1;width:0;min-width:0}

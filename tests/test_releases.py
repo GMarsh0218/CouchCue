@@ -18,6 +18,7 @@ class ReleaseBrokerTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.settings = IntegrationSettings(self.temp.name)
+        self.settings.save({'releaseProvider': 'prowlarr'})
         self.now = 1000
         self.calls = []
         self.release = {'title': 'Example', 'indexer': 'Indexer', 'downloadUrl': 'https://private/passkey', 'guid': 'secret-guid'}

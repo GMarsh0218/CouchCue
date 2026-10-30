@@ -482,6 +482,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.call('/api/inbox')['items'][0]['source'], 'yts')
 
     def test_legacy_release_lookup_requires_verified_imdb_mapping(self):
+        server.INTEGRATIONS.save({'releaseProvider': 'prowlarr'})
         legacy = {'kind': 'movie', 'id': '42', 'title': 'Legacy', 'imdbId': 'tt1234567'}
         with patch.object(server, 'on_selection'):
             server.receive_selection(legacy, 'legacy')
@@ -590,6 +591,41 @@ class ServerTests(unittest.TestCase):
             search.assert_not_called()
         self.assertEqual(self.call('/api/inbox')['items'][0]['source'], 'tmdb')
 
+    def test_yts_catalog_save_search_and_download_without_api_keys(self):
+        from yts import YTSClient
+        movie = {'id': 42, 'title': 'YTS movie', 'imdb_code': 'tt1234567',
+                 'torrents': [{'hash': 'ab' * 20, 'quality': '1080p'}]}
+        client = YTSClient(lambda *_: {'status': 'ok', 'data': {'movie': movie, 'movies': [movie], 'movie_count': 1}})
+        server.INTEGRATIONS.save({'releaseProvider': 'auto', 'prowlarrUrl': '',
+                                  'tmdbReadAccessToken': {'action': 'clear'}})
+        engine = MagicMock(ready=True)
+        engine.add.return_value = {'torrentId': 'ab' * 20, 'duplicate': False}
+        with patch.object(server, 'YTSClient', return_value=client), patch('releases.YTSClient', return_value=client), \
+                patch.object(server, 'ENGINE', engine), patch.object(server, 'on_selection') as hook:
+            catalog = self.call('/api/search?kind=movie')['items'][0]
+            self.assertEqual(catalog['source'], 'yts')
+            reference = {'source': 'yts', 'kind': 'movie', 'id': '42'}
+            self.call('/api/selections', {**reference, 'requestId': 'new-yts-selection-0001'})
+            self.assertNotIn('torrents', hook.call_args.args[0])
+            releases = self.call('/api/releases?source=yts&kind=movie&id=42')
+            self.assertNotIn('magnet:', repr(releases))
+            self.call('/api/downloads', {**reference, 'releaseId': releases['items'][0]['releaseId']})
+            self.assertEqual(engine.add.call_args.args[0]['hash'], 'AB' * 20)
+            # A saved YTS receipt also works directly without TMDB mapping.
+            self.assertTrue(self.call('/api/releases?receiptId=new-yts-selection-0001')['items'])
+
+    def test_tmdb_catalog_can_use_yts_releases(self):
+        server.INTEGRATIONS.save({'releaseProvider': 'yts',
+                                  'tmdbReadAccessToken': {'action': 'replace', 'value': 'ab' * 16}})
+        client = MagicMock()
+        movie = {'source': 'tmdb', 'kind': 'movie', 'id': '42', 'title': 'TMDB movie'}
+        client.movies.return_value = ([movie], False)
+        with patch.object(server, 'movie_client', return_value=client), patch.object(server, 'YTSClient') as yts:
+            self.assertEqual(self.call('/api/search?kind=movie')['items'], [movie])
+            client.movies.assert_called_once_with('', 1, 'popular')
+            yts.assert_not_called()
+        self.assertEqual(server.INTEGRATIONS.config()['effectiveReleaseProvider'], 'yts')
+
     def test_hook_failure_still_saves_selection(self):
         item = {'id': '1', 'kind': 'tv', 'title': 'Example'}
         with patch.object(server, 'on_selection', side_effect=RuntimeError('test failure')) as hook:
@@ -652,6 +688,7 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(move.call_count, 2)
 
     def test_release_search_and_download_bind_choice_to_title(self):
+        server.INTEGRATIONS.save({'releaseProvider': 'prowlarr'})
         class FakeClient:
             def __init__(self, *args, **kwargs): pass
             def search(self, item, season):
@@ -688,7 +725,7 @@ class ServerTests(unittest.TestCase):
             engine.add.assert_called_once_with(torrent, 'movie')
             self.assertEqual(broker.submit.call_args.args[:2], ('opaque', ('tmdb', 'movie', '42', '', '')))
             for bad in ({**payload, 'url': 'http://evil'}, {**payload, 'magnetUri': 'magnet:?evil'},
-                        {**payload, 'id': '../1'}, {**payload, 'source': 'yts'}):
+                        {**payload, 'id': '../1'}, {**payload, 'source': 'unknown'}):
                 with self.assertRaises(HTTPError) as error:
                     self.call('/api/downloads', bad)
                 self.assertEqual(error.exception.code, 400)
