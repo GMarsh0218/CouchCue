@@ -3,7 +3,7 @@ import os
 import tempfile
 import threading
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from unittest.mock import patch
 from integration_errors import IntegrationError
 from integration_settings import ENV, IntegrationSettings
@@ -83,7 +83,11 @@ class ReleaseBrokerTests(unittest.TestCase):
 
     def test_concurrent_submissions_resolve_and_add_once(self):
         rid = self.choice()
-        entered, release = threading.Event(), threading.Event()
+        entered, release, waiting = threading.Event(), threading.Event(), threading.Event()
+        original_result = Future.result
+        def wait_for_result(future, *args, **kwargs):
+            waiting.set()
+            return original_result(future, *args, **kwargs)
         def resolve(_):
             self.calls.append('resolve')
             entered.set()
@@ -92,12 +96,36 @@ class ReleaseBrokerTests(unittest.TestCase):
         def add(torrent):
             self.calls.append('add')
             return {'torrentId': 'a' * 40, 'duplicate': False}
-        with patch.object(self.client, 'resolve', side_effect=resolve), ThreadPoolExecutor(max_workers=2) as pool:
+        with patch.object(self.client, 'resolve', side_effect=resolve), \
+             patch.object(Future, 'result', wait_for_result), ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(self.broker.submit, rid, self.binding, add)
             self.assertTrue(entered.wait(3))
             second = pool.submit(self.broker.submit, rid, self.binding, add)
+            self.assertTrue(waiting.wait(3))
             release.set()
             results = [first.result(timeout=3), second.result(timeout=3)]
         self.assertEqual(self.calls.count('resolve'), 1)
         self.assertEqual(self.calls.count('add'), 1)
         self.assertEqual({r['duplicate'] for r in results}, {False, True})
+
+    def test_later_submissions_use_current_engine_state(self):
+        rid = self.choice()
+        present = set()
+        def add(torrent):
+            duplicate = 'hash' in present
+            present.add('hash')
+            return {'torrentId': 'a' * 40, 'duplicate': duplicate}
+        self.assertFalse(self.broker.submit(rid, self.binding, add)['duplicate'])
+        self.assertTrue(self.broker.submit(rid, self.binding, add)['duplicate'])
+        present.remove('hash')
+        self.assertFalse(self.broker.submit(rid, self.binding, add)['duplicate'])
+        self.assertEqual(self.calls.count('resolve'), 3)
+
+    def test_failed_submission_can_be_retried(self):
+        rid = self.choice()
+        def fail(_):
+            raise RuntimeError('add failed')
+        with self.assertRaisesRegex(RuntimeError, 'add failed'):
+            self.broker.submit(rid, self.binding, fail)
+        self.assertFalse(self.broker.submit(rid, self.binding,
+                         lambda _: {'duplicate': False})['duplicate'])
