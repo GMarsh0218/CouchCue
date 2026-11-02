@@ -5,6 +5,7 @@ import tempfile
 import subprocess
 import sys
 import json
+import hashlib
 import os
 import sqlite3
 import time
@@ -44,9 +45,50 @@ class LocalEngine(TorrentEngine):
     def _cmd_connect(self, tid, endpoint):
         self._handles[tid].connect_peer(endpoint)
 
+    def _cmd_interrupted_move(self, tid, destination):
+        row = self._rows[tid]
+        self._stop(self._handles[tid])
+        row.update(storage_error='interrupted', error='interrupted', pause_reason='storage_error',
+                   recovery_paths=[row['path'], destination])
+        self._save(tid)
+
 
 @unittest.skipUnless(lt, 'native libtorrent runtime is not installed')
 class NativeTransferTests(unittest.TestCase):
+    def test_storage_recovery_checks_selected_path_and_checkpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            destination = root / 'recovered'
+            destination.mkdir()
+            payload = b'recovered contents' * 100
+            (destination / 'fixture.bin').write_bytes(payload)
+            files = lt.file_storage()
+            files.add_file('fixture.bin', len(payload))
+            creator = lt.create_torrent(files, 16384, flags=lt.create_torrent.v1_only)
+            creator.set_hash(0, hashlib.sha1(payload).digest())
+            settings = {'downloadFolder': str(root / 'downloads')}
+            engine = LocalEngine(root / 'data', settings).start()
+            try:
+                tid = engine.add({'torrentBytes': lt.bencode(creator.generate())}, 'movie')['torrentId']
+                engine._call('interrupted_move', tid, str(destination))
+                engine.recover_storage(tid, 'destination')
+                engine.resume(tid)
+                deadline = time.monotonic() + 15
+                while True:
+                    row = engine.list_torrents()['items'][0]
+                    if row['is_finished'] and not engine._rows[tid].get('recovery_recheck'):
+                        break
+                    if time.monotonic() > deadline:
+                        self.fail('recovered files did not verify and checkpoint: ' + repr(row))
+                    time.sleep(.05)
+                self.assertEqual(row['download_location'], str(destination))
+                engine.close()
+                engine = LocalEngine(root / 'data', settings).start()
+                self.assertFalse(engine._rows[tid].get('recovery_recheck'))
+                self.assertEqual((destination / 'fixture.bin').read_bytes(), payload)
+            finally:
+                engine.close()
+
     def test_local_transfer_move_restart_and_keep_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

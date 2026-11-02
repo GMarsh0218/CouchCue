@@ -37,6 +37,8 @@ class TorrentEngine:
         self._handles = {}
         self._rows = {}
         self._pending = set()
+        self._recheck_completed = set()
+        self._recheck_checkpoint = set()
         self._observed = {}
         self._bases = {}
 
@@ -388,6 +390,11 @@ class TorrentEngine:
         paths = row.get('recovery_paths')
         if not row.get('storage_error') or not paths or choice not in ('source', 'destination'):
             raise TorrentError('No interrupted move is available for that choice.')
+        saved = self.db.execute('SELECT resume FROM torrents WHERE id=?', (tid,)).fetchone()
+        blob = saved[0] if saved else None
+        if not handle:
+            self._restore(tid, row, blob)
+            handle = self._handles[tid]
         selected = paths[0 if choice == 'source' else 1]
         if not Path(selected).is_dir() or not handle or handle.torrent_file() is None:
             raise TorrentError('The selected folder or torrent metadata is unavailable.')
@@ -395,12 +402,30 @@ class TorrentEngine:
         names = [Path(files.file_path(i)) for i in range(files.num_files())]
         if not names or any(n.is_absolute() or '..' in n.parts for n in names) or not any((Path(selected) / n).is_file() for n in names):
             raise TorrentError('The selected folder does not contain torrent files.')
-        # Commit the chosen path and mandatory recheck before changing the native handle.
-        row.update(path=selected, destination=selected, pause_reason='manual', error='', storage_error='', recovery_paths=[], recovery_recheck=True)
-        self._save(tid)
+        # Keep the original, paused recovery record durable until the replacement
+        # handle has been created. A crash at any point preserves both choices.
         self.session.remove_torrent(handle)
         self._handles.pop(tid, None)
-        self._restore(tid, row, None)
+        self._pending.discard(tid)
+        self._recheck_completed.discard(tid)
+        self._recheck_checkpoint.discard(tid)
+        candidate = {**row, 'path': selected, 'destination': selected, 'pause_reason': 'manual',
+                     'error': '', 'storage_error': '', 'recovery_paths': [], 'recovery_recheck': True}
+        self._rows[tid] = candidate
+        try:
+            # Resume data describes the old location and can suppress a full
+            # check of the newly selected path. Start from the durable source.
+            self._restore(tid, candidate, None)
+        except Exception:
+            replacement = self._handles.pop(tid, None)
+            if replacement:
+                try:
+                    self.session.remove_torrent(replacement)
+                except Exception:
+                    pass
+            self._rows[tid] = row
+            self._save(tid)
+            raise
         return {'message': 'Folder selected. Files will be rechecked; resume when ready.'}
 
     def _cmd_pause(self, tid):
@@ -449,6 +474,8 @@ class TorrentEngine:
         del self._rows[tid]
         self._handles.pop(tid, None)
         self._pending.discard(tid)
+        self._recheck_completed.discard(tid)
+        self._recheck_checkpoint.discard(tid)
         self._observed.pop(tid, None)
         self._bases.pop(tid, None)
         if handle:
@@ -559,10 +586,13 @@ class TorrentEngine:
     def _request_resume(self, tid):
         if tid in self._handles and tid not in self._pending:
             self._pending.add(tid)
+            if tid in self._recheck_completed:
+                self._recheck_checkpoint.add(tid)
             try:
                 self._handles[tid].save_resume_data(self.lt.save_resume_flags_t.save_info_dict)
             except Exception:
                 self._pending.discard(tid)
+                self._recheck_checkpoint.discard(tid)
 
     def _checkpoint(self, request_resume=True):
         for tid in list(self._rows):
@@ -582,9 +612,20 @@ class TorrentEngine:
             name = type(alert).__name__
             if name == 'save_resume_data_alert':
                 self._pending.discard(tid)
+                if tid in self._recheck_checkpoint:
+                    self._recheck_checkpoint.discard(tid)
+                    self._recheck_completed.discard(tid)
+                    row.pop('recovery_recheck', None)
                 self._save(tid, bytes(self.lt.write_resume_data_buf(alert.params)))
+                if tid in self._recheck_completed:
+                    self._request_resume(tid)
             elif name == 'save_resume_data_failed_alert':
                 self._pending.discard(tid)
+                self._recheck_checkpoint.discard(tid)
+            elif name == 'torrent_checked_alert' and row.get('recovery_recheck'):
+                # Clear the flag only alongside resume data captured after the check.
+                self._recheck_completed.add(tid)
+                self._request_resume(tid)
             elif name == 'storage_moved_alert':
                 row['path'] = str(alert.storage_path())
                 row['moving_to'] = ''
