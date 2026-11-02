@@ -69,6 +69,9 @@ class TorrentEngine:
     def relocate(self, torrent_id, destination):
         return self._call('relocate', torrent_id.lower(), destination)
 
+    def recover_storage(self, torrent_id, choice):
+        return self._call('recover_storage', torrent_id.lower(), choice)
+
     def remove(self, torrent_id, delete_files=False):
         return self._call('remove', torrent_id.lower(), delete_files)
 
@@ -279,6 +282,8 @@ class TorrentEngine:
             blob = None
             params = original
         recheck = False
+        if row.get('storage_error') and not row.get('recovery_paths') and row.get('destination'):
+            row['recovery_paths'] = [row['path'], row['destination']]
         if row.get('moving_to'):
             destination = row['moving_to']
             metadata = getattr(params, 'ti', None)
@@ -297,6 +302,7 @@ class TorrentEngine:
                 row['error'] = 'Interrupted move left files in both ' + row['path'] + ' and ' + destination + '. Keep both folders and resolve the move before resuming.'
                 row['pause_reason'] = 'storage_error'
                 row['storage_error'] = row['error']
+                row['recovery_paths'] = [row['path'], destination]
             row['moving_to'] = ''
         params.save_path = row['path']
         params.flags |= self.lt.torrent_flags.auto_managed
@@ -312,7 +318,7 @@ class TorrentEngine:
         self._handles[tid] = handle
         if row.get('pause_reason'):
             self._stop(handle)
-        if recheck or (blob is None and source is not None):
+        if recheck or row.get('recovery_recheck') or (blob is None and source is not None):
             handle.force_recheck()
         self._save(tid)
 
@@ -377,8 +383,30 @@ class TorrentEngine:
         handle.unset_flags(self.lt.torrent_flags.auto_managed)
         handle.pause()
 
+    def _cmd_recover_storage(self, tid, choice):
+        row, handle = self._get(tid)
+        paths = row.get('recovery_paths')
+        if not row.get('storage_error') or not paths or choice not in ('source', 'destination'):
+            raise TorrentError('No interrupted move is available for that choice.')
+        selected = paths[0 if choice == 'source' else 1]
+        if not Path(selected).is_dir() or not handle or handle.torrent_file() is None:
+            raise TorrentError('The selected folder or torrent metadata is unavailable.')
+        files = handle.torrent_file().files()
+        names = [Path(files.file_path(i)) for i in range(files.num_files())]
+        if not names or any(n.is_absolute() or '..' in n.parts for n in names) or not any((Path(selected) / n).is_file() for n in names):
+            raise TorrentError('The selected folder does not contain torrent files.')
+        # Commit the chosen path and mandatory recheck before changing the native handle.
+        row.update(path=selected, destination=selected, pause_reason='manual', error='', storage_error='', recovery_paths=[], recovery_recheck=True)
+        self._save(tid)
+        self.session.remove_torrent(handle)
+        self._handles.pop(tid, None)
+        self._restore(tid, row, None)
+        return {'message': 'Folder selected. Files will be rechecked; resume when ready.'}
+
     def _cmd_pause(self, tid):
         row, handle = self._get(tid)
+        if row.get('storage_error'):
+            return {'message': 'Torrent is already paused pending storage recovery.'}
         row['pause_reason'] = 'manual'
         self._save(tid)
         if handle:
@@ -452,6 +480,8 @@ class TorrentEngine:
         if not isinstance(destination, str) or not destination.strip() or not Path(destination).is_absolute():
             raise TorrentError('Choose an absolute destination folder.')
         destination = str(Path(destination).expanduser().resolve())
+        if row.get('storage_error'):
+            raise TorrentError(row['storage_error'])
         if row.get('moving_to'):
             raise TorrentError('A move is already in progress.')
         if not handle:
@@ -604,6 +634,6 @@ class TorrentEngine:
                            'num_peers': int(status.num_peers) if status else 0, 'num_seeds': int(status.num_seeds) if status else 0,
                            'is_finished': complete, 'moving': bool(row.get('moving_to')), 'moving_to': row.get('moving_to', ''),
                            'download_location': row['path'], 'move_completed': True, 'move_completed_path': row['destination'],
-                           'pause_reason': reason, 'error': error, 'ratio': row['uploaded'] / max(row['downloaded'], wanted, 1),
+                           'pause_reason': reason, 'error': error, 'recovery_paths': row.get('recovery_paths', []), 'ratio': row['uploaded'] / max(row['downloaded'], wanted, 1),
                            'total_payload_download': row['downloaded'], 'total_payload_upload': row['uploaded'], 'kind': row['kind']})
         return {'items': result, 'total': len(self._rows), 'limit': limit, 'offset': offset}

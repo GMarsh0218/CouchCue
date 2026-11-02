@@ -59,6 +59,9 @@ class Handle:
     def torrent_file(self):
         return types.SimpleNamespace(files=lambda: types.SimpleNamespace(num_files=lambda: 1, file_path=lambda index: 'example.dat'))
 
+    def force_recheck(self):
+        self.calls.append("recheck")
+
     def move_storage(self, destination, flags):
         self.path = destination
         self.session.alerts.append(type('storage_moved_alert', (), {'handle': self, 'storage_path': lambda alert: destination})())
@@ -326,6 +329,20 @@ class EngineTests(unittest.TestCase):
         restarted.pause(HASH)
         with self.assertRaises(TorrentError):
             restarted.resume(HASH)
+        source, target = row['recovery_paths']
+        with self.assertRaises(TorrentError):
+            restarted.recover_storage(HASH, 'invalid')
+        with self.assertRaises(TorrentError):
+            restarted.recover_storage(HASH, 'source')
+        Path(source).mkdir(parents=True, exist_ok=True)
+        (Path(source) / 'example.dat').write_bytes(b'partial')
+        restarted.recover_storage(HASH, 'source')
+        self.assertEqual(restarted.list_torrents()['items'][0]['download_location'], source)
+        self.assertTrue(restarted._rows[HASH]['recovery_recheck'])
+        restarted.close()
+        again = self.engine()
+        self.assertEqual(again.list_torrents()['items'][0]['pause_reason'], 'manual')
+        self.assertTrue((Path(source) / 'example.dat').exists())
 
     def test_no_completion_destination_keeps_staging(self):
         self.settings.pop('moviesFolder')
