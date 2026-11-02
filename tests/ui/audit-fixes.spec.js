@@ -385,6 +385,33 @@ test('pause and resume refresh the queue and explain a reached ratio', async ({ 
   expect(actions).toEqual(['/api/downloads/resume', '/api/downloads/pause']);
 });
 
+test('retry invokes resume for a recoverable torrent error', async ({ page }) => {
+  let action = 'retry', state = 'Error', error = 'Download failed.';
+  const actions = [];
+  await start(page, (url, request) => {
+    if (url.pathname === '/api/downloads') return reply({ items: [{ torrent_id: 'ab'.repeat(20), name: 'Retry movie', state, action, error }], total: 1 });
+    if (url.pathname === '/api/downloads/resume') {
+      actions.push(request.postDataJSON());
+      action = 'pause'; state = 'Downloading'; error = '';
+      return reply({ message: 'Torrent resumed.' });
+    }
+  });
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
+  await expect(page.getByRole('alert')).toHaveText('Download failed.');
+  await page.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Pause', exact: true })).toBeVisible();
+  expect(actions).toEqual([{ torrentId: 'ab'.repeat(20) }]);
+});
+
+test('an unrecoverable storage error offers no pause or retry action', async ({ page }) => {
+  await start(page, url => {
+    if (url.pathname === '/api/downloads') return reply({ items: [{ torrent_id: 'ab'.repeat(20), name: 'Storage issue', state: 'Error', action: null, error: 'Resolve storage first.' }], total: 1 });
+  });
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
+  await expect(page.getByRole('alert')).toHaveText('Resolve storage first.');
+  await expect(page.getByRole('button', { name: /^(Pause|Resume|Retry)$/ })).toHaveCount(0);
+});
+
 test('download options save numeric limits and all seeding modes', async ({ page }) => {
   const saved = [];
   await start(page, (url, request) => {
