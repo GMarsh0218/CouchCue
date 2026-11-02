@@ -274,6 +274,21 @@ class EngineTests(unittest.TestCase):
         self.assertIn('interrupted', item['error'])
         self.assertEqual(item['pause_reason'], 'manual')
 
+    def test_delete_failure_can_be_retried_without_resuming_transfers(self):
+        engine = self.engine()
+        self.add(engine)
+        handle = engine._handles[HASH]
+        engine.remove(HASH, delete_files=True)
+        engine.session.alerts.append(type('torrent_delete_failed_alert', (), {'handle': handle})())
+        self.wait_for(lambda: bool(engine._rows[HASH].get('deletion_failed')))
+        self.assertNotIn(HASH, engine._handles)
+        engine.remove(HASH, delete_files=True)
+        self.assertTrue(engine._rows[HASH]['deletion_pending'])
+        replacement = engine._deleting[HASH]
+        self.assertTrue(replacement.flags & 2)
+        engine.session.alerts.append(type('torrent_deleted_alert', (), {'handle': replacement})())
+        self.wait_for(lambda: engine.list_torrents()['total'] == 0)
+
     def test_conflicting_move_is_rejected_without_overwriting(self):
         engine = self.engine()
         self.add(engine)

@@ -132,6 +132,7 @@ class TorrentEngine:
                 self._rows[tid] = row
                 if row.get('deletion_pending'):
                     row['deletion_pending'] = False
+                    row['deletion_failed'] = True
                     row['pause_reason'] = 'manual'
                     row['error'] = 'Deletion was interrupted. Files may remain; review them and retry removal.'
                     self._save(tid)
@@ -419,13 +420,18 @@ class TorrentEngine:
         row, handle = self._get(tid)
         if row.get('moving_to'):
             raise TorrentError('Wait for the file move to finish before removing this torrent.')
-        if delete_files and not handle:
-            raise TorrentError('Resume this torrent before removing its data.')
         if row.get('deletion_pending'):
             raise TorrentError('Deletion is still pending.')
+        if delete_files and not handle and row.get('deletion_failed'):
+            saved = self.db.execute('SELECT resume FROM torrents WHERE id=?', (tid,)).fetchone()
+            self._restore(tid, row, saved[0] if saved else None)
+            handle = self._handles[tid]
+        if delete_files and not handle:
+            raise TorrentError('Resume this torrent before removing its data.')
         if delete_files:
             # Persist intent first; after a crash the outcome is unknown, never retry automatically.
             row['deletion_pending'] = True
+            row['deletion_failed'] = False
             row['error'] = ''
             self._save(tid)
             try:
@@ -589,6 +595,7 @@ class TorrentEngine:
                         row = self._rows[tid]
                         self._deleting.pop(tid, None)
                         row['deletion_pending'] = False
+                        row['deletion_failed'] = True
                         row['pause_reason'] = 'manual'
                         row['error'] = 'File deletion failed. Files may remain; resume to recover or retry removal.'
                         self._save(tid)
