@@ -52,6 +52,9 @@ class Handle:
     def resume(self):
         self.flags &= ~2
 
+    def clear_error(self):
+        self.error_cleared = True
+
     def save_resume_data(self, flags):
         params = types.SimpleNamespace(total_downloaded=self.down, total_uploaded=self.up)
         self.session.alerts.append(type('save_resume_data_alert', (), {'handle': self, 'params': params})())
@@ -182,6 +185,33 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(restarted.list_torrents()['items'][0]['pause_reason'], '')
         self.assertTrue(restarted._handles[HASH].flags & 1)
 
+    def test_recovery_actions(self):
+        engine = self.engine()
+        self.add(engine)
+        self.assertEqual(engine.list_torrents()['items'][0]['action'], 'pause')
+        engine.pause(HASH)
+        self.assertEqual(engine.list_torrents()['items'][0]['action'], 'resume')
+        engine._rows[HASH]['error'] = 'failed'
+        self.assertEqual(engine.list_torrents()['items'][0]['action'], 'retry')
+        engine.resume(HASH)
+        self.assertTrue(engine._handles[HASH].error_cleared)
+        self.assertEqual(engine.list_torrents()['items'][0]['action'], 'pause')
+        engine._rows[HASH].update(error='unsafe', storage_error='unsafe', pause_reason='storage_error')
+        self.assertIsNone(engine.list_torrents()['items'][0]['action'])
+        engine.pause(HASH)
+        with self.assertRaises(TorrentError):
+            engine.resume(HASH)
+        self.assertEqual(engine._rows[HASH]['error'], 'unsafe')
+
+    def test_failed_add_offers_retry(self):
+        engine = self.engine()
+        with patch.object(engine.session, 'add_torrent', side_effect=RuntimeError('failed')):
+            with self.assertRaises(TorrentError):
+                self.add(engine)
+        self.assertEqual(engine.list_torrents()['items'][0]['action'], 'retry')
+        engine.resume(HASH)
+        self.assertEqual(engine.list_torrents()['items'][0]['action'], 'pause')
+
     def test_ratio_stops_and_explicit_resume_persists_override(self):
         engine = self.engine()
         self.add(engine)
@@ -219,6 +249,7 @@ class EngineTests(unittest.TestCase):
         engine.remove(HASH, delete_files=True)
         self.assertEqual(engine.session.removed, [(handle, 1)])
         self.assertEqual(engine.list_torrents()['items'][0]['state'], 'Deleting')
+        self.assertIsNone(engine.list_torrents()['items'][0]['action'])
         with self.assertRaises(TorrentError):
             self.add(engine)
         engine.session.alerts.append(type('torrent_deleted_alert', (), {'handle': handle})())

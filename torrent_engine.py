@@ -390,6 +390,8 @@ class TorrentEngine:
         row, handle = self._get(tid)
         if row.get('deletion_pending'):
             raise TorrentError('Deletion is still pending.')
+        if row.get('storage_error') or row.get('pause_reason') == 'storage_error':
+            return {'message': 'Torrent remains paused until storage is recovered.'}
         row['pause_reason'] = 'manual'
         self._save(tid)
         if handle:
@@ -408,11 +410,13 @@ class TorrentEngine:
             handle = self._handles[tid]
         if row.get('pause_reason') in ('ratio', 'seeding_stopped'):
             row['ratio_override'] = True
+        if row.get('error') and hasattr(handle, 'clear_error'):
+            handle.clear_error()
+        handle.set_flags(self.lt.torrent_flags.auto_managed)
+        handle.resume()
         row['pause_reason'] = ''
         row['error'] = ''
         self._save(tid)
-        handle.set_flags(self.lt.torrent_flags.auto_managed)
-        handle.resume()
         self._request_resume(tid)
         return {'message': 'Torrent resumed.'}
 
@@ -649,6 +653,8 @@ class TorrentEngine:
             wanted = int(status.total_wanted) if status else 0
             rate = int(status.download_payload_rate) if status else 0
             result.append({'torrent_id': tid, 'name': status.name if status and status.name else row['name'],
+                           'action': (None if row.get('deletion_pending') or row.get('storage_error') or reason == 'storage_error' else
+                                      'retry' if error else 'resume' if reason else 'pause'),
                            'state': state, # Native progress measures the check operation while verifying files.
                            'progress': min(100, max(0, done / wanted * 100)) if wanted > 0 else 0,
                            'download_payload_rate': rate, 'upload_payload_rate': int(status.upload_payload_rate) if status else 0,
