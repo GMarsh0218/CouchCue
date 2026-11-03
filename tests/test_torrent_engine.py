@@ -52,12 +52,15 @@ class Handle:
     def resume(self):
         self.flags &= ~2
 
+    def clear_error(self):
+        self.error_cleared = True
+
     def save_resume_data(self, flags):
         params = types.SimpleNamespace(total_downloaded=self.down, total_uploaded=self.up)
         self.session.alerts.append(type('save_resume_data_alert', (), {'handle': self, 'params': params})())
 
     def torrent_file(self):
-        return types.SimpleNamespace(files=lambda: types.SimpleNamespace(num_files=lambda: 1, file_path=lambda index: 'example.dat'))
+        return types.SimpleNamespace(info_hashes=lambda: Hashes(), files=lambda: types.SimpleNamespace(num_files=lambda: 1, file_path=lambda index: 'example.dat'))
 
     def force_recheck(self):
         self.calls.append("recheck")
@@ -185,6 +188,33 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(restarted.list_torrents()['items'][0]['pause_reason'], '')
         self.assertTrue(restarted._handles[HASH].flags & 1)
 
+    def test_recovery_actions(self):
+        engine = self.engine()
+        self.add(engine)
+        self.assertEqual(engine.list_torrents()['items'][0]['action'], 'pause')
+        engine.pause(HASH)
+        self.assertEqual(engine.list_torrents()['items'][0]['action'], 'resume')
+        engine._rows[HASH]['error'] = 'failed'
+        self.assertEqual(engine.list_torrents()['items'][0]['action'], 'retry')
+        engine.resume(HASH)
+        self.assertTrue(engine._handles[HASH].error_cleared)
+        self.assertEqual(engine.list_torrents()['items'][0]['action'], 'pause')
+        engine._rows[HASH].update(error='unsafe', storage_error='unsafe', pause_reason='storage_error')
+        self.assertIsNone(engine.list_torrents()['items'][0]['action'])
+        engine.pause(HASH)
+        with self.assertRaises(TorrentError):
+            engine.resume(HASH)
+        self.assertEqual(engine._rows[HASH]['error'], 'unsafe')
+
+    def test_failed_add_offers_retry(self):
+        engine = self.engine()
+        with patch.object(engine.session, 'add_torrent', side_effect=RuntimeError('failed')):
+            with self.assertRaises(TorrentError):
+                self.add(engine)
+        self.assertEqual(engine.list_torrents()['items'][0]['action'], 'retry')
+        engine.resume(HASH)
+        self.assertEqual(engine.list_torrents()['items'][0]['action'], 'pause')
+
     def test_ratio_stops_and_explicit_resume_persists_override(self):
         engine = self.engine()
         self.add(engine)
@@ -221,7 +251,12 @@ class EngineTests(unittest.TestCase):
         handle = engine._handles[HASH]
         engine.remove(HASH, delete_files=True)
         self.assertEqual(engine.session.removed, [(handle, 1)])
-        self.assertEqual(engine.list_torrents()['total'], 0)
+        self.assertEqual(engine.list_torrents()['items'][0]['state'], 'Deleting')
+        self.assertIsNone(engine.list_torrents()['items'][0]['action'])
+        with self.assertRaises(TorrentError):
+            self.add(engine)
+        engine.session.alerts.append(type('torrent_deleted_alert', (), {'handle': handle})())
+        self.wait_for(lambda: engine.list_torrents()['total'] == 0)
 
     def test_readd_uses_kept_location_after_restart(self):
         engine = self.engine()
@@ -239,9 +274,54 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(self.add(restarted)['duplicate'])
         self.assertEqual(restarted._handles[HASH].path, str(destination))
         self.assertEqual(kept.read_bytes(), b'keep me')
+        handle = restarted._handles[HASH]
         restarted.remove(HASH, delete_files=True)
+        restarted.session.alerts.append(type('torrent_deleted_alert', (), {'handle': handle})())
+        self.wait_for(lambda: restarted.list_torrents()['total'] == 0)
         self.add(restarted)
         self.assertIn('.couchcue-staging', restarted._handles[HASH].path)
+
+    def test_native_remove_failure_retains_tracking(self):
+        engine = self.engine()
+        self.add(engine)
+        with patch.object(engine.session, 'remove_torrent', side_effect=RuntimeError('failed')):
+            with self.assertRaises(TorrentError):
+                engine.remove(HASH, delete_files=True)
+        self.assertIn(HASH, engine._handles)
+        self.assertFalse(engine._rows[HASH]['deletion_pending'])
+        self.assertTrue(self.add(engine)['duplicate'])
+
+    def test_delete_failure_and_interrupted_delete_survive_restart(self):
+        engine = self.engine()
+        self.add(engine)
+        handle = engine._handles[HASH]
+        engine.remove(HASH, delete_files=True)
+        engine.session.alerts.append(type('torrent_delete_failed_alert', (), {'handle': handle})())
+        self.wait_for(lambda: 'failed' in engine.list_torrents()['items'][0]['error'])
+        engine.close()
+        restarted = self.engine()
+        self.assertIn('failed', restarted.list_torrents()['items'][0]['error'])
+        restarted.remove(HASH, delete_files=True)
+        restarted.close()
+        recovered = self.engine()
+        item = recovered.list_torrents()['items'][0]
+        self.assertIn('interrupted', item['error'])
+        self.assertEqual(item['pause_reason'], 'manual')
+
+    def test_delete_failure_can_be_retried_without_resuming_transfers(self):
+        engine = self.engine()
+        self.add(engine)
+        handle = engine._handles[HASH]
+        engine.remove(HASH, delete_files=True)
+        engine.session.alerts.append(type('torrent_delete_failed_alert', (), {'handle': handle})())
+        self.wait_for(lambda: bool(engine._rows[HASH].get('deletion_failed')))
+        self.assertNotIn(HASH, engine._handles)
+        engine.remove(HASH, delete_files=True)
+        self.assertTrue(engine._rows[HASH]['deletion_pending'])
+        replacement = engine._deleting[HASH]
+        self.assertTrue(replacement.flags & 2)
+        engine.session.alerts.append(type('torrent_deleted_alert', (), {'handle': replacement})())
+        self.wait_for(lambda: engine.list_torrents()['total'] == 0)
 
     def test_conflicting_move_is_rejected_without_overwriting(self):
         engine = self.engine()
