@@ -35,6 +35,7 @@ class TorrentEngine:
         self._closing = False
         self._started = threading.Event()
         self._handles = {}
+        self._deleting = {}
         self._rows = {}
         self._pending = set()
         self._observed = {}
@@ -129,6 +130,12 @@ class TorrentEngine:
             for tid, record, blob in self.db.execute('SELECT id,record,resume FROM torrents').fetchall():
                 row = json.loads(record)
                 self._rows[tid] = row
+                if row.get('deletion_pending'):
+                    row['deletion_pending'] = False
+                    row['deletion_failed'] = True
+                    row['pause_reason'] = 'manual'
+                    row['error'] = 'Deletion was interrupted. Files may remain; review them and retry removal.'
+                    self._save(tid)
                 try:
                     self._restore(tid, row, blob)
                 except Exception as exc:
@@ -340,6 +347,8 @@ class TorrentEngine:
         for existing_id, existing in self._rows.items():
             existing_hashes = existing.get('hashes', {})
             if existing_id in hashes.values() or any(existing_hashes.get(k) == v for k, v in hashes.items()):
+                if existing.get('deletion_pending'):
+                    raise TorrentError('Deletion is still pending. Wait for it to finish before adding this torrent.')
                 if existing_id not in self._handles:
                     raise TorrentError(existing.get('error') or 'Torrent recovery failed. Resume it to retry.')
                 existing.setdefault('hashes', {}).update(hashes)
@@ -379,6 +388,8 @@ class TorrentEngine:
 
     def _cmd_pause(self, tid):
         row, handle = self._get(tid)
+        if row.get('deletion_pending'):
+            raise TorrentError('Deletion is still pending.')
         if row.get('storage_error') or row.get('pause_reason') == 'storage_error':
             return {'message': 'Torrent remains paused until storage is recovered.'}
         row['pause_reason'] = 'manual'
@@ -390,6 +401,8 @@ class TorrentEngine:
 
     def _cmd_resume(self, tid):
         row, handle = self._get(tid)
+        if row.get('deletion_pending'):
+            raise TorrentError('Deletion is still pending.')
         if row.get('storage_error') or row.get('pause_reason') == 'storage_error':
             raise TorrentError(row.get('storage_error') or row['error'])
         if not handle:
@@ -411,30 +424,50 @@ class TorrentEngine:
         row, handle = self._get(tid)
         if row.get('moving_to'):
             raise TorrentError('Wait for the file move to finish before removing this torrent.')
+        if row.get('deletion_pending'):
+            raise TorrentError('Deletion is still pending.')
+        if delete_files and not handle and row.get('deletion_failed'):
+            saved = self.db.execute('SELECT resume FROM torrents WHERE id=?', (tid,)).fetchone()
+            self._restore(tid, row, saved[0] if saved else None)
+            handle = self._handles[tid]
         if delete_files and not handle:
             raise TorrentError('Resume this torrent before removing its data.')
-        # Delete before removing the native handle. Late alerts must never recreate this row.
+        if delete_files:
+            # Persist intent first; after a crash the outcome is unknown, never retry automatically.
+            row['deletion_pending'] = True
+            row['deletion_failed'] = False
+            row['error'] = ''
+            self._save(tid)
+            try:
+                self.session.remove_torrent(handle, self.lt.options_t.delete_files)
+            except Exception:
+                row['deletion_pending'] = False
+                self._save(tid)
+                raise
+            self._deleting[tid] = handle
+            self._handles.pop(tid, None)
+            self._pending.discard(tid)
+            return {'message': 'Deletion requested. Waiting for confirmation.'}
+        if handle:
+            self.session.remove_torrent(handle)
+        self._forget(tid, keep_files=True)
+        return {'message': 'Torrent removed. Downloaded files were kept.'}
+
+    def _forget(self, tid, keep_files=False):
+        row = self._rows[tid]
         for value in row.get('hashes', {}).values():
-            if delete_files:
-                self.db.execute('DELETE FROM kept_torrent_paths WHERE hash=?', (value,))
+            if keep_files:
+                self.db.execute('INSERT OR REPLACE INTO kept_torrent_paths(hash,path) VALUES (?,?)', (value, row['path']))
             else:
-                self.db.execute('INSERT OR REPLACE INTO kept_torrent_paths(hash,path) VALUES (?,?)',
-                                (value, row['path']))
+                self.db.execute('DELETE FROM kept_torrent_paths WHERE hash=?', (value,))
         self.db.execute('DELETE FROM torrents WHERE id=?', (tid,))
         self.db.commit()
         del self._rows[tid]
         self._handles.pop(tid, None)
+        self._deleting.pop(tid, None)
         self._pending.discard(tid)
         self._observed.pop(tid, None)
         self._bases.pop(tid, None)
-        if handle:
-            if delete_files:
-                self.session.remove_torrent(handle, self.lt.options_t.delete_files)
-            else:
-                self.session.remove_torrent(handle)
-        if delete_files:
-            return {'message': 'Torrent removed. Deletion of downloaded files requested.'}
-        return {'message': 'Torrent removed. Downloaded files were kept.'}
 
     def _cmd_settings(self, settings):
         native = self._session_settings(settings)
@@ -550,10 +583,30 @@ class TorrentEngine:
         for alert in self.session.pop_alerts():
             handle = getattr(alert, 'handle', None)
             tid = next((key for key, value in self._handles.items() if value == handle), None)
+            name = type(alert).__name__
+            if name in ('torrent_deleted_alert', 'torrent_delete_failed_alert'):
+                tid = next((key for key, value in self._deleting.items() if value == handle), None)
+                if tid is None:
+                    try:
+                        hashes = self._hashes(alert.info_hashes)
+                        tid = next((key for key in self._deleting if any(v in self._rows[key].get('hashes', {}).values() for v in hashes.values())), None)
+                    except Exception:
+                        pass
+                if tid is not None:
+                    if name == 'torrent_deleted_alert':
+                        self._forget(tid)
+                    else:
+                        row = self._rows[tid]
+                        self._deleting.pop(tid, None)
+                        row['deletion_pending'] = False
+                        row['deletion_failed'] = True
+                        row['pause_reason'] = 'manual'
+                        row['error'] = 'File deletion failed. Files may remain; resume to recover or retry removal.'
+                        self._save(tid)
+                continue
             if tid is None:
                 continue
             row = self._rows[tid]
-            name = type(alert).__name__
             if name == 'save_resume_data_alert':
                 self._pending.discard(tid)
                 self._save(tid, bytes(self.lt.write_resume_data_buf(alert.params)))
@@ -591,7 +644,7 @@ class TorrentEngine:
             error = row.get('error', '')
             complete = bool(status and status.is_finished)
             paused = bool(status and status.flags & self.lt.torrent_flags.paused)
-            state = 'Error' if error else ('Paused' if reason else ('Queued' if paused else ('Seeding' if complete else 'Downloading')))
+            state = 'Deleting' if row.get('deletion_pending') else 'Error' if error else ('Paused' if reason else ('Queued' if paused else ('Seeding' if complete else 'Downloading')))
             if status and not error and not reason and not paused and not complete and not status.has_metadata:
                 state = 'Paused' if reason else 'Downloading metadata'
             if status and not error and not reason and not paused and str(getattr(status, 'state', '')) in ('checking_files', 'checking_resume_data'):
@@ -600,7 +653,7 @@ class TorrentEngine:
             wanted = int(status.total_wanted) if status else 0
             rate = int(status.download_payload_rate) if status else 0
             result.append({'torrent_id': tid, 'name': status.name if status and status.name else row['name'],
-                           'action': (None if row.get('storage_error') or reason == 'storage_error' else
+                           'action': (None if row.get('deletion_pending') or row.get('storage_error') or reason == 'storage_error' else
                                       'retry' if error else 'resume' if reason else 'pause'),
                            'state': state, # Native progress measures the check operation while verifying files.
                            'progress': min(100, max(0, done / wanted * 100)) if wanted > 0 else 0,
@@ -608,7 +661,7 @@ class TorrentEngine:
                            'eta': int((wanted - done) / rate) if rate else None,
                            'total_wanted': wanted, 'total_done': done,
                            'num_peers': int(status.num_peers) if status else 0, 'num_seeds': int(status.num_seeds) if status else 0,
-                           'is_finished': complete, 'moving': bool(row.get('moving_to')), 'moving_to': row.get('moving_to', ''),
+                           'is_finished': complete, 'deletion_pending': bool(row.get('deletion_pending')), 'moving': bool(row.get('moving_to')), 'moving_to': row.get('moving_to', ''),
                            'download_location': row['path'], 'move_completed': True, 'move_completed_path': row['destination'],
                            'pause_reason': reason, 'error': error, 'ratio': row['uploaded'] / max(row['downloaded'], wanted, 1),
                            'total_payload_download': row['downloaded'], 'total_payload_upload': row['uploaded'], 'kind': row['kind']})
