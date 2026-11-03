@@ -50,7 +50,7 @@ OPTIONS_LOCK = threading.Lock()
 # Allow validated Unicode fields even when JSON uses surrogate-pair escapes.
 POST_BODY_LIMITS = {'/api/selections': 4096, '/api/inbox/remove': 4096, '/api/downloads': 48 * 1024,
                     '/api/options': 96 * 1024, '/api/downloads/move': 32 * 1024,
-                    '/api/downloads/remove': 4096, '/api/downloads/pause': 4096,
+                    '/api/downloads/recover-storage': 4096, '/api/downloads/remove': 4096, '/api/downloads/pause': 4096,
                     '/api/downloads/resume': 4096, '/api/integrations': 16 * 1024,
                     '/api/integrations/test': 4096}
 
@@ -647,6 +647,13 @@ class Handler(BaseHTTPRequestHandler):
                 engine = require_engine()
                 action = engine.pause if path.endswith('/pause') else engine.resume
                 return self.json_response(200, action(torrent_id))
+            if path == '/api/downloads/recover-storage':
+                if not self.require_local_folders():
+                    return
+                torrent_id = payload.get('torrentId')
+                if set(payload) != {'torrentId', 'choice'} or not isinstance(torrent_id, str) or not re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', torrent_id) or payload.get('choice') not in ('source', 'destination'):
+                    raise ValueError('Select a valid torrent and recovery location.')
+                return self.json_response(200, require_engine().recover_storage(torrent_id, payload['choice']))
             if path == '/api/downloads/remove':
                 torrent_id = payload.get('torrentId')
                 if not isinstance(torrent_id, str) or not re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', torrent_id):

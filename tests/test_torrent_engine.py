@@ -60,7 +60,10 @@ class Handle:
         self.session.alerts.append(type('save_resume_data_alert', (), {'handle': self, 'params': params})())
 
     def torrent_file(self):
-        return types.SimpleNamespace(files=lambda: types.SimpleNamespace(num_files=lambda: 1, file_path=lambda index: 'example.dat'))
+        return types.SimpleNamespace(info_hashes=lambda: Hashes(), files=lambda: types.SimpleNamespace(num_files=lambda: 1, file_path=lambda index: 'example.dat'))
+
+    def force_recheck(self):
+        self.calls.append("recheck")
 
     def move_storage(self, destination, flags):
         self.path = destination
@@ -406,6 +409,20 @@ class EngineTests(unittest.TestCase):
         restarted.pause(HASH)
         with self.assertRaises(TorrentError):
             restarted.resume(HASH)
+        source, target = row['recovery_paths']
+        with self.assertRaises(TorrentError):
+            restarted.recover_storage(HASH, 'invalid')
+        with self.assertRaises(TorrentError):
+            restarted.recover_storage(HASH, 'source')
+        Path(source).mkdir(parents=True, exist_ok=True)
+        (Path(source) / 'example.dat').write_bytes(b'partial')
+        restarted.recover_storage(HASH, 'source')
+        self.assertEqual(restarted.list_torrents()['items'][0]['download_location'], source)
+        self.assertTrue(restarted._rows[HASH]['recovery_recheck'])
+        restarted.close()
+        again = self.engine()
+        self.assertEqual(again.list_torrents()['items'][0]['pause_reason'], 'manual')
+        self.assertTrue((Path(source) / 'example.dat').exists())
 
     def test_no_completion_destination_keeps_staging(self):
         self.settings.pop('moviesFolder')
@@ -416,6 +433,62 @@ class EngineTests(unittest.TestCase):
         row = engine.list_torrents()['items'][0]
         self.assertEqual(row['download_location'], row['move_completed_path'])
         self.assertFalse(row['moving'])
+
+    def test_storage_recovery_native_remove_failure_keeps_original_record(self):
+        engine = self.engine()
+        self.add(engine)
+        handle = engine._handles[HASH]
+        source = engine._rows[HASH]['path']
+        destination = self.root / 'recovery'
+        destination.mkdir()
+        (destination / 'example.dat').write_bytes(b'kept')
+        engine._rows[HASH].update(error='interrupted', storage_error='interrupted',
+                                  pause_reason='storage_error', recovery_paths=[source, str(destination)])
+        with patch.object(engine.session, 'remove_torrent', side_effect=RuntimeError('native failure')):
+            with self.assertRaises(TorrentError):
+                engine.recover_storage(HASH, 'destination')
+        row = engine._rows[HASH]
+        self.assertEqual(row['path'], source)
+        self.assertEqual(handle.path, source)
+        self.assertEqual(row['recovery_paths'], [source, str(destination)])
+        self.assertEqual(row['storage_error'], 'interrupted')
+
+    def test_storage_recovery_clears_recheck_only_after_new_resume_data(self):
+        engine = self.engine()
+        self.add(engine)
+        source = engine._rows[HASH]['path']
+        destination = self.root / 'recovery'
+        destination.mkdir()
+        (destination / 'example.dat').write_bytes(b'kept')
+        engine._rows[HASH].update(error='interrupted', storage_error='interrupted',
+                                  pause_reason='storage_error', recovery_paths=[source, str(destination)])
+        engine.recover_storage(HASH, 'destination')
+        self.assertTrue(engine._rows[HASH]['recovery_recheck'])
+        handle = engine._handles[HASH]
+        engine.session.alerts.append(type('torrent_checked_alert', (), {'handle': handle})())
+        self.wait_for(lambda: not engine._rows[HASH].get('recovery_recheck'))
+        with closing(sqlite3.connect(self.root / 'data' / 'torrents.sqlite3')) as db:
+            record, resume = db.execute('SELECT record,resume FROM torrents WHERE id=?', (HASH,)).fetchone()
+        self.assertFalse(json.loads(record).get('recovery_recheck'))
+        self.assertTrue(resume)
+
+    def test_storage_recovery_retries_after_replacement_add_fails(self):
+        engine = self.engine()
+        self.add(engine)
+        source = engine._rows[HASH]['path']
+        destination = self.root / 'recovery'
+        destination.mkdir()
+        (destination / 'example.dat').write_bytes(b'kept')
+        engine._rows[HASH].update(error='interrupted', storage_error='interrupted',
+                                  pause_reason='storage_error', recovery_paths=[source, str(destination)])
+        with patch.object(engine.session, 'add_torrent', side_effect=RuntimeError('native failure')):
+            with self.assertRaises(TorrentError):
+                engine.recover_storage(HASH, 'destination')
+        self.assertEqual(engine._rows[HASH]['path'], source)
+        self.assertEqual(engine._rows[HASH]['storage_error'], 'interrupted')
+        self.assertNotIn(HASH, engine._handles)
+        engine.recover_storage(HASH, 'destination')
+        self.assertEqual(engine._rows[HASH]['path'], str(destination))
 
     def test_failed_native_add_is_not_acknowledged_as_duplicate(self):
         engine = self.engine()

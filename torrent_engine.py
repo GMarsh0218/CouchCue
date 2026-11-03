@@ -38,6 +38,11 @@ class TorrentEngine:
         self._deleting = {}
         self._rows = {}
         self._pending = set()
+        self._recheck_completed = set()
+        self._recheck_checkpoint = set()
+        self._metadata_dirty = set()
+        self._metadata_checkpoint = set()
+        self._recovery_fetches = {}
         self._observed = {}
         self._bases = {}
 
@@ -69,6 +74,9 @@ class TorrentEngine:
 
     def relocate(self, torrent_id, destination):
         return self._call('relocate', torrent_id.lower(), destination)
+
+    def recover_storage(self, torrent_id, choice):
+        return self._call('recover_storage', torrent_id.lower(), choice)
 
     def remove(self, torrent_id, delete_files=False):
         return self._call('remove', torrent_id.lower(), delete_files)
@@ -158,6 +166,7 @@ class TorrentEngine:
                     except Exception as exc:
                         future.set_exception(exc if isinstance(exc, TorrentError) else TorrentError(_safe_error(exc)))
                 self._alerts()
+                self._recovery_metadata_alerts()
                 self._policy()
                 if time.monotonic() - checkpoint >= 30:
                     self._checkpoint()
@@ -175,6 +184,8 @@ class TorrentEngine:
             with self._guard:
                 self.ready = False
             self._started.set()
+            for tid in list(self._recovery_fetches):
+                self._stop_recovery_metadata(tid)
             if hasattr(self, 'session'):
                 # Destroy native handles/session while this thread still owns the directory lock.
                 self._handles.clear()
@@ -237,7 +248,7 @@ class TorrentEngine:
         except Exception as exc:
             raise TorrentError('Invalid torrent source.') from exc
 
-    def _restore(self, tid, row, blob):
+    def _restore(self, tid, row, blob, metadata_info=None):
         source = self.db.execute('SELECT source FROM torrents WHERE id=?', (tid,)).fetchone()[0]
         original, hashes = self._source_params(row.get('magnet'), source)
         if tid not in hashes.values():
@@ -285,7 +296,14 @@ class TorrentEngine:
         if params is None:
             blob = None
             params = original
+            if metadata_info is not None:
+                metadata_hashes = self._hashes(metadata_info.info_hashes())
+                if not all(metadata_hashes.get(k) == v for k, v in hashes.items()):
+                    raise TorrentError('Torrent metadata identity does not match its source.')
+                params.ti = metadata_info
         recheck = False
+        if row.get('storage_error') and not row.get('recovery_paths') and row.get('destination'):
+            row['recovery_paths'] = [row['path'], row['destination']]
         if row.get('moving_to'):
             destination = row['moving_to']
             metadata = getattr(params, 'ti', None)
@@ -304,6 +322,7 @@ class TorrentEngine:
                 row['error'] = 'Interrupted move left files in both ' + row['path'] + ' and ' + destination + '. Keep both folders and resolve the move before resuming.'
                 row['pause_reason'] = 'storage_error'
                 row['storage_error'] = row['error']
+                row['recovery_paths'] = [row['path'], destination]
             row['moving_to'] = ''
         params.save_path = row['path']
         params.flags |= self.lt.torrent_flags.auto_managed
@@ -319,7 +338,7 @@ class TorrentEngine:
         self._handles[tid] = handle
         if row.get('pause_reason'):
             self._stop(handle)
-        if recheck or (blob is None and source is not None):
+        if recheck or row.get('recovery_recheck') or (blob is None and source is not None):
             handle.force_recheck()
         self._save(tid)
 
@@ -386,6 +405,110 @@ class TorrentEngine:
         handle.unset_flags(self.lt.torrent_flags.auto_managed)
         handle.pause()
 
+    def _cmd_recover_storage(self, tid, choice):
+        row, handle = self._get(tid)
+        if row.get('deletion_pending'):
+            raise TorrentError('Deletion is still pending.')
+        paths = row.get('recovery_paths')
+        if not row.get('storage_error') or not paths or choice not in ('source', 'destination'):
+            raise TorrentError('No interrupted move is available for that choice.')
+        saved = self.db.execute('SELECT resume FROM torrents WHERE id=?', (tid,)).fetchone()
+        blob = saved[0] if saved else None
+        if not handle:
+            self._restore(tid, row, blob)
+            handle = self._handles[tid]
+        selected = paths[0 if choice == 'source' else 1]
+        if not Path(selected).is_dir() or not handle:
+            raise TorrentError('The selected folder or torrent is unavailable.')
+        if handle.torrent_file() is None:
+            if tid not in self._recovery_fetches:
+                self._start_recovery_metadata(tid, row)
+            return {'message': 'Fetching torrent metadata without downloading files. When it is ready, choose the folder again.'}
+        files = handle.torrent_file().files()
+        metadata_info = handle.torrent_file()
+        names = [Path(files.file_path(i)) for i in range(files.num_files())]
+        if not names or any(n.is_absolute() or '..' in n.parts for n in names) or not any((Path(selected) / n).is_file() for n in names):
+            raise TorrentError('The selected folder does not contain torrent files.')
+        # Keep the original, paused recovery record durable until the replacement
+        # handle has been created. A crash at any point preserves both choices.
+        self.session.remove_torrent(handle)
+        self._handles.pop(tid, None)
+        self._pending.discard(tid)
+        self._recheck_completed.discard(tid)
+        self._recheck_checkpoint.discard(tid)
+        self._metadata_checkpoint.discard(tid)
+        candidate = {**row, 'path': selected, 'destination': selected, 'pause_reason': 'manual',
+                     'error': '', 'storage_error': '', 'recovery_paths': [], 'recovery_recheck': True}
+        self._rows[tid] = candidate
+        try:
+            # Resume data describes the old location and can suppress a full
+            # check of the newly selected path. Start from the durable source.
+            self._restore(tid, candidate, None, metadata_info=metadata_info)
+        except Exception:
+            replacement = self._handles.pop(tid, None)
+            if replacement:
+                try:
+                    self.session.remove_torrent(replacement)
+                except Exception:
+                    pass
+            self._rows[tid] = row
+            self._save(tid)
+            raise
+        return {'message': 'Folder selected. Files will be rechecked; resume when ready.'}
+
+    def _start_recovery_metadata(self, tid, row):
+        if not row.get('magnet'):
+            raise TorrentError('Torrent metadata is unavailable. Check the original torrent source.')
+        params, _ = self._source_params(row['magnet'], None)
+        # A separate session and scratch directory keep metadata-only traffic
+        # away from both folders involved in the interrupted move.
+        scratch = self.data_dir / 'recovery-metadata' / tid
+        scratch.mkdir(parents=True, exist_ok=True)
+        params.save_path = str(scratch)
+        params.flags |= self.lt.torrent_flags.upload_mode
+        params.flags &= ~(self.lt.torrent_flags.paused | self.lt.torrent_flags.auto_managed)
+        settings = self._session_settings(self.settings)
+        settings.update(listen_interfaces='0.0.0.0:0', enable_lsd=False, enable_upnp=False, enable_natpmp=False)
+        session = self.lt.session(settings)
+        handle = session.add_torrent(params)
+        row['metadata_error'] = ''
+        self._save(tid)
+        self._recovery_fetches[tid] = (session, handle, time.monotonic() + 90)
+
+    def _stop_recovery_metadata(self, tid):
+        fetch = self._recovery_fetches.pop(tid, None)
+        if fetch:
+            session, handle, _ = fetch
+            try:
+                session.remove_torrent(handle)
+                session.pause()
+            except Exception:
+                pass
+
+    def _recovery_metadata_alerts(self):
+        for tid, (session, handle, deadline) in list(self._recovery_fetches.items()):
+            try:
+                session.pop_alerts()
+                info = handle.torrent_file()
+                if info is not None:
+                    target = self._handles[tid]
+                    # Zero priorities prevent even empty files from being created
+                    # in the original location while metadata is attached.
+                    target.prioritize_files([0] * info.files().num_files())
+                    target.set_metadata(info.metadata())
+                    self._metadata_dirty.add(tid)
+                    self._request_resume(tid)
+                    self._stop_recovery_metadata(tid)
+                elif time.monotonic() >= deadline:
+                    self._rows[tid]['metadata_error'] = 'Could not fetch torrent metadata. Check tracker or peer availability, then try again.'
+                    self._save(tid)
+                    self._stop_recovery_metadata(tid)
+            except Exception:
+                if tid in self._rows:
+                    self._rows[tid]['metadata_error'] = 'Could not fetch torrent metadata. Check tracker or peer availability, then try again.'
+                    self._save(tid)
+                self._stop_recovery_metadata(tid)
+
     def _cmd_pause(self, tid):
         row, handle = self._get(tid)
         if row.get('deletion_pending'):
@@ -422,6 +545,7 @@ class TorrentEngine:
 
     def _cmd_remove(self, tid, delete_files=False):
         row, handle = self._get(tid)
+        self._stop_recovery_metadata(tid)
         if row.get('moving_to'):
             raise TorrentError('Wait for the file move to finish before removing this torrent.')
         if row.get('deletion_pending'):
@@ -466,6 +590,10 @@ class TorrentEngine:
         self._handles.pop(tid, None)
         self._deleting.pop(tid, None)
         self._pending.discard(tid)
+        self._recheck_completed.discard(tid)
+        self._recheck_checkpoint.discard(tid)
+        self._metadata_dirty.discard(tid)
+        self._metadata_checkpoint.discard(tid)
         self._observed.pop(tid, None)
         self._bases.pop(tid, None)
 
@@ -489,6 +617,8 @@ class TorrentEngine:
         if not isinstance(destination, str) or not destination.strip() or not Path(destination).is_absolute():
             raise TorrentError('Choose an absolute destination folder.')
         destination = str(Path(destination).expanduser().resolve())
+        if row.get('storage_error'):
+            raise TorrentError(row['storage_error'])
         if row.get('moving_to'):
             raise TorrentError('A move is already in progress.')
         if not handle:
@@ -566,10 +696,16 @@ class TorrentEngine:
     def _request_resume(self, tid):
         if tid in self._handles and tid not in self._pending:
             self._pending.add(tid)
+            if tid in self._recheck_completed:
+                self._recheck_checkpoint.add(tid)
+            if tid in self._metadata_dirty:
+                self._metadata_checkpoint.add(tid)
             try:
                 self._handles[tid].save_resume_data(self.lt.save_resume_flags_t.save_info_dict)
             except Exception:
                 self._pending.discard(tid)
+                self._recheck_checkpoint.discard(tid)
+                self._metadata_checkpoint.discard(tid)
 
     def _checkpoint(self, request_resume=True):
         for tid in list(self._rows):
@@ -609,9 +745,24 @@ class TorrentEngine:
             row = self._rows[tid]
             if name == 'save_resume_data_alert':
                 self._pending.discard(tid)
+                if tid in self._recheck_checkpoint:
+                    self._recheck_checkpoint.discard(tid)
+                    self._recheck_completed.discard(tid)
+                    row.pop('recovery_recheck', None)
+                if tid in self._metadata_checkpoint:
+                    self._metadata_checkpoint.discard(tid)
+                    self._metadata_dirty.discard(tid)
                 self._save(tid, bytes(self.lt.write_resume_data_buf(alert.params)))
+                if tid in self._recheck_completed or tid in self._metadata_dirty:
+                    self._request_resume(tid)
             elif name == 'save_resume_data_failed_alert':
                 self._pending.discard(tid)
+                self._recheck_checkpoint.discard(tid)
+                self._metadata_checkpoint.discard(tid)
+            elif name == 'torrent_checked_alert' and row.get('recovery_recheck'):
+                # Clear the flag only alongside resume data captured after the check.
+                self._recheck_completed.add(tid)
+                self._request_resume(tid)
             elif name == 'storage_moved_alert':
                 row['path'] = str(alert.storage_path())
                 row['moving_to'] = ''
@@ -663,6 +814,8 @@ class TorrentEngine:
                            'num_peers': int(status.num_peers) if status else 0, 'num_seeds': int(status.num_seeds) if status else 0,
                            'is_finished': complete, 'deletion_pending': bool(row.get('deletion_pending')), 'moving': bool(row.get('moving_to')), 'moving_to': row.get('moving_to', ''),
                            'download_location': row['path'], 'move_completed': True, 'move_completed_path': row['destination'],
-                           'pause_reason': reason, 'error': error, 'ratio': row['uploaded'] / max(row['downloaded'], wanted, 1),
+                           'pause_reason': reason, 'error': error, 'recovery_paths': row.get('recovery_paths', []),
+                           'recovery_metadata_fetching': tid in self._recovery_fetches, 'recovery_metadata_error': row.get('metadata_error', ''),
+                           'ratio': row['uploaded'] / max(row['downloaded'], wanted, 1),
                            'total_payload_download': row['downloaded'], 'total_payload_upload': row['uploaded'], 'kind': row['kind']})
         return {'items': result, 'total': len(self._rows), 'limit': limit, 'offset': offset}

@@ -5,6 +5,7 @@ import tempfile
 import subprocess
 import sys
 import json
+import hashlib
 import os
 import sqlite3
 import time
@@ -44,9 +45,131 @@ class LocalEngine(TorrentEngine):
     def _cmd_connect(self, tid, endpoint):
         self._handles[tid].connect_peer(endpoint)
 
+    def _cmd_interrupted_move(self, tid, destination):
+        row = self._rows[tid]
+        self._stop(self._handles[tid])
+        row.update(storage_error='interrupted', error='interrupted', pause_reason='storage_error',
+                   recovery_paths=[row['path'], destination])
+        self._save(tid)
+
+    def _cmd_connect_recovery(self, tid, endpoint):
+        self._recovery_fetches[tid][1].connect_peer(endpoint)
+
+    def _cmd_expire_recovery(self, tid):
+        session, handle, _ = self._recovery_fetches[tid]
+        self._recovery_fetches[tid] = (session, handle, 0)
+
 
 @unittest.skipUnless(lt, 'native libtorrent runtime is not installed')
 class NativeTransferTests(unittest.TestCase):
+    def test_magnet_move_recovery_fetches_metadata_without_touching_user_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            seed_dir, destination = root / 'seed', root / 'recovered'
+            seed_dir.mkdir()
+            destination.mkdir()
+            payload = b'recovered magnet data' * 100
+            (seed_dir / 'fixture.bin').write_bytes(payload)
+            (destination / 'fixture.bin').write_bytes(payload)
+            files = lt.file_storage()
+            files.add_file('fixture.bin', len(payload))
+            creator = lt.create_torrent(files, 16384, flags=lt.create_torrent.v1_only)
+            lt.set_piece_hashes(creator, str(seed_dir))
+            info = lt.torrent_info(creator.generate())
+            seed = lt.session(ISOLATED)
+            params = lt.add_torrent_params()
+            params.ti, params.save_path = info, str(seed_dir)
+            params.flags &= ~(lt.torrent_flags.paused | lt.torrent_flags.auto_managed)
+            seed_handle = seed.add_torrent(params)
+            engine = LocalEngine(root / 'data', {'downloadFolder': str(root / 'downloads')}).start()
+            try:
+                deadline = time.monotonic() + 15
+                while not seed_handle.status().is_seeding or not seed.listen_port():
+                    if time.monotonic() > deadline:
+                        self.fail('local seed did not start')
+                    time.sleep(.05)
+                tid = engine.add({'magnetUri': lt.make_magnet_uri(info)}, 'movie')['torrentId']
+                engine._call('interrupted_move', tid, str(destination))
+                source = Path(engine._rows[tid]['path'])
+                (source / 'sentinel.txt').write_bytes(b'unchanged')
+                result = engine.recover_storage(tid, 'destination')
+                self.assertIn('Fetching', result['message'])
+                engine._call('expire_recovery', tid)
+                deadline = time.monotonic() + 5
+                while engine.list_torrents()['items'][0]['recovery_metadata_fetching']:
+                    if time.monotonic() > deadline:
+                        self.fail('metadata timeout did not finish')
+                    time.sleep(.05)
+                self.assertIn('Could not fetch', engine.list_torrents()['items'][0]['recovery_metadata_error'])
+                engine.recover_storage(tid, 'destination')
+                engine._call('connect_recovery', tid, ('127.0.0.1', seed.listen_port()))
+                deadline = time.monotonic() + 15
+                while True:
+                    row = engine.list_torrents()['items'][0]
+                    if not row['recovery_metadata_fetching']:
+                        break
+                    if time.monotonic() > deadline:
+                        self.fail('metadata fetch timed out')
+                    time.sleep(.05)
+                self.assertEqual(row['recovery_metadata_error'], '')
+                self.assertEqual(row['pause_reason'], 'storage_error')
+                self.assertEqual((source / 'sentinel.txt').read_bytes(), b'unchanged')
+                self.assertEqual({p.name for p in source.iterdir()}, {'sentinel.txt'})
+                self.assertEqual((destination / 'fixture.bin').read_bytes(), payload)
+                deadline = time.monotonic() + 5
+                while tid in engine._metadata_dirty:
+                    if time.monotonic() > deadline:
+                        self.fail('fetched metadata was not checkpointed')
+                    time.sleep(.05)
+                engine.close()
+                engine = LocalEngine(root / 'data', {'downloadFolder': str(root / 'downloads')}).start()
+                self.assertIsNotNone(engine._handles[tid].torrent_file())
+                engine.recover_storage(tid, 'destination')
+                engine.resume(tid)
+                deadline = time.monotonic() + 15
+                while not engine.list_torrents()['items'][0]['is_finished']:
+                    if time.monotonic() > deadline:
+                        self.fail('recovered magnet did not verify its files')
+                    time.sleep(.05)
+                self.assertEqual((destination / 'fixture.bin').read_bytes(), payload)
+            finally:
+                engine.close()
+                seed.remove_torrent(seed_handle)
+
+    def test_storage_recovery_checks_selected_path_and_checkpoints(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            destination = root / 'recovered'
+            destination.mkdir()
+            payload = b'recovered contents' * 100
+            (destination / 'fixture.bin').write_bytes(payload)
+            files = lt.file_storage()
+            files.add_file('fixture.bin', len(payload))
+            creator = lt.create_torrent(files, 16384, flags=lt.create_torrent.v1_only)
+            creator.set_hash(0, hashlib.sha1(payload).digest())
+            settings = {'downloadFolder': str(root / 'downloads')}
+            engine = LocalEngine(root / 'data', settings).start()
+            try:
+                tid = engine.add({'torrentBytes': lt.bencode(creator.generate())}, 'movie')['torrentId']
+                engine._call('interrupted_move', tid, str(destination))
+                engine.recover_storage(tid, 'destination')
+                engine.resume(tid)
+                deadline = time.monotonic() + 15
+                while True:
+                    row = engine.list_torrents()['items'][0]
+                    if row['is_finished'] and not engine._rows[tid].get('recovery_recheck'):
+                        break
+                    if time.monotonic() > deadline:
+                        self.fail('recovered files did not verify and checkpoint: ' + repr(row))
+                    time.sleep(.05)
+                self.assertEqual(row['download_location'], str(destination))
+                engine.close()
+                engine = LocalEngine(root / 'data', settings).start()
+                self.assertFalse(engine._rows[tid].get('recovery_recheck'))
+                self.assertEqual((destination / 'fixture.bin').read_bytes(), payload)
+            finally:
+                engine.close()
+
     def test_local_transfer_move_restart_and_keep_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
