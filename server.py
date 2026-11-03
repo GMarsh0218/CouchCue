@@ -252,13 +252,13 @@ def tv_item(s):
             'status': s.get('status')}
 
 
-def movies(query, page, sort):
+def movies(query, page, sort, filters=None):
     config = INTEGRATIONS.config()
     if not config['tmdbReadAccessToken'] and config['effectiveReleaseProvider'] == 'yts':
         return YTSClient().movies(query, page, sort)
     if page > 500:
         return [], False
-    return movie_client().movies(query, page, sort)
+    return movie_client().movies(query, page, sort, filters) if filters else movie_client().movies(query, page, sort)
 
 
 def shows(query, page, sort):
@@ -282,20 +282,66 @@ def shows(query, page, sort):
     return [tv_item(s) for s in data], not query and bool(data)
 
 
-def search(query, kind, page, sort):
+def matches_filters(item, filters):
+    genre = filters.get('genre')
+    aliases = {'sci-fi': 'science fiction', 'science-fiction': 'science fiction'}
+    def genre_key(value):
+        key = value.casefold()
+        return aliases.get(key, key)
+    if genre and not any(isinstance(g, str) and genre_key(g) == genre_key(genre) for g in (item.get('genres') or [])):
+        return False
+    if filters.get('yearFrom') or filters.get('yearTo'):
+        year = str(item.get('year') or '')
+        if not re.fullmatch(r'\d{4}', year):
+            return False
+        if filters.get('yearFrom') and int(year) < filters['yearFrom']:
+            return False
+        if filters.get('yearTo') and int(year) > filters['yearTo']:
+            return False
+    if filters.get('minRating') is not None:
+        rating = item.get('rating')
+        if not isinstance(rating, (int, float)) or isinstance(rating, bool) or not rating or rating < filters['minRating']:
+            return False
+    return True
+
+
+def catalog_filters(args):
+    filters = {}
+    genre = args.get('genre', [''])[0].strip()
+    if genre:
+        if len(genre) > 50 or not re.fullmatch(r"[\w &'-]+", genre):
+            raise ValueError('Invalid genre')
+        filters['genre'] = genre
+    for field in ('yearFrom', 'yearTo'):
+        value = args.get(field, [''])[0]
+        if value:
+            if not re.fullmatch(r'\d{4}', value) or not 1800 <= int(value) <= 2100:
+                raise ValueError('Invalid year')
+            filters[field] = int(value)
+    if filters.get('yearFrom', 1800) > filters.get('yearTo', 2100):
+        raise ValueError('Invalid year range')
+    rating = args.get('minRating', [''])[0]
+    if rating:
+        if not re.fullmatch(r'(?:10(?:\.0)?|[0-9](?:\.[0-9])?)', rating):
+            raise ValueError('Invalid rating')
+        filters['minRating'] = float(rating)
+    return filters
+
+
+def search(query, kind, page, sort, filters=None):
     tasks = []
     results = []
     warnings = []
     has_more = False
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         if kind in ('all', 'movie'):
-            tasks.append(('Movie', pool.submit(movies, query, page, sort)))
+            tasks.append(('Movie', pool.submit(movies, query, page, sort, filters) if filters else pool.submit(movies, query, page, sort)))
         if kind in ('all', 'tv'):
             tasks.append(('TV', pool.submit(shows, query, page, sort)))
         for label, task in tasks:
             try:
                 items, more = task.result()
-                results.append(items)
+                results.append([item for item in items if matches_filters(item, filters)] if filters else items)
                 has_more = has_more or more
             except IntegrationError as error:
                 warnings.append(str(error))
@@ -573,7 +619,7 @@ class Handler(BaseHTTPRequestHandler):
                     page = int(args.get('page', ['1'])[0])
                     if not 1 <= page <= 1000:
                         raise ValueError('Invalid page')
-                    return self.json_response(200, search(args.get('q', [''])[0][:200], kind, page, args.get('sort', ['popular'])[0]))
+                    return self.json_response(200, search(args.get('q', [''])[0][:200], kind, page, args.get('sort', ['popular'])[0], catalog_filters(args)))
                 if parsed.path == '/api/inbox':
                     return self.json_response(200, {'items': inbox_items()})
                 return self.json_response(404, {'error': 'Endpoint not found'})

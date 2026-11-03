@@ -47,3 +47,5 @@ main > .search{margin-top:28px}
 
 .folder-setting > select + input { margin-top: 10px; }
 .footer-github{display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px;flex-shrink:0}.footer-github:hover{color:var(--green)}
+
+.catalog-filters{margin:-12px 0 24px}.catalog-filters>.text-button{margin-left:16px}.catalog-filter-fields{display:flex;flex-wrap:wrap;gap:14px;margin-top:16px}.catalog-filter-fields label{display:flex;flex-direction:column;gap:6px;color:var(--muted);font-size:12px}.catalog-filter-fields select{min-width:140px;padding:9px;border:1px solid var(--line);border-radius:5px;background:white;color:var(--green)}.catalog-filter-note{font-size:12px;line-height:1.6;color:var(--muted);margin:12px 0 0}
