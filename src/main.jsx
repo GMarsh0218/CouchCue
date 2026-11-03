@@ -189,6 +189,10 @@ function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [kind, setKind] = useState('movie');
   const [sort, setSort] = useState('popular');
+  const [filters, setFilters] = useState({ genre: '', yearFrom: '', yearTo: '', minRating: '' });
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filtersActive = Object.values(filters).some(Boolean);
+  const updateFilter = (name, value) => { setFilters(current => ({ ...current, [name]: value })); setPage(1); };
   const [items, setItems] = useState([]);
   const [page, setPage] = useState(1);
   const [more, setMore] = useState(false);
@@ -258,13 +262,13 @@ function App() {
     if (!code || !computer || ['torrents', 'options'].includes(view)) return;
     const controller = new AbortController();
     setLoading(true); setError(''); setMore(false); setPageComplete(false);
-    const catalogKey = JSON.stringify([code, view, searchQuery, kind, sort]);
+    const catalogKey = JSON.stringify([code, view, searchQuery, kind, sort, filters]);
     if (catalogPages.current.key !== catalogKey || (page === 1 && catalogPages.current.page > 1)) {
       catalogPages.current = { key: catalogKey, pages: new Map() };
       setItems([]); setWarnings([]);
     }
     catalogPages.current.page = page;
-    const url = view === 'inbox' ? '/inbox' : `/search?${new URLSearchParams({ q: searchQuery, kind, sort, page })}`;
+    const url = view === 'inbox' ? '/inbox' : `/search?${new URLSearchParams({ q: searchQuery, kind, sort, page, ...filters })}`;
     api(url, { signal: controller.signal }).then(data => {
       if (controller.signal.aborted) return;
       if (view === 'inbox') setInbox(data.items);
@@ -284,7 +288,7 @@ function App() {
       }
     }).catch(err => { if (!controller.signal.aborted && err.name !== 'AbortError') setError(err.message); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [code, computer, view, searchQuery, kind, sort, page, refresh]);
+  }, [code, computer, view, searchQuery, kind, sort, page, refresh, filters]);
 
   useEffect(() => {
     if (selected?.kind !== 'tv') return;
@@ -356,7 +360,18 @@ function App() {
       {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage api={api} canManageFolders={canManageFolders}/> : view === 'torrents' ? <DownloadsPage api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
       {view === 'discover' ? <>
         <form className="search" onSubmit={e => { e.preventDefault(); setSearchQuery(query.trim()); setPage(1); setRefresh(r => r + 1); }}><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="Search movies and TV shows…" aria-label="Search movies and TV shows" maxLength={200}/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); setSearchQuery(''); setPage(1); }}><Icon name="close" size={17}/></button>}<button className="search-submit" aria-label="Search">Search<Icon name="arrow" size={18}/></button></form>
-        <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => { setKind(value); setPage(1); }}>{label}</button>)}</div><label className="sort"><span>Sort by</span><select aria-label="Sort results" aria-describedby={sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) ? 'catalog-sort-scope' : undefined} value={sort} onChange={e => { setSort(e.target.value); setPage(1); }}><option value="popular">Catalog order</option><option value="rating">{kind === 'movie' && !searchQuery ? 'Top rated' : 'Rating (loaded)'}</option><option value="newest">{kind === 'movie' && !searchQuery ? 'Newest release' : 'Year (loaded)'}</option></select></label></div>
+        <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => { setKind(value); setFilters(current => ({ ...current, genre: '' })); setPage(1); }}>{label}</button>)}</div><label className="sort"><span>Sort by</span><select aria-label="Sort results" aria-describedby={sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) ? 'catalog-sort-scope' : undefined} value={sort} onChange={e => { setSort(e.target.value); setPage(1); }}><option value="popular">Catalog order</option><option value="rating">{kind === 'movie' && !searchQuery ? 'Top rated' : 'Rating (loaded)'}</option><option value="newest">{kind === 'movie' && !searchQuery ? 'Newest release' : 'Year (loaded)'}</option></select></label></div>
+        <div className="catalog-filters">
+          <button type="button" className="secondary" aria-expanded={filtersOpen} aria-controls="catalog-filter-fields" onClick={() => setFiltersOpen(open => !open)}>Filters{filtersActive ? ' ? Active' : ''}</button>
+          {filtersActive && <button type="button" className="text-button" onClick={() => { setFilters({ genre: '', yearFrom: '', yearTo: '', minRating: '' }); setPage(1); }}>Clear filters</button>}
+          {filtersOpen && <div id="catalog-filter-fields" className="catalog-filter-fields">
+            <label>Genre<select value={filters.genre} onChange={e => updateFilter('genre', e.target.value)}><option value="">All genres</option>{(kind === 'movie' ? ['Action', 'Adventure', 'Animation', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family', 'Fantasy', 'History', 'Horror', 'Music', 'Mystery', 'Romance', 'Science Fiction', 'TV Movie', 'Thriller', 'War', 'Western'] : ['Action', 'Adventure', 'Anime', 'Children', 'Comedy', 'Crime', 'DIY', 'Drama', 'Espionage', 'Family', 'Fantasy', 'Food', 'History', 'Horror', 'Legal', 'Medical', 'Music', 'Mystery', 'Nature', 'Romance', 'Science-Fiction', 'Sports', 'Supernatural', 'Thriller', 'Travel', 'War', 'Western']).map(genre => <option key={genre}>{genre}</option>)}</select></label>
+            <label>From year<select value={filters.yearFrom} onChange={e => updateFilter('yearFrom', e.target.value)}><option value="">Any year</option>{Array.from({ length: 131 }, (_, i) => 2100 - i).filter(year => !filters.yearTo || year <= Number(filters.yearTo)).map(year => <option key={year} value={year}>{year}</option>)}</select></label>
+            <label>To year<select value={filters.yearTo} onChange={e => updateFilter('yearTo', e.target.value)}><option value="">Any year</option>{Array.from({ length: 131 }, (_, i) => 2100 - i).filter(year => !filters.yearFrom || year >= Number(filters.yearFrom)).map(year => <option key={year} value={year}>{year}</option>)}</select></label>
+            <label>Minimum rating<select value={filters.minRating} onChange={e => updateFilter('minRating', e.target.value)}><option value="">Any rating</option>{[5, 6, 7, 8, 9].map(rating => <option key={rating} value={rating}>{rating}+</option>)}</select></label>
+          </div>}
+          {filtersActive && <p className="catalog-filter-note">{kind === 'movie' && !searchQuery ? 'Filters apply across TMDB discovery when available; other catalogs filter loaded pages.' : 'Filters apply to returned results. Explore more pages when available to find more matches.'} Titles missing a selected value are excluded.</p>}
+        </div>
         {searchQuery && <div className="section-heading"><h2>Results for “{searchQuery}”</h2></div>}
         {sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) && <p id="catalog-sort-scope" className="catalog-sort-note" style={{ fontSize: 12, lineHeight: 1.6, margin: '-8px 0 22px' }}>{kind === 'movie' ? 'Movie search results are sorted within the results loaded so far. Load more to compare more titles.' : 'TV titles are sorted within the results loaded so far. Load more to compare more titles.'}</p>}
       </> : <section className="inbox-intro"><div className="section-heading"><h1>Inbox: your saved list</h1><button className="text-button" disabled={loading || Boolean(removingReceipt)} onClick={() => setRefresh(r => r + 1)}>Refresh inbox <Icon name="arrow" size={16}/></button></div><p>Save titles and seasons here for later. Saving does not start a download.</p><p>Showing the newest 50 unique saved titles and seasons. Remove an entry to clear it from this list; downloads and files are kept.</p><p role="status">{loading ? 'Loading saved list…' : `${inbox.length} of up to 50 entries shown.`} {inboxMessage}</p>{inboxError && <p className="error-text" role="alert">{inboxError}</p>}</section>}
@@ -364,7 +379,7 @@ function App() {
         {warnings.length > 0 && <div className="notice" role="status">{warnings.join(' ')} {view === 'discover' && !pageComplete && 'Retry this page to load the missing titles before exploring more.'} <button disabled={loading} onClick={() => setRefresh(r => r + 1)}>Retry</button> <button onClick={openSettings}>Open settings</button></div>}
         {error && <div className="notice error" role="alert">{error} <button onClick={() => setRefresh(r => r + 1)}>Try again</button></div>}
         <div className="grid" aria-busy={loading}>{list.map((item, index) => <div className="card-container" key={item.receiptId || keyOf(item)}><button className="card" onClick={() => openItem(item)} style={{ '--i': Math.min(index, 10) }}><div className="poster"><Poster item={item}/><span className="type-pill">{item.kind === 'tv' ? 'SERIES' : 'FILM'}</span>{item.rating > 0 && <span className="rating"><span>★</span> {Number(item.rating).toFixed(1)}</span>}<span className="poster-action">{view === 'inbox' ? 'View selection' : 'Take a closer look'}<Icon name="arrow" size={17}/></span></div><div className="card-meta"><h3>{item.title}</h3><p>{item.year || 'Year unknown'}<span>·</span>{item.genres?.[0] || (item.kind === 'tv' ? 'TV series' : 'Movie')}</p>{item.season && <small className="inbox-season">{seasonLabel(item.season)}</small>}{view === 'inbox' && <><small>Saved {new Date(item.receivedAt).toLocaleString()}</small>{item.handlerWarning && <small className="error-text handler-warning">{item.handlerWarning}</small>}</>}</div></button>{view === 'inbox' && <button className="text-button inbox-remove" disabled={Boolean(removingReceipt) || !item.receiptId} aria-label={`Remove ${item.title}${item.season ? ` — ${seasonLabel(item.season)}` : ''} from saved list`} onClick={() => removeSaved(item)}>{removingReceipt === item.receiptId ? 'Removing…' : 'Remove from saved list'}</button>}</div>)}{loading && page === 1 && Array.from({length: 6}, (_, i) => <div className="skeleton" key={`sk-${i}`}><div/><span/><span/></div>)}</div>
-        {!loading && !error && list.length === 0 && <div className="empty"><Icon name={view === 'inbox' ? 'inbox' : 'search'} size={32}/><h3>{view === 'inbox' ? 'Your next movie night starts here.' : 'No titles found.'}</h3><p>{view === 'inbox' ? 'Choose a title in Discover and save it to your inbox. Saving does not start a download.' : 'Try another title or switch between movies and TV shows.'}</p></div>}
+        {!loading && !error && list.length === 0 && <div className="empty"><Icon name={view === 'inbox' ? 'inbox' : 'search'} size={32}/><h3>{view === 'inbox' ? 'Your next movie night starts here.' : 'No titles found.'}</h3><p>{view === 'inbox' ? 'Choose a title in Discover and save it to your inbox. Saving does not start a download.' : filtersActive ? (more ? 'No matches on the pages loaded so far. Explore more or change your filters.' : 'Try changing or clearing your filters.') : 'Try another title or switch between movies and TV shows.'}</p></div>}
         {view === 'discover' && more && !error && <div className="load-more"><button className="secondary" disabled={loading || !pageComplete} onClick={() => { if (!loading && pageComplete) setPage(p => p + 1); }}>{loading ? 'Finding more…' : 'Explore more'}<Icon name="arrow" size={18}/></button></div>}
       </>
       </>}

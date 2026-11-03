@@ -142,18 +142,31 @@ class TMDBClient:
                 'poster': image(movie.get('poster_path'), poster_size), 'backdrop': image(movie.get('backdrop_path'), backdrop_size),
                 'summary': movie.get('overview') or '', 'imdbId': movie.get('imdb_id'), 'language': movie.get('original_language')}
 
-    def movies(self, query, page, sort):
+    def movies(self, query, page, sort, filters=None):
         if not isinstance(page, int) or isinstance(page, bool) or not 1 <= page <= 500:
             raise ValueError('Invalid movie catalog page')
         if sort not in ('popular', 'rating', 'newest'):
             sort = 'popular'
+        filters = filters or {}
         params = {'page': page, 'include_adult': 'false'}
         if query:
             params['query'] = query
             data = self._get('/search/movie', params)
         else:
+            if filters.get('genre'):
+                genre_id = next((key for key, name in self._genres().items() if name.casefold() == filters['genre'].casefold()), None)
+                if genre_id is None:
+                    return [], False
+                params['with_genres'] = genre_id
+            if filters.get('yearFrom'):
+                params['primary_release_date.gte'] = f"{filters['yearFrom']}-01-01"
+            if filters.get('yearTo'):
+                params['primary_release_date.lte'] = min(f"{filters['yearTo']}-12-31", date.today().isoformat())
+            if filters.get('minRating') is not None:
+                params['vote_average.gte'] = filters['minRating']
             params.update({'sort_by': {'popular': 'popularity.desc', 'rating': 'vote_average.desc', 'newest': 'primary_release_date.desc'}[sort],
-                           'primary_release_date.lte': date.today().isoformat(), 'vote_count.gte': 100 if sort == 'rating' else 10})
+                           'vote_count.gte': 100 if sort == 'rating' else 10})
+            params.setdefault('primary_release_date.lte', date.today().isoformat())
             data = self._get('/discover/movie', params)
         results = data.get('results')
         total_pages = data.get('total_pages')

@@ -210,6 +210,11 @@ and avoid public peer transfers. To use installed Edge, set
 `$env:PLAYWRIGHT_CHANNEL = 'msedge'` before the browser tests. Their isolated Vite
 server uses `127.0.0.1:4175`.
 
+Discover supports genre, release-year range, and minimum-rating filters. TMDB movie
+browsing applies filters to its catalog; movie title searches, TVmaze, and the YTS
+fallback filter returned pages. Explore more pages to find further matches where
+available. Titles missing a selected value are excluded. Ratings vary by provider.
+
 Movie metadata comes from [TMDB](https://www.themoviedb.org/). This product uses
 the TMDB API but is not endorsed or certified by TMDB. TV metadata comes from [TVmaze](https://www.tvmaze.com/api) under
 [CC BY-SA](https://creativecommons.org/licenses/by-sa/4.0/). Catalog availability

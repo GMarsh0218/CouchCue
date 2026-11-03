@@ -45,6 +45,15 @@ class TMDBTests(unittest.TestCase):
         self.client.movies('Film & Co', 1, 'rating')
         self.assertEqual(len(self.fixtures.calls), 3)
 
+    def test_discovery_filter_parameters(self):
+        self.client.movies('', 1, 'popular', {'genre': 'Drama', 'yearFrom': 2000, 'yearTo': 2020, 'minRating': 7.0})
+        url = next(url for url, _ in self.fixtures.calls if '/discover/movie' in url)
+        params = parse_qs(urlsplit(url).query)
+        self.assertEqual(params['with_genres'], ['18'])
+        self.assertEqual(params['primary_release_date.gte'], ['2000-01-01'])
+        self.assertEqual(params['primary_release_date.lte'], ['2020-12-31'])
+        self.assertEqual(params['vote_average.gte'], ['7.0'])
+
     def test_discovery_constraints_and_details(self):
         self.client.movies('', 2, 'rating')
         query = parse_qs(urlsplit(self.fixtures.calls[0][0]).query)
