@@ -108,10 +108,14 @@ class ReleaseBroker:
             torrent = self._client(choice['config']).resolve(choice['release'])
             with self.settings.current_generation(choice['generation']):
                 result = add(torrent)
-            pending.set_result(result)
+            with self.lock:
+                if self.adds.get(release_id) is pending:
+                    self.adds.pop(release_id)
+                pending.set_result(result)
             return result
         except BaseException as exc:
-            pending.set_exception(exc)
             with self.lock:
-                self.adds.pop(release_id, None)
+                if self.adds.get(release_id) is pending:
+                    self.adds.pop(release_id)
+                pending.set_exception(exc)
             raise
