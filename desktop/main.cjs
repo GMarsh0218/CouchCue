@@ -65,7 +65,7 @@ function startServer() {
     else if (line.startsWith('Phone unavailable: ')) update({ phoneError: line.slice(19) });
     else if (line.startsWith('Pairing code: ')) update({ code: line.slice(14).trim() });
     if (desktopLink && state.code && !state.ready) {
-      clearTimeout(deadline); update({ ready: true }); tray.setToolTip('Couch Cue - running');
+      clearTimeout(deadline); update({ ready: true }); tray?.setToolTip('Couch Cue - running');
     }
   });
   server.stderr.on('data', chunk => { errors = (errors + chunk).slice(-6000); });
@@ -101,6 +101,7 @@ else {
     server.stdin.end('shutdown\n');
   });
   app.whenReady().then(() => {
+    startServer();
     const icon = join(app.getAppPath(), 'dist/couch-cue.ico');
     window = new BrowserWindow({
       title: 'Couch Cue', width: 660, height: 820, minWidth: 520, minHeight: 600,
@@ -114,7 +115,7 @@ else {
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
     tray = new Tray(icon);
-    tray.setToolTip('Couch Cue - starting');
+    tray.setToolTip(state.ready ? 'Couch Cue - running' : state.error ? 'Couch Cue - unavailable' : 'Couch Cue - starting');
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: 'Show connect code', click: () => show() },
       { label: 'Settings', click: () => show('settings') },
@@ -154,6 +155,5 @@ else {
       return data;
     });
     window.loadURL(page).catch(error => fail(error.message));
-    startServer();
   }).catch(error => { dialog.showErrorBox('Couch Cue', error.message); app.quit(); });
 }

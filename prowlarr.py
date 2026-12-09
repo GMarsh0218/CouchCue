@@ -3,14 +3,19 @@
 Inject transport.request(url, headers, max_bytes, *, external, allowed_hosts) ->
 (status, headers, bytes) for tests. Production transport pins external DNS answers.
 """
+from concurrent.futures import Future, ThreadPoolExecutor
+import hashlib
 import http.client
 import ipaddress
 import json
 import re
 import socket
 import ssl
+import threading
+import time
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit, parse_qs
 
+import http_pool
 from integration_errors import IntegrationError
 
 TIMEOUT = 15
@@ -18,6 +23,11 @@ MAX_JSON = 4 * 1024 * 1024
 MAX_TORRENT = 8 * 1024 * 1024
 MAX_RESULTS = 200
 MAX_REDIRECTS = 5
+_CONN_CACHE_TTL = 60.0
+_CONN_CACHE = {}
+_CONN_INFLIGHT = {}
+_CONN_LOCK = threading.RLock()
+_EXECUTOR = ThreadPoolExecutor(max_workers=6, thread_name_prefix='prowlarr')
 
 
 def normalize_url(url):
@@ -74,12 +84,22 @@ def _magnet(uri):
     return bool(identities)
 
 
-
 class _Transport:
     def request(self, url, headers, max_bytes, *, external=False, allowed_hosts=()):
         p = urlsplit(url)
         if p.scheme not in ('http', 'https') or not p.hostname or p.username is not None or p.password is not None or p.fragment:
             raise IntegrationError('Invalid download destination.', 'invalid_release', 502)
+        if not external:
+            try:
+                status, _, resp_headers, body = http_pool.request_bytes(
+                    url, headers, timeout=TIMEOUT, max_bytes=max_bytes, accept_gzip=True)
+                return status, resp_headers, body
+            except ValueError:
+                raise IntegrationError('The upstream response is too large.', 'invalid_response', 502) from None
+            except IntegrationError:
+                raise
+            except (OSError, ssl.SSLError, http.client.HTTPException):
+                raise IntegrationError('Could not reach Prowlarr or its indexer.', 'upstream_unavailable', 502) from None
         try:
             port = p.port or (443 if p.scheme == 'https' else 80)
             addresses = socket.getaddrinfo(p.hostname, port, type=socket.SOCK_STREAM)
@@ -97,7 +117,7 @@ class _Transport:
             sock = socket.create_connection((address, port), TIMEOUT)
             try:
                 if p.scheme == 'https':
-                    sock = ssl.create_default_context().wrap_socket(sock, server_hostname=p.hostname)
+                    sock = http_pool.ssl_context().wrap_socket(sock, server_hostname=p.hostname)
             except Exception:
                 sock.close()
                 raise
@@ -148,7 +168,11 @@ class ProwlarrClient:
             raise ValueError('Invalid Prowlarr indexer selection.')
         self.indexer_ids = set(indexer_ids or [])
         self.allowed_redirect_hosts = frozenset(str(h).lower().rstrip('.') for h in allowed_redirect_hosts)
+        self._custom_transport = transport is not None
         self.transport = transport or _Transport()
+
+    def _cache_key(self):
+        return (self.url, hashlib.sha256(self.api_key.encode()).hexdigest(), frozenset(self.indexer_ids))
 
     def _request(self, url, *, external=False, max_bytes=MAX_JSON):
         try:
@@ -172,9 +196,17 @@ class ProwlarrClient:
             raise IntegrationError('Prowlarr returned an invalid response.', 'invalid_response', 502) from None
 
     def test_connection(self):
-        status = self._json('/api/v1/system/status')
-        resources = self._json('/api/v1/indexer')
-        health = self._json('/api/v1/indexerstatus')
+        if self._custom_transport:
+            status = self._json('/api/v1/system/status')
+            resources = self._json('/api/v1/indexer')
+            health = self._json('/api/v1/indexerstatus')
+        else:
+            f_status = _EXECUTOR.submit(self._json, '/api/v1/system/status')
+            f_resources = _EXECUTOR.submit(self._json, '/api/v1/indexer')
+            f_health = _EXECUTOR.submit(self._json, '/api/v1/indexerstatus')
+            status = f_status.result()
+            resources = f_resources.result()
+            health = f_health.result()
         if not isinstance(status, dict) or not isinstance(resources, list) or not isinstance(health, list):
             raise IntegrationError('Prowlarr returned an invalid response.', 'invalid_response', 502)
         disabled_ids = {row['indexerId'] for row in health[:1000] if isinstance(row, dict) and type(row.get('indexerId')) is int and row.get('disabledTill')}
@@ -192,7 +224,40 @@ class ProwlarrClient:
             result['warnings'].append('One or more indexers may be temporarily unavailable.')
         if not indexers:
             result['warnings'].append('No enabled torrent indexers are available for interactive search.')
+        if not self._custom_transport:
+            key = self._cache_key()
+            with _CONN_LOCK:
+                if len(_CONN_CACHE) >= 32:
+                    _CONN_CACHE.pop(next(iter(_CONN_CACHE)))
+                _CONN_CACHE[key] = (time.monotonic() + _CONN_CACHE_TTL, result)
         return result
+
+    def _cached_connection(self):
+        if self._custom_transport:
+            return self.test_connection()
+        key = self._cache_key()
+        now = time.monotonic()
+        with _CONN_LOCK:
+            cached = _CONN_CACHE.get(key)
+            if cached and cached[0] > now:
+                return cached[1]
+            pending = _CONN_INFLIGHT.get(key)
+            owner = pending is None
+            if owner:
+                pending = _CONN_INFLIGHT[key] = Future()
+        if not owner:
+            return pending.result()
+        try:
+            result = self.test_connection()
+            pending.set_result(result)
+            return result
+        except BaseException as exc:
+            pending.set_exception(exc)
+            raise
+        finally:
+            with _CONN_LOCK:
+                if _CONN_INFLIGHT.get(key) is pending:
+                    _CONN_INFLIGHT.pop(key, None)
 
     def _proxy_valid(self, value, indexer):
         if _magnet(value):
@@ -213,10 +278,10 @@ class ProwlarrClient:
         is_tv = item.get('kind') == 'tv' or item.get('source') == 'tvmaze'
         if is_tv and (not isinstance(season, dict) or type(season.get('number')) is not int or season['number'] < 0):
             raise ValueError('Select a numbered season.')
-        connection = self.test_connection()
+        connection = self._cached_connection()
         indexes = {x['id']: x['name'] for x in connection['indexers']}
         if not indexes:
-            return {'items': [], 'warnings': connection['warnings']}
+            return {'items': [], 'warnings': list(connection['warnings'])}
         title = re.sub(r'[{}\x00-\x1f]', ' ', item['title']).strip()[:200]
         imdb = str(item.get('imdbId') or item.get('imdb_code') or '')
         structured = ''
@@ -272,7 +337,7 @@ class ProwlarrClient:
                 results.append(entry)
             if results:
                 break
-        return {'items': results, 'warnings': connection['warnings']}
+        return {'items': results, 'warnings': list(connection['warnings'])}
 
     def resolve(self, release):
         if not isinstance(release, dict) or type(release.get('_indexerId')) is not int:

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
 import './style.css';
@@ -17,10 +17,22 @@ const paths = {
   download: 'M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5',
   github: 'M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22',
 };
-function Icon({ name, size = 20, ...props }) { return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}><path d={paths[name]} /></svg>; }
+const Icon = React.memo(function Icon({ name, size = 20, ...props }) {
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}><path d={paths[name]} /></svg>;
+});
 const keyOf = item => `${item.source || (item.kind === 'tv' ? 'tvmaze' : 'yts')}-${item.kind}-${item.id}-${item.season?.id || ''}`;
 const seasonLabel = season => season.number === 0 ? 'Specials' : season.number != null ? `Season ${season.number}` : season.name || 'Unnumbered season';
 const requestId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, '0')).join('');
+
+const CATALOG_CACHE_TTL_MS = 180000;
+const CATALOG_CACHE_MAX = 16;
+const META_CACHE_MAX = 64;
+
+function lruSet(map, key, value, max) {
+  map.delete(key);
+  if (map.size >= max) map.delete(map.keys().next().value);
+  map.set(key, value);
+}
 
 function Dialog({ children, onClose, label, wide = false }) {
   const ref = useRef();
@@ -40,7 +52,19 @@ function Dialog({ children, onClose, label, wide = false }) {
     const focusFirst = () => (controls()[0] || dialog).focus();
     const repairFocus = () => {
       const active = document.activeElement;
-      if (!dialog.contains(active) || active.matches(':disabled') || active.closest('[hidden], [inert]') || !active.getClientRects().length) focusFirst();
+      if (!active || !dialog.contains(active) || active.matches(':disabled') || active.closest('[hidden], [inert]') || !active.getClientRects().length) focusFirst();
+    };
+    const onMutation = mutations => {
+      const active = document.activeElement;
+      if (!active || !dialog.contains(active)) { focusFirst(); return; }
+      for (let i = 0; i < mutations.length; i++) {
+        const m = mutations[i];
+        if (m.type === 'attributes') {
+          if (m.target === active || m.target.contains(active)) { repairFocus(); return; }
+        } else if (m.removedNodes.length) {
+          repairFocus(); return;
+        }
+      }
     };
     focusFirst();
     function key(e) {
@@ -53,7 +77,7 @@ function Dialog({ children, onClose, label, wide = false }) {
         (els[next] || dialog).focus();
       }
     }
-    const observer = new MutationObserver(repairFocus);
+    const observer = new MutationObserver(onMutation);
     observer.observe(dialog, { subtree: true, childList: true, attributes: true, attributeFilter: ['disabled', 'hidden', 'inert', 'style', 'class', 'tabindex'] });
     document.addEventListener('keydown', key);
     document.addEventListener('focusin', repairFocus);
@@ -69,10 +93,63 @@ function Dialog({ children, onClose, label, wide = false }) {
   return createPortal(<div className="overlay" onClick={e => { if (e.target === e.currentTarget) onClose(); }}><section ref={ref} tabIndex={-1} className={`dialog ${wide ? 'detail-dialog' : ''}`} role="dialog" aria-modal="true" aria-label={label}><button className="close icon-button" onClick={onClose} aria-label="Close dialog"><Icon name="close" /></button>{children}</section></div>, document.body);
 }
 
-function Poster({ item }) {
-  const [failed, setFailed] = useState(false);
-  return item.poster && !failed ? <img src={item.poster} alt="" loading="lazy" onError={() => setFailed(true)} /> : <div className="poster-fallback"><Icon name={item.kind === 'tv' ? 'tv' : 'film'} size={40}/><span>{item.title}</span></div>;
-}
+const Poster = React.memo(function Poster({ item, variant = 'detail', priority = false }) {
+  const src = variant === 'card' ? (item.posterThumb || item.poster) : (item.poster || item.posterThumb);
+  const [failedSrc, setFailedSrc] = useState(null);
+  const failed = failedSrc === src;
+  return src && !failed
+    ? <img src={src} alt="" loading={priority ? 'eager' : 'lazy'} decoding="async" fetchPriority={priority ? 'high' : undefined} onError={() => setFailedSrc(src)} />
+    : <div className="poster-fallback"><Icon name={item.kind === 'tv' ? 'tv' : 'film'} size={40}/><span>{item.title}</span></div>;
+});
+
+const MediaCard = React.memo(function MediaCard({ item, index, isInbox, onOpen, onRemove, removingReceipt }) {
+  const removing = Boolean(removingReceipt);
+  const isRemovingThis = removingReceipt === item.receiptId;
+  return <div className="card-container">
+    <button className="card" onClick={() => onOpen(item)} style={{ '--i': Math.min(index, 6) }}>
+      <div className="poster">
+        <Poster item={item} variant="card" priority={index < 6}/>
+        <span className="type-pill">{item.kind === 'tv' ? 'SERIES' : 'FILM'}</span>
+        {item.rating > 0 && <span className="rating"><span>★</span> {Number(item.rating).toFixed(1)}</span>}
+        <span className="poster-action">{isInbox ? 'View selection' : 'Take a closer look'}<Icon name="arrow" size={17}/></span>
+      </div>
+      <div className="card-meta">
+        <h3>{item.title}</h3>
+        <p>{item.year || 'Year unknown'}<span>·</span>{item.genres?.[0] || (item.kind === 'tv' ? 'TV series' : 'Movie')}</p>
+        {item.season && <small className="inbox-season">{seasonLabel(item.season)}</small>}
+        {isInbox && <><small>Saved {new Date(item.receivedAt).toLocaleString()}</small>{item.handlerWarning && <small className="error-text handler-warning">{item.handlerWarning}</small>}</>}
+      </div>
+    </button>
+    {isInbox && <button className="text-button inbox-remove" disabled={removing || !item.receiptId} aria-label={`Remove ${item.title}${item.season ? ` — ${seasonLabel(item.season)}` : ''} from saved list`} onClick={() => onRemove(item)}>{isRemovingThis ? 'Removing…' : 'Remove from saved list'}</button>}
+  </div>;
+});
+
+const INITIAL_CARDS = 36;
+const CARD_BATCH = 60;
+
+const CatalogGrid = React.memo(function CatalogGrid({ list, loading, page, isInbox, onOpen, onRemove, removingReceipt }) {
+  const [rendered, setRendered] = useState(() => Math.min(list.length, INITIAL_CARDS));
+  useEffect(() => {
+    if (list.length <= INITIAL_CARDS) {
+      setRendered(list.length);
+      return;
+    }
+    setRendered(current => (current > INITIAL_CARDS && current <= list.length) ? current : INITIAL_CARDS);
+  }, [list]);
+  useEffect(() => {
+    if (rendered >= list.length) return;
+    const id = requestAnimationFrame(() => {
+      setRendered(current => Math.min(list.length, current + CARD_BATCH));
+    });
+    return () => cancelAnimationFrame(id);
+  }, [rendered, list.length]);
+  const effective = list.length <= INITIAL_CARDS ? list.length : Math.max(rendered, INITIAL_CARDS);
+  const shown = effective < list.length ? list.slice(0, effective) : list;
+  return <div className="grid" aria-busy={loading}>
+    {shown.map((item, index) => <MediaCard key={item.receiptId || keyOf(item)} item={item} index={index} isInbox={isInbox} onOpen={onOpen} onRemove={onRemove} removingReceipt={removingReceipt}/>)}
+    {loading && page === 1 && Array.from({ length: 6 }, (_, i) => <div className="skeleton" key={`sk-${i}`}><div/><span/><span/></div>)}
+  </div>;
+});
 
 const bytes = value => {
   const n = Math.max(0, Number(value) || 0);
@@ -84,6 +161,22 @@ const remaining = seconds => {
   const minutes = Math.ceil(seconds / 60);
   return minutes < 60 ? `${minutes} min` : minutes < 1440 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${Math.floor(minutes / 1440)}d ${Math.floor(minutes % 1440 / 60)}h`;
 };
+
+const TorrentCard = React.memo(function TorrentCard({ t, canManageFolders, removingId, actionId, onPauseResume, onMove, onRemove, onRecover }) {
+  const progress = Math.min(100, Math.max(0, Number(t.progress) || 0));
+  return <article className="torrent-card">
+    <div className="torrent-title"><h2>{t.name || 'Waiting for metadata…'}</h2><span className={`torrent-state ${t.state === 'Error' ? 'torrent-state-error' : ''}`}>{t.state || 'Unknown'}</span></div>
+    <div className="torrent-progress-label"><span>{bytes(t.total_done)} of {bytes(t.total_wanted)}</span><strong>{progress.toFixed(1)}%</strong></div>
+    <progress max="100" value={progress} aria-label={`${t.name || 'Torrent'} progress`}/>
+    <dl><div><dt>Download</dt><dd>↓ {bytes(t.download_payload_rate)}/s</dd></div><div><dt>Upload</dt><dd>↑ {bytes(t.upload_payload_rate)}/s</dd></div><div><dt>Time left</dt><dd>{t.state === 'Downloading' ? remaining(t.eta) : '—'}</dd></div><div><dt>Seeds / Peers</dt><dd>{t.num_seeds ?? '—'} / {t.num_peers ?? '—'}</dd></div><div><dt>Share ratio</dt><dd>{Number.isFinite(Number(t.ratio)) ? Number(t.ratio).toFixed(2) : '—'}</dd></div></dl>
+    {t.error && <p className="error-text" role="alert">{t.error}</p>}
+    {t.pause_reason && <p className="torrent-pause-reason">{{ manual: 'Paused by you.', ratio: 'Target share ratio reached.', ratio_reached: 'Target share ratio reached.', seeding_stopped: 'Sharing stopped by your preference.' }[t.pause_reason] || String(t.pause_reason).replaceAll('_', ' ')}{String(t.pause_reason).toLowerCase().includes('ratio') && ' · Resume to continue sharing beyond the target ratio.'}</p>}
+    <p className="folder-current">{t.moving ? `Moving to ${t.moving_to || 'selected folder'}…` : t.download_location || ''}{!t.moving && t.move_completed && !t.is_finished && <> · Moves when finished to {t.move_completed_path}</>}</p>
+    {t.recovery_paths?.length === 2 && canManageFolders && <div><p>Reconcile the files in both folders first, then choose the folder to use. Both folders will be kept and the chosen files rechecked.</p>{t.recovery_metadata_fetching && <p role="status">Fetching torrent metadata. Choose the folder again when it is ready.</p>}{t.recovery_metadata_error && <p className="error-text" role="alert">{t.recovery_metadata_error}</p>}{t.recovery_paths.map((path, i) => <p key={i}>{path} <button className="secondary" disabled={actionId !== null || t.deletion_pending || t.recovery_metadata_fetching} onClick={() => onRecover(t, i === 0 ? 'source' : 'destination')}>Use this folder</button></p>)}</div>}
+    <div className="torrent-actions">{t.action !== null && <button className="secondary" disabled={Boolean(t.moving || t.deletion_pending || t.recovery_paths?.length) || removingId !== null || actionId !== null} onClick={() => onPauseResume(t)}>{actionId === t.torrent_id ? 'Updating…' : t.action === 'retry' ? 'Retry' : (t.action === 'resume' || (!t.action && t.state === 'Paused')) ? 'Resume' : 'Pause'}</button>}{canManageFolders && <button className="secondary" disabled={Boolean(t.moving || t.deletion_pending || t.recovery_paths?.length) || removingId !== null || actionId !== null} onClick={() => onMove(t)}>{t.moving ? 'Moving…' : 'Move download'}</button>}<button className="secondary" disabled={Boolean(t.moving || t.deletion_pending) || removingId !== null || actionId !== null} onClick={() => onRemove(t)}>{removingId === t.torrent_id ? 'Removing…' : 'Remove torrent (keep files)'}</button><button className="secondary" disabled={Boolean(t.moving || t.deletion_pending) || removingId !== null || actionId !== null} onClick={() => onRemove(t, true)}>Remove torrent and data</button></div>
+  </article>;
+});
+
 function DownloadsPage({ api, code, configured, engineError, canManageFolders }) {
   const [removingId, setRemovingId] = useState(null);
   const [removeError, setRemoveError] = useState('');
@@ -102,8 +195,9 @@ function DownloadsPage({ api, code, configured, engineError, canManageFolders })
     if (!configured) { setLoading(false); return; }
     const controller = new AbortController();
     let timer;
-    async function load() {
-      setLoading(true);
+    let first = true;
+    async function load(silent = false) {
+      if (!silent) setLoading(true);
       try {
         let offset = 0, total = 0, all = [];
         do {
@@ -117,13 +211,24 @@ function DownloadsPage({ api, code, configured, engineError, canManageFolders })
         }
       } catch (err) { if (!controller.signal.aborted) setError(err.message); }
       finally {
-        if (!controller.signal.aborted) { setLoading(false); timer = setTimeout(load, 10000); }
+        if (!controller.signal.aborted) {
+          if (!silent || first) setLoading(false);
+          first = false;
+          timer = setTimeout(() => { if (!document.hidden) load(true); }, 10000);
+        }
       }
     }
-    load();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [code, configured, refresh]);
-  async function removeTorrent(torrent, deleteFiles = false) {
+    function onVisibility() {
+      if (!document.hidden && !controller.signal.aborted) {
+        clearTimeout(timer);
+        load(true);
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility);
+    load(false);
+    return () => { document.removeEventListener('visibilitychange', onVisibility); controller.abort(); clearTimeout(timer); };
+  }, [api, code, configured, refresh]);
+  const removeTorrent = useCallback(async (torrent, deleteFiles = false) => {
     if (removalBusy.current) return;
     if (deleteFiles && !window.confirm('Permanently delete the downloaded files for ' + (torrent.name || 'this torrent') + ' and remove the torrent? This cannot be undone.')) return;
     removalBusy.current = true;
@@ -134,8 +239,8 @@ function DownloadsPage({ api, code, configured, engineError, canManageFolders })
       setMoveMessage(result.message);
     } catch (err) { setRemoveError(err.message); }
     finally { removalBusy.current = false; setRemovingId(null); setRefresh(r => r + 1); }
-  }
-  async function changePaused(torrent) {
+  }, [api]);
+  const changePaused = useCallback(async torrent => {
     if (actionBusy.current) return;
     actionBusy.current = true;
     setActionId(torrent.torrent_id); setRemoveError(''); setMoveMessage('');
@@ -146,8 +251,8 @@ function DownloadsPage({ api, code, configured, engineError, canManageFolders })
       setRefresh(r => r + 1);
     } catch (err) { setRemoveError(err.message); }
     finally { actionBusy.current = false; setActionId(null); }
-  }
-  async function recoverStorage(torrent, choice) {
+  }, [api]);
+  const recoverStorage = useCallback(async (torrent, choice) => {
     if (actionBusy.current || !window.confirm('Have you reconciled the files in both folders? Use the selected folder and recheck its files? Both folders will be kept.')) return;
     actionBusy.current = true; setActionId(torrent.torrent_id); setRemoveError('');
     try {
@@ -155,20 +260,31 @@ function DownloadsPage({ api, code, configured, engineError, canManageFolders })
       setMoveMessage(result.message); setRefresh(r => r + 1);
     } catch (err) { setRemoveError(err.message); }
     finally { actionBusy.current = false; setActionId(null); }
-  }
-  const active = t => Number(t.download_payload_rate) > 0 || Number(t.upload_payload_rate) > 0;
-  const visible = items.filter(t => filter === 'all' || (filter === 'active' ? active(t) : t.state === filter));
+  }, [api]);
+  const startMove = useCallback(torrent => { setMoveMessage(''); setMovingTorrent(torrent); }, []);
+  const { transferring, totalDown, totalUp, visible } = useMemo(() => {
+    let transferringCount = 0, down = 0, up = 0;
+    const filtered = [];
+    for (let i = 0; i < items.length; i++) {
+      const t = items[i];
+      const d = Number(t.download_payload_rate) || 0;
+      const u = Number(t.upload_payload_rate) || 0;
+      const isActive = d > 0 || u > 0;
+      if (isActive) transferringCount++;
+      down += d;
+      up += u;
+      if (filter === 'all' || (filter === 'active' ? isActive : t.state === filter)) filtered.push(t);
+    }
+    return { transferring: transferringCount, totalDown: down, totalUp: up, visible: filtered };
+  }, [items, filter]);
   return <section className="torrents-page">
     {!configured ? <div className="empty"><Icon name="download" size={32}/><h3>Downloads are unavailable.</h3><p role="alert">{engineError}</p></div> : <>
-      <div className="torrent-summary"><div><span>Downloads</span><strong>{items.length}</strong></div><div><span>Transferring</span><strong>{items.filter(active).length}</strong></div><div><span>Download speed</span><strong>{bytes(items.reduce((sum, t) => sum + (Number(t.download_payload_rate) || 0), 0))}/s</strong></div><div><span>Upload speed</span><strong>{bytes(items.reduce((sum, t) => sum + (Number(t.upload_payload_rate) || 0), 0))}/s</strong></div></div>
+      <div className="torrent-summary"><div><span>Downloads</span><strong>{items.length}</strong></div><div><span>Transferring</span><strong>{transferring}</strong></div><div><span>Download speed</span><strong>{bytes(totalDown)}/s</strong></div><div><span>Upload speed</span><strong>{bytes(totalUp)}/s</strong></div></div>
       <div className="torrent-toolbar"><label className="sort">Show <select aria-label="Filter torrents" value={filter} onChange={e => setFilter(e.target.value)}>{[['all','All torrents'],['active','Actively transferring'],['Downloading','Downloading'],['Seeding','Seeding'],['Paused','Paused'],['Queued','Queued'],['Error','Error']].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label><button className="secondary" disabled={loading} onClick={() => setRefresh(r => r + 1)}>{loading ? 'Updating…' : 'Refresh'}<Icon name="arrow" size={16}/></button></div>
       <p className="torrent-updated" role="status">{error ? 'Updates unavailable. Displayed values may be out of date.' : updated ? `Updated ${updated.toLocaleTimeString()} · Refreshes every 10 seconds` : 'Connecting to downloads…'}</p>
       {error && <div className="notice error" role="alert">{error} <button onClick={() => setRefresh(r => r + 1)}>Try again</button></div>}
       {removeError && <div className="notice error" role="alert">{removeError}</div>}
-      <p role="status">{moveMessage}</p><div className="torrent-list" aria-busy={loading}>{visible.map(t => {
-        const progress = Math.min(100, Math.max(0, Number(t.progress) || 0));
-        return <article className="torrent-card" key={t.torrent_id}><div className="torrent-title"><h2>{t.name || 'Waiting for metadata…'}</h2><span className={`torrent-state ${t.state === 'Error' ? 'torrent-state-error' : ''}`}>{t.state || 'Unknown'}</span></div><div className="torrent-progress-label"><span>{bytes(t.total_done)} of {bytes(t.total_wanted)}</span><strong>{progress.toFixed(1)}%</strong></div><progress max="100" value={progress} aria-label={`${t.name || 'Torrent'} progress`}/><dl><div><dt>Download</dt><dd>↓ {bytes(t.download_payload_rate)}/s</dd></div><div><dt>Upload</dt><dd>↑ {bytes(t.upload_payload_rate)}/s</dd></div><div><dt>Time left</dt><dd>{t.state === 'Downloading' ? remaining(t.eta) : '—'}</dd></div><div><dt>Seeds / Peers</dt><dd>{t.num_seeds ?? '—'} / {t.num_peers ?? '—'}</dd></div><div><dt>Share ratio</dt><dd>{Number.isFinite(Number(t.ratio)) ? Number(t.ratio).toFixed(2) : '—'}</dd></div></dl>{t.error && <p className="error-text" role="alert">{t.error}</p>}{t.pause_reason && <p className="torrent-pause-reason">{{ manual: 'Paused by you.', ratio: 'Target share ratio reached.', ratio_reached: 'Target share ratio reached.', seeding_stopped: 'Sharing stopped by your preference.' }[t.pause_reason] || String(t.pause_reason).replaceAll('_', ' ')}{String(t.pause_reason).toLowerCase().includes('ratio') && ' · Resume to continue sharing beyond the target ratio.'}</p>}<p className="folder-current">{t.moving ? `Moving to ${t.moving_to || 'selected folder'}…` : t.download_location || ''}{!t.moving && t.move_completed && !t.is_finished && <> · Moves when finished to {t.move_completed_path}</>}</p>{t.recovery_paths?.length === 2 && canManageFolders && <div><p>Reconcile the files in both folders first, then choose the folder to use. Both folders will be kept and the chosen files rechecked.</p>{t.recovery_metadata_fetching && <p role="status">Fetching torrent metadata. Choose the folder again when it is ready.</p>}{t.recovery_metadata_error && <p className="error-text" role="alert">{t.recovery_metadata_error}</p>}{t.recovery_paths.map((path, i) => <p key={i}>{path} <button className="secondary" disabled={actionId !== null || t.deletion_pending || t.recovery_metadata_fetching} onClick={() => recoverStorage(t, i === 0 ? 'source' : 'destination')}>Use this folder</button></p>)}</div>}<div className="torrent-actions">{t.action !== null && <button className="secondary" disabled={Boolean(t.moving || t.deletion_pending || t.recovery_paths?.length) || removingId !== null || actionId !== null} onClick={() => changePaused(t)}>{actionId === t.torrent_id ? 'Updating…' : t.action === 'retry' ? 'Retry' : (t.action === 'resume' || (!t.action && t.state === 'Paused')) ? 'Resume' : 'Pause'}</button>}{canManageFolders && <button className="secondary" disabled={Boolean(t.moving || t.deletion_pending || t.recovery_paths?.length) || removingId !== null || actionId !== null} onClick={() => { setMoveMessage(''); setMovingTorrent(t); }}>{t.moving ? 'Moving…' : 'Move download'}</button>}<button className="secondary" disabled={Boolean(t.moving || t.deletion_pending) || removingId !== null || actionId !== null} onClick={() => removeTorrent(t)}>{removingId === t.torrent_id ? 'Removing…' : 'Remove torrent (keep files)'}</button><button className="secondary" disabled={Boolean(t.moving || t.deletion_pending) || removingId !== null || actionId !== null} onClick={() => removeTorrent(t, true)}>Remove torrent and data</button></div></article>;
-      })}</div>
+      <p role="status">{moveMessage}</p><div className="torrent-list" aria-busy={loading}>{visible.map(t => <TorrentCard key={t.torrent_id} t={t} canManageFolders={canManageFolders} removingId={removingId} actionId={actionId} onPauseResume={changePaused} onMove={startMove} onRemove={removeTorrent} onRecover={recoverStorage}/>)}</div>
       {!loading && !error && visible.length === 0 && <div className="empty"><Icon name="download" size={32}/><h3>{items.length ? 'No torrents match this filter.' : 'Your download queue is empty.'}</h3><p>{items.length ? 'Choose another filter to see more torrents.' : 'Start a download from Discover to see it here.'}</p></div>}
     </>}
     {canManageFolders && movingTorrent && <MoveTorrent api={api} torrent={movingTorrent} Dialog={Dialog} onClose={() => setMovingTorrent(null)} onMoved={message => { setMoveMessage(message); setMovingTorrent(null); setRefresh(r => r + 1); }}/>}
@@ -214,35 +330,50 @@ function App() {
   const [engineReady, setEngineReady] = useState(false);
   const [engineError, setEngineError] = useState('');
   const [downloadSending, setDownloadSending] = useState(false);
-  const [refresh, setRefresh] = useState(0);
+  const [catalogRefresh, setCatalogRefresh] = useState(0);
+  const [inboxRefresh, setInboxRefresh] = useState(0);
   const [inbox, setInbox] = useState([]);
   const [removingReceipt, setRemovingReceipt] = useState('');
   const [inboxMessage, setInboxMessage] = useState('');
   const [inboxError, setInboxError] = useState('');
   const sendId = useRef('');
   const searchRef = useRef();
-  const catalogPages = useRef({ key: '', pages: new Map() });
+  const catalogCache = useRef(new Map());
+  const detailsCache = useRef(new Map());
+  const seasonsCache = useRef(new Map());
+  const releasesCache = useRef(new Map());
+  const lastCatalogRefresh = useRef(0);
   const connected = Boolean(code && computer);
+
+  const clearCaches = useCallback(() => {
+    catalogCache.current.clear();
+    detailsCache.current.clear();
+    seasonsCache.current.clear();
+    releasesCache.current.clear();
+  }, []);
 
   useEffect(() => {
     if (!connected) { setSelected(null); setView('discover'); }
   }, [connected]);
 
-  async function api(path, options = {}, pairingCode = code) {
+  const api = useCallback(async (path, options = {}, pairingCode = currentCode.current) => {
     const response = await fetch(`/api${path}`, { ...options, headers: { 'Content-Type': 'application/json', 'X-Pairing-Code': pairingCode, ...options.headers } });
     if (response.status === 401 && pairingCode === currentCode.current && !options.signal?.aborted) {
       currentCode.current = '';
       sessionStorage.removeItem('couch-code');
+      clearCaches();
       setCode(''); setComputer(''); setReconnecting(false); setPairOpen(true);
     }
     const data = await response.json();
     if (!response.ok) {
       const error = new Error(data.error || 'Something went wrong. Please try again.');
       error.code = data.code;
+      error.status = response.status;
       throw error;
     }
     return data;
-  }
+  }, [clearCaches]);
+
   useEffect(() => {
     if (!code) return;
     let active = true;
@@ -250,68 +381,137 @@ function App() {
     async function checkConnection() {
       try {
         const data = await api('/status', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) });
-        if (active && currentCode.current === code) { setReconnecting(false); setComputer(data.name); setCanManageFolders(data.canManageFolders === true); setEngineReady(data.torrentEngineReady === true); setEngineError(data.torrentEngineError || 'Downloads are unavailable. Restart Couch Cue on your computer and try again.'); }
+        if (active && currentCode.current === code) {
+          setReconnecting(false); setComputer(data.name); setCanManageFolders(data.canManageFolders === true);
+          setEngineReady(data.torrentEngineReady === true);
+          setEngineError(data.torrentEngineError || 'Downloads are unavailable. Restart Couch Cue on your computer and try again.');
+        }
       } catch { if (active && currentCode.current === code) setReconnecting(true); }
     }
+    function onVisibility() { if (!document.hidden && active) checkConnection(); }
     checkConnection();
-    const timer = setInterval(checkConnection, 10000);
-    return () => { active = false; controller.abort(); clearInterval(timer); };
-  }, [code, refresh]);
+    const timer = setInterval(() => { if (!document.hidden) checkConnection(); }, 10000);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => { active = false; document.removeEventListener('visibilitychange', onVisibility); controller.abort(); clearInterval(timer); };
+  }, [api, code]);
 
+  // Discover catalog: starts in parallel with /api/status on initial load and caches completed pages across view/tab switches.
   useEffect(() => {
-    if (!code || !computer || ['torrents', 'options'].includes(view)) return;
+    if (!code || view !== 'discover') return;
+    const catalogKey = JSON.stringify([code, searchQuery, kind, sort, filters]);
+    const forceRefresh = catalogRefresh !== lastCatalogRefresh.current;
+    lastCatalogRefresh.current = catalogRefresh;
+    const existing = catalogCache.current.get(catalogKey);
+    const now = Date.now();
+
+    if (!forceRefresh && existing && existing.expires > now && existing.pages.has(page)) {
+      const cachedPage = existing.pages.get(page);
+      if (cachedPage.complete) {
+        lruSet(catalogCache.current, catalogKey, existing, CATALOG_CACHE_MAX);
+        setItems(existing.items);
+        setMore(existing.more);
+        setPageComplete(true);
+        setWarnings(existing.warnings);
+        setError('');
+        setLoading(false);
+        return;
+      }
+    }
+
     const controller = new AbortController();
     setLoading(true); setError(''); setMore(false); setPageComplete(false);
-    const catalogKey = JSON.stringify([code, view, searchQuery, kind, sort, filters]);
-    if (catalogPages.current.key !== catalogKey || (page === 1 && catalogPages.current.page > 1)) {
-      catalogPages.current = { key: catalogKey, pages: new Map() };
+
+    let entry = existing;
+    if (forceRefresh && page === 1 && (!entry || entry.pages.get(1)?.complete !== false)) {
+      entry = { pages: new Map(), items: [], more: false, warnings: [], expires: 0 };
+      catalogCache.current.delete(catalogKey);
       setItems([]); setWarnings([]);
+    } else if (!entry || (page === 1 && entry.pages.get(1)?.complete !== false)) {
+      entry = { pages: new Map(), items: [], more: false, warnings: [], expires: 0 };
+      setItems([]); setWarnings([]);
+    } else {
+      // Preserve existing pages while loading page 2+ or retrying an incomplete page.
+      setItems(entry.items);
     }
-    catalogPages.current.page = page;
-    const url = view === 'inbox' ? '/inbox' : `/search?${new URLSearchParams({ q: searchQuery, kind, sort, page, ...filters })}`;
+
+    const url = `/search?${new URLSearchParams({ q: searchQuery, kind, sort, page, ...filters })}`;
     api(url, { signal: controller.signal }).then(data => {
       if (controller.signal.aborted) return;
-      if (view === 'inbox') setInbox(data.items);
-      else {
-        const pages = catalogPages.current.pages;
-        // Keep the healthy provider's titles when retrying an incomplete page.
-        const previousPage = pages.get(page);
-        const retained = previousPage?.complete === false ? previousPage.items : [];
-        pages.set(page, { complete: data.pageComplete !== false, items: [...new Map([...retained, ...data.items].map(item => [keyOf(item), item])).values()] });
-        const accumulated = [...new Map([...pages.entries()].sort(([a], [b]) => a - b).flatMap(([, result]) => result.items).map(item => [keyOf(item), item])).values()];
-        if (sort === 'rating' || sort === 'newest') {
-          const field = sort === 'rating' ? 'rating' : 'year';
-          accumulated.sort((a, b) => (Number(b[field]) || 0) - (Number(a[field]) || 0));
-        }
-        setItems(accumulated);
-        setMore(Boolean(data.hasMore)); setPageComplete(data.pageComplete !== false); setWarnings(data.warnings || []);
+      const pages = entry.pages;
+      // Keep the healthy provider's titles when retrying an incomplete page.
+      const previousPage = pages.get(page);
+      const retained = previousPage?.complete === false ? previousPage.items : [];
+      const complete = data.pageComplete !== false;
+      pages.set(page, { complete, items: [...new Map([...retained, ...data.items].map(item => [keyOf(item), item])).values()] });
+      const accumulated = [...new Map([...pages.entries()].sort(([a], [b]) => a - b).flatMap(([, result]) => result.items).map(item => [keyOf(item), item])).values()];
+      if (sort === 'rating' || sort === 'newest') {
+        const field = sort === 'rating' ? 'rating' : 'year';
+        accumulated.sort((a, b) => (Number(b[field]) || 0) - (Number(a[field]) || 0));
       }
+      const nextMore = Boolean(data.hasMore);
+      const nextWarnings = data.warnings || [];
+      entry.items = accumulated;
+      entry.more = nextMore;
+      entry.warnings = nextWarnings;
+      entry.expires = complete ? Date.now() + CATALOG_CACHE_TTL_MS : 0;
+      if (complete) lruSet(catalogCache.current, catalogKey, entry, CATALOG_CACHE_MAX);
+      else catalogCache.current.set(catalogKey, entry);
+      setItems(accumulated);
+      setMore(nextMore); setPageComplete(complete); setWarnings(nextWarnings);
     }).catch(err => { if (!controller.signal.aborted && err.name !== 'AbortError') setError(err.message); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [code, computer, view, searchQuery, kind, sort, page, refresh, filters]);
+  }, [api, code, view, searchQuery, kind, sort, page, catalogRefresh, filters]);
+
+  // Inbox view: always fetches fresh server state.
+  useEffect(() => {
+    if (!code || !computer || view !== 'inbox') return;
+    const controller = new AbortController();
+    setLoading(true); setError(''); setWarnings([]);
+    api('/inbox', { signal: controller.signal }).then(data => {
+      if (!controller.signal.aborted) setInbox(data.items);
+    }).catch(err => { if (!controller.signal.aborted && err.name !== 'AbortError') setError(err.message); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [api, code, computer, view, inboxRefresh]);
 
   useEffect(() => {
     if (selected?.kind !== 'tv') return;
+    const cacheKey = `${code}|${selected.id}`;
+    if (seasonRetry === 0 && seasonsCache.current.has(cacheKey)) {
+      setSeasons(seasonsCache.current.get(cacheKey));
+      setSeasonsLoading(false);
+      setSeasonError('');
+      return;
+    }
     const controller = new AbortController();
     setSeasonsLoading(true); setSeasonError('');
     api(`/seasons?showId=${encodeURIComponent(selected.id)}`, { signal: controller.signal }).then(data => {
+      if (controller.signal.aborted) return;
+      lruSet(seasonsCache.current, cacheKey, data.items, META_CACHE_MAX);
       setSeasons(data.items);
     }).catch(err => { if (err.name !== 'AbortError') setSeasonError(err.message); }).finally(() => {
       if (!controller.signal.aborted) setSeasonsLoading(false);
     });
     return () => controller.abort();
-  }, [selected?.id, selected?.kind, selected?.source, code, seasonRetry]);
+  }, [api, selected?.id, selected?.kind, selected?.source, code, seasonRetry]);
 
   useEffect(() => {
     if (selected?.kind !== 'movie' || selected.source !== 'tmdb') return;
-    const controller = new AbortController();
+    const cacheKey = `${code}|tmdb|movie|${selected.id}`;
     const key = keyOf(selected);
+    const cached = detailsCache.current.get(cacheKey);
+    if (cached) {
+      setSelected(current => current && keyOf(current) === key ? { ...current, ...cached } : current);
+      return;
+    }
+    const controller = new AbortController();
     const params = new URLSearchParams({ source: 'tmdb', kind: 'movie', id: selected.id });
     api(`/details?${params}`, { signal: controller.signal }).then(item => {
-      if (!controller.signal.aborted) setSelected(current => current && keyOf(current) === key ? { ...current, ...item } : current);
+      if (controller.signal.aborted) return;
+      lruSet(detailsCache.current, cacheKey, item, META_CACHE_MAX);
+      setSelected(current => current && keyOf(current) === key ? { ...current, ...item } : current);
     }).catch(() => {});
     return () => controller.abort();
-  }, [selected?.id, selected?.kind, selected?.source, code]);
+  }, [api, selected?.id, selected?.kind, selected?.source, code]);
 
   async function pair(e) {
     e.preventDefault(); e.currentTarget.elements.namedItem('pair-code')?.blur(); setPairError(''); setPairing(true);
@@ -324,46 +524,51 @@ function App() {
     } catch (err) { setPairError(err.message); }
     finally { setPairing(false); }
   }
-  function openItem(item) { setSelected(item); setSeasons([]); setSeasonId(item.season?.id || ''); setSeasonError(''); setSeasonsLoading(item.kind === 'tv'); setSent(false); setSendError(''); setSendWarning(item.handlerWarning || ''); sendId.current = requestId(); }
+  const openItem = useCallback(item => {
+    setSelected(item); setSeasons([]); setSeasonId(item.season?.id || ''); setSeasonError('');
+    setSeasonRetry(0); setSeasonsLoading(item.kind === 'tv'); setSent(false); setSendError('');
+    setSendWarning(item.handlerWarning || ''); sendId.current = requestId();
+  }, []);
   function changeSeason(value) { setSeasonId(value); setSent(false); setSendError(''); setSendWarning(''); sendId.current = requestId(); }
   async function send() {
     setSending(true); setSendError('');
     try {
       const result = await api('/selections', { method: 'POST', body: JSON.stringify({ source: selected.source, kind: selected.kind, id: selected.id, requestId: sendId.current, ...(selected.kind === 'tv' && seasonId ? { seasonId } : {}) }) });
-      setSent(true); setRefresh(r => r + 1); setSendWarning(result.handlerWarning || '');
+      setSent(true); setInboxRefresh(r => r + 1); setSendWarning(result.handlerWarning || '');
     } catch (err) { setSendError(err.message); }
     finally { setSending(false); }
   }
-  async function removeSaved(item) {
+  const removeSaved = useCallback(async item => {
     setRemovingReceipt(item.receiptId); setInboxMessage(''); setInboxError('');
     try {
       const result = await api('/inbox/remove', { method: 'POST', body: JSON.stringify({ receiptId: item.receiptId }) });
       if (result.stale) {
         setInboxMessage('This entry was saved again on another device. The list has been refreshed; review it before removing.');
-        setRefresh(r => r + 1);
+        setInboxRefresh(r => r + 1);
         return;
       }
       setInbox(entries => entries.filter(entry => entry.receiptId !== item.receiptId));
       setInboxMessage(`${item.title}${item.season ? ` — ${seasonLabel(item.season)}` : ''} removed from saved list.`);
-      setRefresh(r => r + 1);
+      setInboxRefresh(r => r + 1);
     } catch (err) { setInboxError(err.message); }
     finally { setRemovingReceipt(''); }
-  }
+  }, [api]);
   function changeView(value) { if (!connected) return; setView(value); setPage(1); setError(''); }
-  function openSettings() { setSelected(null); changeView('options'); }
+  const openSettings = useCallback(() => { setSelected(null); setView('options'); setPage(1); setError(''); }, []);
   const list = view === 'inbox' ? inbox : items;
+  const isInbox = view === 'inbox';
 
   return <>
     <header className="header"><a href={connected ? "/" : undefined} className="brand" aria-label="Couch Cue home"><img className="brand-icon" src="/couch-cue.svg" width="37" height="37" alt=""/>Couch<span className="brand-light">Cue</span><span className="brand-dot">®</span></a><nav aria-label="Main navigation"><button disabled={!connected} className={view === 'discover' ? 'nav-active' : ''} onClick={() => changeView('discover')}>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'nav-active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox" size={17}/>Inbox</button><button disabled={!connected} className={view === 'torrents' ? 'nav-active' : ''} onClick={() => changeView('torrents')}><Icon name="download" size={17}/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'nav-active' : ''} onClick={() => changeView('options')}>Settings</button></nav><button className={`connection ${computer && !reconnecting ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{reconnecting ? 'Reconnecting…' : computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button></header>
     <main>
       {reconnecting && !selected && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}
-      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage api={api} canManageFolders={canManageFolders}/> : view === 'torrents' ? <DownloadsPage api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
+      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches}/> : view === 'torrents' ? <DownloadsPage api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
       {view === 'discover' ? <>
-        <form className="search" onSubmit={e => { e.preventDefault(); setSearchQuery(query.trim()); setPage(1); setRefresh(r => r + 1); }}><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="Search movies and TV shows…" aria-label="Search movies and TV shows" maxLength={200}/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); setSearchQuery(''); setPage(1); }}><Icon name="close" size={17}/></button>}<button className="search-submit" aria-label="Search">Search<Icon name="arrow" size={18}/></button></form>
+        <form className="search" onSubmit={e => { e.preventDefault(); setSearchQuery(query.trim()); setPage(1); setCatalogRefresh(r => r + 1); }}><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="Search movies and TV shows…" aria-label="Search movies and TV shows" maxLength={200}/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); setSearchQuery(''); setPage(1); }}><Icon name="close" size={17}/></button>}<button className="search-submit" aria-label="Search">Search<Icon name="arrow" size={18}/></button></form>
         <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => { setKind(value); setFilters(current => ({ ...current, genre: '' })); setPage(1); }}>{label}</button>)}</div><label className="sort"><span>Sort by</span><select aria-label="Sort results" aria-describedby={sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) ? 'catalog-sort-scope' : undefined} value={sort} onChange={e => { setSort(e.target.value); setPage(1); }}><option value="popular">Catalog order</option><option value="rating">{kind === 'movie' && !searchQuery ? 'Top rated' : 'Rating (loaded)'}</option><option value="newest">{kind === 'movie' && !searchQuery ? 'Newest release' : 'Year (loaded)'}</option></select></label></div>
         <div className="catalog-filters">
-          <button type="button" className="secondary" aria-expanded={filtersOpen} aria-controls="catalog-filter-fields" onClick={() => setFiltersOpen(open => !open)}>Filters{filtersActive ? ' ? Active' : ''}</button>
-          {filtersActive && <button type="button" className="text-button" onClick={() => { setFilters({ genre: '', yearFrom: '', yearTo: '', minRating: '' }); setPage(1); }}>Clear filters</button>}
+          <button type="button" className="secondary" aria-expanded={filtersOpen} aria-controls="catalog-filter-fields" onClick={() => setFiltersOpen(open => !open)}>Filters{filtersActive ? ' · Active' : ''}</button>
+          {filtersActive && <button type="button" className="text-button" onClick={() => { setFilters({ genre: '', yearFrom: '', yearTo: '', minRating: '' }); setPage(1); setCatalogRefresh(r => r + 1); }}>Clear filters</button>}
           {filtersOpen && <div id="catalog-filter-fields" className="catalog-filter-fields">
             <label>Genre<select value={filters.genre} onChange={e => updateFilter('genre', e.target.value)}><option value="">All genres</option>{(kind === 'movie' ? ['Action', 'Adventure', 'Animation', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family', 'Fantasy', 'History', 'Horror', 'Music', 'Mystery', 'Romance', 'Science Fiction', 'TV Movie', 'Thriller', 'War', 'Western'] : ['Action', 'Adventure', 'Anime', 'Children', 'Comedy', 'Crime', 'DIY', 'Drama', 'Espionage', 'Family', 'Fantasy', 'Food', 'History', 'Horror', 'Legal', 'Medical', 'Music', 'Mystery', 'Nature', 'Romance', 'Science-Fiction', 'Sports', 'Supernatural', 'Thriller', 'Travel', 'War', 'Western']).map(genre => <option key={genre}>{genre}</option>)}</select></label>
             <label>From year<select value={filters.yearFrom} onChange={e => updateFilter('yearFrom', e.target.value)}><option value="">Any year</option>{Array.from({ length: 131 }, (_, i) => 2100 - i).filter(year => !filters.yearTo || year <= Number(filters.yearTo)).map(year => <option key={year} value={year}>{year}</option>)}</select></label>
@@ -374,11 +579,11 @@ function App() {
         </div>
         {searchQuery && <div className="section-heading"><h2>Results for “{searchQuery}”</h2></div>}
         {sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) && <p id="catalog-sort-scope" className="catalog-sort-note" style={{ fontSize: 12, lineHeight: 1.6, margin: '-8px 0 22px' }}>{kind === 'movie' ? 'Movie search results are sorted within the results loaded so far. Load more to compare more titles.' : 'TV titles are sorted within the results loaded so far. Load more to compare more titles.'}</p>}
-      </> : <section className="inbox-intro"><div className="section-heading"><h1>Inbox: your saved list</h1><button className="text-button" disabled={loading || Boolean(removingReceipt)} onClick={() => setRefresh(r => r + 1)}>Refresh inbox <Icon name="arrow" size={16}/></button></div><p>Save titles and seasons here for later. Saving does not start a download.</p><p>Showing the newest 50 unique saved titles and seasons. Remove an entry to clear it from this list; downloads and files are kept.</p><p role="status">{loading ? 'Loading saved list…' : `${inbox.length} of up to 50 entries shown.`} {inboxMessage}</p>{inboxError && <p className="error-text" role="alert">{inboxError}</p>}</section>}
+      </> : <section className="inbox-intro"><div className="section-heading"><h1>Inbox: your saved list</h1><button className="text-button" disabled={loading || Boolean(removingReceipt)} onClick={() => setInboxRefresh(r => r + 1)}>Refresh inbox <Icon name="arrow" size={16}/></button></div><p>Save titles and seasons here for later. Saving does not start a download.</p><p>Showing the newest 50 unique saved titles and seasons. Remove an entry to clear it from this list; downloads and files are kept.</p><p role="status">{loading ? 'Loading saved list…' : `${inbox.length} of up to 50 entries shown.`} {inboxMessage}</p>{inboxError && <p className="error-text" role="alert">{inboxError}</p>}</section>}
       <>
-        {warnings.length > 0 && <div className="notice" role="status">{warnings.join(' ')} {view === 'discover' && !pageComplete && 'Retry this page to load the missing titles before exploring more.'} <button disabled={loading} onClick={() => setRefresh(r => r + 1)}>Retry</button> <button onClick={openSettings}>Open settings</button></div>}
-        {error && <div className="notice error" role="alert">{error} <button onClick={() => setRefresh(r => r + 1)}>Try again</button></div>}
-        <div className="grid" aria-busy={loading}>{list.map((item, index) => <div className="card-container" key={item.receiptId || keyOf(item)}><button className="card" onClick={() => openItem(item)} style={{ '--i': Math.min(index, 10) }}><div className="poster"><Poster item={item}/><span className="type-pill">{item.kind === 'tv' ? 'SERIES' : 'FILM'}</span>{item.rating > 0 && <span className="rating"><span>★</span> {Number(item.rating).toFixed(1)}</span>}<span className="poster-action">{view === 'inbox' ? 'View selection' : 'Take a closer look'}<Icon name="arrow" size={17}/></span></div><div className="card-meta"><h3>{item.title}</h3><p>{item.year || 'Year unknown'}<span>·</span>{item.genres?.[0] || (item.kind === 'tv' ? 'TV series' : 'Movie')}</p>{item.season && <small className="inbox-season">{seasonLabel(item.season)}</small>}{view === 'inbox' && <><small>Saved {new Date(item.receivedAt).toLocaleString()}</small>{item.handlerWarning && <small className="error-text handler-warning">{item.handlerWarning}</small>}</>}</div></button>{view === 'inbox' && <button className="text-button inbox-remove" disabled={Boolean(removingReceipt) || !item.receiptId} aria-label={`Remove ${item.title}${item.season ? ` — ${seasonLabel(item.season)}` : ''} from saved list`} onClick={() => removeSaved(item)}>{removingReceipt === item.receiptId ? 'Removing…' : 'Remove from saved list'}</button>}</div>)}{loading && page === 1 && Array.from({length: 6}, (_, i) => <div className="skeleton" key={`sk-${i}`}><div/><span/><span/></div>)}</div>
+        {warnings.length > 0 && <div className="notice" role="status">{warnings.join(' ')} {view === 'discover' && !pageComplete && 'Retry this page to load the missing titles before exploring more.'} <button disabled={loading} onClick={() => setCatalogRefresh(r => r + 1)}>Retry</button> <button onClick={openSettings}>Open settings</button></div>}
+        {error && <div className="notice error" role="alert">{error} <button onClick={() => view === 'inbox' ? setInboxRefresh(r => r + 1) : setCatalogRefresh(r => r + 1)}>Try again</button></div>}
+        <CatalogGrid list={list} loading={loading} page={page} isInbox={isInbox} onOpen={openItem} onRemove={removeSaved} removingReceipt={removingReceipt}/>
         {!loading && !error && list.length === 0 && <div className="empty"><Icon name={view === 'inbox' ? 'inbox' : 'search'} size={32}/><h3>{view === 'inbox' ? 'Your next movie night starts here.' : 'No titles found.'}</h3><p>{view === 'inbox' ? 'Choose a title in Discover and save it to your inbox. Saving does not start a download.' : filtersActive ? (more ? 'No matches on the pages loaded so far. Explore more or change your filters.' : 'Try changing or clearing your filters.') : 'Try another title or switch between movies and TV shows.'}</p></div>}
         {view === 'discover' && more && !error && <div className="load-more"><button className="secondary" disabled={loading || !pageComplete} onClick={() => { if (!loading && pageComplete) setPage(p => p + 1); }}>{loading ? 'Finding more…' : 'Explore more'}<Icon name="arrow" size={18}/></button></div>}
       </>
@@ -387,8 +592,8 @@ function App() {
     <footer><span className="footer-brand">CouchCue<span> — A little less browsing. A little more watching.</span></span><a className="footer-github" href="https://github.com/GMarsh0218/CouchCue" target="_blank" rel="noreferrer" aria-label="CouchCue on GitHub" title="CouchCue on GitHub"><Icon name="github" size={22}/></a></footer>
     <div className="mobile-nav"><button disabled={!connected} className={view === 'discover' ? 'active' : ''} onClick={() => { changeView('discover'); window.scrollTo({top: 0, behavior: 'smooth'}); }}><Icon name="search"/>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox"/>Inbox</button><button disabled={!connected} className={view === 'torrents' ? 'active' : ''} onClick={() => changeView('torrents')}><Icon name="download"/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'active' : ''} onClick={() => changeView('options')}><Icon name="computer"/>Settings</button></div>
 
-    {pairOpen && <Dialog onClose={() => setPairOpen(false)} label="Connect your computer"><span className="dialog-symbol"><Icon name="computer" size={32}/></span><h2>{computer ? 'Computer connected' : 'Connect to your computer'}</h2><p>Enter the connection code shown in Couch Cue on your computer. Keep both devices on the same Wi-Fi network.</p>{computer && <div className="paired-note"><span className="status-dot"/> Connected to <b>{computer}</b></div>}<form onSubmit={pair}><label htmlFor="pair-code">Connection code</label><input id="pair-code" autoComplete="off" autoCapitalize="none" spellCheck="false" value={codeInput} onChange={e => setCodeInput(e.target.value)} placeholder="Enter connection code" required/><small>This browser remembers the code until the session ends.</small>{pairError && <p className="error-text" role="alert">{pairError}</p>}<button className="primary full" disabled={pairing}>{pairing ? 'Connecting…' : 'Connect'}<Icon name="arrow" size={18}/></button></form>{computer && <button className="disconnect" onClick={() => { currentCode.current = ''; sessionStorage.removeItem('couch-code'); setCode(''); setComputer(''); setReconnecting(false); setItems([]); setInbox([]); setPairOpen(false); }}>Disconnect this browser</button>}</Dialog>}
-    {connected && selected && <Dialog wide label={selected.title} onClose={() => { if (!sending && !downloadSending) setSelected(null); }}><div className="detail-poster"><Poster item={selected}/></div><div className="detail-content">{reconnecting && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}<div className="eyebrow">{selected.kind === 'tv' ? 'TELEVISION SERIES' : 'FEATURE FILM'}</div><h2>{selected.title}</h2><div className="detail-meta">{selected.year || 'Year unknown'}{selected.runtime > 0 && <> · {selected.runtime} min{selected.kind === 'tv' ? ' / episode' : ''}</>}{selected.rating > 0 && <span className="detail-rating">★ {Number(selected.rating).toFixed(1)}</span>}</div><div className="genre-list">{selected.genres?.map(g => <span key={g}>{g}</span>)}</div><p className="synopsis">{selected.summary || 'The catalog hasn’t added a synopsis for this title yet.'}</p>{selected.imdbId && <a className="imdb-link" href={`https://www.imdb.com/title/${selected.imdbId}/`} target="_blank" rel="noreferrer">View on IMDb ↗</a>}{selected.kind === 'tv' && <div className="season-picker">
+    {pairOpen && <Dialog onClose={() => setPairOpen(false)} label="Connect your computer"><span className="dialog-symbol"><Icon name="computer" size={32}/></span><h2>{computer ? 'Computer connected' : 'Connect to your computer'}</h2><p>Enter the connection code shown in Couch Cue on your computer. Keep both devices on the same Wi-Fi network.</p>{computer && <div className="paired-note"><span className="status-dot"/> Connected to <b>{computer}</b></div>}<form onSubmit={pair}><label htmlFor="pair-code">Connection code</label><input id="pair-code" autoComplete="off" autoCapitalize="none" spellCheck="false" value={codeInput} onChange={e => setCodeInput(e.target.value)} placeholder="Enter connection code" required/><small>This browser remembers the code until the session ends.</small>{pairError && <p className="error-text" role="alert">{pairError}</p>}<button className="primary full" disabled={pairing}>{pairing ? 'Connecting…' : 'Connect'}<Icon name="arrow" size={18}/></button></form>{computer && <button className="disconnect" onClick={() => { currentCode.current = ''; sessionStorage.removeItem('couch-code'); clearCaches(); setCode(''); setComputer(''); setReconnecting(false); setItems([]); setInbox([]); setPairOpen(false); }}>Disconnect this browser</button>}</Dialog>}
+    {connected && selected && <Dialog wide label={selected.title} onClose={() => { if (!sending && !downloadSending) setSelected(null); }}><div className="detail-poster"><Poster item={selected} variant="detail" priority/></div><div className="detail-content">{reconnecting && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}<div className="eyebrow">{selected.kind === 'tv' ? 'TELEVISION SERIES' : 'FEATURE FILM'}</div><h2>{selected.title}</h2><div className="detail-meta">{selected.year || 'Year unknown'}{selected.runtime > 0 && <> · {selected.runtime} min{selected.kind === 'tv' ? ' / episode' : ''}</>}{selected.rating > 0 && <span className="detail-rating">★ {Number(selected.rating).toFixed(1)}</span>}</div><div className="genre-list">{selected.genres?.map(g => <span key={g}>{g}</span>)}</div><p className="synopsis">{selected.summary || 'The catalog hasn’t added a synopsis for this title yet.'}</p>{selected.imdbId && <a className="imdb-link" href={`https://www.imdb.com/title/${selected.imdbId}/`} target="_blank" rel="noreferrer">View on IMDb ↗</a>}{selected.kind === 'tv' && <div className="season-picker">
   <label htmlFor="season-select">Choose a season</label>
   <select id="season-select" value={seasonId} disabled={seasonsLoading || sending || downloadSending} onChange={e => changeSeason(e.target.value)}>
     <option value="">All seasons</option>
@@ -398,7 +603,7 @@ function App() {
   {seasonsLoading && <small role="status">Loading seasons…</small>}
   {seasonError && <div className="error-text" role="alert">Could not load seasons. <button className="season-retry" onClick={() => setSeasonRetry(r => r + 1)}>Try again</button></div>}
   {!seasonsLoading && !seasonError && seasons.length === 0 && <small>No individual seasons are listed for this show yet.</small>}
-</div>}<ReleasePicker key={`${keyOf(selected)}-${seasonId}`} api={api} item={selected} seasonId={seasonId} seasons={seasons} seasonsLoading={seasonsLoading} engineReady={engineReady} engineError={engineError} downloadSending={downloadSending} setDownloadSending={setDownloadSending} openSettings={openSettings}/><div className="send-box"><button className="secondary full" disabled={(selected.kind === 'movie' && selected.receiptId && (selected.source === 'yts' || !selected.source)) || sending || sent || downloadSending || (selected.kind === 'tv' && (seasonsLoading || (seasonId && !seasons.some(s => s.id === seasonId))))} onClick={send}><Icon name={sent ? 'check' : 'inbox'} size={19}/>{sent ? 'Saved to inbox.' : sending ? 'Saving…' : 'Save to inbox'}</button>{selected.kind === 'movie' && selected.receiptId && (selected.source === 'yts' || !selected.source) && <p>To save this movie again, find its current listing in Discover.</p>}<small>Saves this selection in your inbox for later. Saving does not start a download. The inbox shows the newest 50 unique titles and seasons.</small>{sendError && <p className="error-text" role="alert">{sendError}</p>}{sendWarning && <p className="error-text" role="status">{sendWarning}</p>}</div></div></Dialog>}
+</div>}<ReleasePicker key={`${keyOf(selected)}-${seasonId}`} api={api} code={code} releasesCache={releasesCache} item={selected} seasonId={seasonId} seasons={seasons} seasonsLoading={seasonsLoading} engineReady={engineReady} engineError={engineError} downloadSending={downloadSending} setDownloadSending={setDownloadSending} openSettings={openSettings}/><div className="send-box"><button className="secondary full" disabled={(selected.kind === 'movie' && selected.receiptId && (selected.source === 'yts' || !selected.source)) || sending || sent || downloadSending || (selected.kind === 'tv' && (seasonsLoading || (seasonId && !seasons.some(s => s.id === seasonId))))} onClick={send}><Icon name={sent ? 'check' : 'inbox'} size={19}/>{sent ? 'Saved to inbox.' : sending ? 'Saving…' : 'Save to inbox'}</button>{selected.kind === 'movie' && selected.receiptId && (selected.source === 'yts' || !selected.source) && <p>To save this movie again, find its current listing in Discover.</p>}<small>Saves this selection in your inbox for later. Saving does not start a download. The inbox shows the newest 50 unique titles and seasons.</small>{sendError && <p className="error-text" role="alert">{sendError}</p>}{sendWarning && <p className="error-text" role="status">{sendWarning}</p>}</div></div></Dialog>}
   </>;
 }
 createRoot(document.getElementById('root')).render(<App/>);

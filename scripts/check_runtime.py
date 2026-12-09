@@ -5,9 +5,11 @@ import sys
 
 def check_runtime(smoke=False):
     import libtorrent as lt
-    version = importlib.metadata.version('libtorrent')
-    if version != '2.1.1':
-        raise RuntimeError(f'Expected libtorrent==2.1.1; found {version}.')
+    fast_version = str(getattr(lt, '__version__', '')).split('.')
+    if fast_version[:3] != ['2', '1', '1']:
+        version = importlib.metadata.version('libtorrent')
+        if version != '2.1.1':
+            raise RuntimeError(f'Expected libtorrent==2.1.1; found {version}.')
     if smoke:
         session = lt.session({
             'listen_interfaces': '', 'outgoing_interfaces': '',

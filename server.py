@@ -20,8 +20,8 @@ import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as HTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse
-from urllib.request import Request, urlopen
 from urllib.error import HTTPError
+import http_pool
 from on_selection import on_selection
 from magnets import tv_magnet
 from torrent_engine import TorrentEngine, TorrentError
@@ -40,13 +40,31 @@ DATA = ROOT / 'data'
 INTEGRATIONS = None
 RELEASES = None
 CACHE = {}
+_REMOTE_INFLIGHT = {}
 CACHE_LOCK = threading.Lock()
 FAILURES = {}
 DB_LOCK = threading.Lock()
 PAIRING_CODE = ''
+_PAIRING_DIGEST_CACHE = ('', hashlib.sha256(b'').digest())
 ENGINE = None
 STOPPING = False
 OPTIONS_LOCK = threading.Lock()
+_OPTIONS_CACHE = None
+_INBOX_CACHE = None
+_STATIC_CACHE = {}
+_STATIC_LOCK = threading.Lock()
+_SEARCH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix='catalog')
+_HOSTNAME = socket.gethostname()
+
+_PAIRING_RE = re.compile(r'[A-Za-z0-9]+')
+_HTML_TAG_RE = re.compile(r'<[^>]+>')
+_NUM_RE = re.compile(r'[0-9]{1,12}')
+_RECEIPT_RE = re.compile(r'[a-zA-Z0-9-]{1,80}')
+_REQUEST_ID_RE = re.compile(r'[a-zA-Z0-9-]{16,80}')
+_HEX_HASH_RE = re.compile(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})')
+_IMDB_RE = re.compile(r'tt[0-9]{5,12}')
+_COMPRESSIBLE_TYPES = ('text/', 'application/javascript', 'text/javascript', 'application/json', 'image/svg+xml')
+
 # Allow validated Unicode fields even when JSON uses surrogate-pair escapes.
 POST_BODY_LIMITS = {'/api/selections': 4096, '/api/inbox/remove': 4096, '/api/downloads': 48 * 1024,
                     '/api/options': 96 * 1024, '/api/downloads/move': 32 * 1024,
@@ -59,6 +77,8 @@ class ThreadingHTTPServer(HTTPServer):
     # Windows SO_REUSEADDR can let multiple app instances share a listening port.
     # Reserve it exclusively so phones always reach the instance shown in the terminal.
     allow_reuse_address = os.name != 'nt'
+    daemon_threads = True
+    request_queue_size = 64
 
     def server_bind(self):
         if os.name == 'nt':
@@ -68,7 +88,7 @@ class ThreadingHTTPServer(HTTPServer):
 
 @contextmanager
 def database():
-    connection = sqlite3.connect(DATA / 'inbox.sqlite3')
+    connection = sqlite3.connect(DATA / 'inbox.sqlite3', timeout=5.0)
     try:
         with connection:
             yield connection
@@ -76,14 +96,39 @@ def database():
         connection.close()
 
 
+def _db_stamp(path):
+    try:
+        st = path.stat()
+        base = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    wal = Path(str(path) + '-wal')
+    try:
+        wst = wal.stat()
+        return (base, wst.st_mtime_ns, wst.st_size)
+    except OSError:
+        return (base, 0, 0)
+
+
 def pairing_code_value(value):
-    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9]+', value):
+    if not isinstance(value, str) or not _PAIRING_RE.fullmatch(value):
         raise ValueError('Pairing code must contain one or more letters or numbers (A-Z, a-z, 0-9).')
     return value
 
 
+def _pairing_digest():
+    global _PAIRING_DIGEST_CACHE
+    code = PAIRING_CODE
+    cached_code, digest = _PAIRING_DIGEST_CACHE
+    if cached_code == code:
+        return digest
+    digest = hashlib.sha256(code.encode()).digest()
+    _PAIRING_DIGEST_CACHE = (code, digest)
+    return digest
+
+
 def init_storage(pairing_code=None):
-    global PAIRING_CODE, INTEGRATIONS, RELEASES
+    global PAIRING_CODE, INTEGRATIONS, RELEASES, _OPTIONS_CACHE, _INBOX_CACHE
     if pairing_code is not None:
         pairing_code_value(pairing_code)
     DATA.mkdir(exist_ok=True)
@@ -94,7 +139,11 @@ def init_storage(pairing_code=None):
     pairing_code_value(pairing_code)
     code_file.write_text(pairing_code, encoding='utf-8')
     PAIRING_CODE = pairing_code
+    _OPTIONS_CACHE = None
+    _INBOX_CACHE = None
     with database() as db:
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute('PRAGMA synchronous=NORMAL')
         db.execute('CREATE TABLE IF NOT EXISTS selections (id TEXT PRIMARY KEY, created TEXT, payload TEXT)')
         columns = {row[1] for row in db.execute('PRAGMA table_info(selections)')}
         if 'handler_status' not in columns:
@@ -103,6 +152,7 @@ def init_storage(pairing_code=None):
             db.execute('ALTER TABLE selections ADD COLUMN handler_warning TEXT')
         if 'removed' not in columns:
             db.execute('ALTER TABLE selections ADD COLUMN removed INTEGER NOT NULL DEFAULT 0')
+        db.execute('CREATE INDEX IF NOT EXISTS idx_selections_active ON selections(removed, created DESC)')
         db.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)')
         db.execute('CREATE TABLE IF NOT EXISTS movie_mappings (imdb TEXT PRIMARY KEY,tmdb TEXT NOT NULL)')
     INTEGRATIONS = IntegrationSettings(DATA)
@@ -122,12 +172,19 @@ def default_options():
 
 
 def download_options():
+    global _OPTIONS_CACHE
+    db_path = DATA / 'inbox.sqlite3'
+    stamp = _db_stamp(db_path)
+    cache = _OPTIONS_CACHE
+    if cache is not None and cache[0] == str(db_path) and cache[1] == stamp and stamp is not None:
+        return dict(cache[2])
     with database() as db:
         rows = dict(db.execute('SELECT key,value FROM settings'))
     result = default_options()
     for key in result:
         if key in rows:
             result[key] = json.loads(rows[key]) if key in ('downloadLimitKiB', 'uploadLimitKiB', 'maxDownloads', 'seedRatio') else rows[key]
+    _OPTIONS_CACHE = (str(db_path), _db_stamp(db_path), dict(result))
     return result
 
 
@@ -141,6 +198,7 @@ def checked_folder(value):
 
 
 def save_options(payload):
+    global _OPTIONS_CACHE
     if set(payload) - set(default_options()):
         raise ValueError('Unknown download setting.')
     with OPTIONS_LOCK:
@@ -172,7 +230,9 @@ def save_options(payload):
         except Exception:
             if applied:
                 ENGINE.update_settings(previous)
+            _OPTIONS_CACHE = None
             raise
+        _OPTIONS_CACHE = (str(DATA / 'inbox.sqlite3'), _db_stamp(DATA / 'inbox.sqlite3'), dict(values))
         return values
 
 
@@ -208,35 +268,55 @@ def browse_folders(value):
     path = Path(checked_folder(value))
     try:
         children = []
-        for child in path.iterdir():
-            try:
-                if child.is_dir():
-                    children.append({'name': child.name, 'path': str(child)})
-            except OSError:
-                continue
+        with os.scandir(path) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=True):
+                        children.append({'name': entry.name, 'path': entry.path})
+                except OSError:
+                    continue
     except OSError:
         raise ValueError('This folder cannot be browsed. Check PC permissions.') from None
+    children.sort(key=lambda item: item['name'].casefold())
     return {'path': str(path), 'parent': str(path.parent) if path.parent != path else '',
-            'items': sorted(children, key=lambda item: item['name'].casefold())}
+            'items': children}
 
 
 def remote_json(url):
+    now = time.monotonic()
     with CACHE_LOCK:
         cached = CACHE.get(url)
-        if cached and cached[0] > time.monotonic():
+        if cached and cached[0] > now:
+            CACHE.pop(url)
+            CACHE[url] = cached
             return cached[1]
-    req = Request(url, headers={'User-Agent': 'CouchCue/1.0', 'Accept': 'application/json'})
-    with urlopen(req, timeout=12) as response:
-        result = json.load(response)
-    with CACHE_LOCK:
-        if len(CACHE) > 300:
-            CACHE.clear()
-        CACHE[url] = (time.monotonic() + 300, result)
-    return result
+        pending = _REMOTE_INFLIGHT.get(url)
+        owner = pending is None
+        if owner:
+            pending = _REMOTE_INFLIGHT[url] = concurrent.futures.Future()
+    if not owner:
+        return pending.result()
+    try:
+        result = http_pool.get_json(url, {'User-Agent': 'CouchCue/1.0', 'Accept': 'application/json'},
+                                    timeout=12, max_bytes=8 * 1024 * 1024)
+        with CACHE_LOCK:
+            CACHE.pop(url, None)
+            if len(CACHE) >= 300:
+                CACHE.pop(next(iter(CACHE)))
+            CACHE[url] = (time.monotonic() + 300, result)
+        pending.set_result(result)
+        return result
+    except BaseException as exc:
+        pending.set_exception(exc)
+        raise
+    finally:
+        with CACHE_LOCK:
+            if _REMOTE_INFLIGHT.get(url) is pending:
+                _REMOTE_INFLIGHT.pop(url, None)
 
 
 def plain(value):
-    return html.unescape(re.sub('<[^>]+>', '', value or '')).strip()
+    return html.unescape(_HTML_TAG_RE.sub('', value or '')).strip()
 
 
 def movie_client():
@@ -244,10 +324,13 @@ def movie_client():
 
 
 def tv_item(s):
+    img = s.get('image') or {}
+    original = img.get('original')
+    medium = img.get('medium')
     return {'id': str(s['id']), 'kind': 'tv', 'source': 'tvmaze', 'title': s['name'],
             'year': (s.get('premiered') or '')[:4], 'rating': (s.get('rating') or {}).get('average'),
             'runtime': s.get('averageRuntime') or s.get('runtime'), 'genres': s.get('genres', []),
-            'poster': (s.get('image') or {}).get('original'), 'summary': plain(s.get('summary')),
+            'poster': original, 'posterThumb': medium or original, 'summary': plain(s.get('summary')),
             'imdbId': (s.get('externals') or {}).get('imdb'), 'language': s.get('language'),
             'status': s.get('status')}
 
@@ -268,7 +351,7 @@ def shows(query, page, sort):
         data = [r['show'] for r in remote_json('https://api.tvmaze.com/search/shows?' + urlencode({'q': query}))]
     else:
         try:
-            data = remote_json('https://api.tvmaze.com/shows?' + urlencode({'page': page - 1}))
+            data = list(remote_json('https://api.tvmaze.com/shows?' + urlencode({'page': page - 1})))
         except HTTPError as error:
             if error.code != 404:
                 raise
@@ -329,15 +412,28 @@ def catalog_filters(args):
 
 
 def search(query, kind, page, sort, filters=None):
-    tasks = []
     results = []
     warnings = []
     has_more = False
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        if kind in ('all', 'movie'):
-            tasks.append(('Movie', pool.submit(movies, query, page, sort, filters) if filters else pool.submit(movies, query, page, sort)))
-        if kind in ('all', 'tv'):
-            tasks.append(('TV', pool.submit(shows, query, page, sort)))
+    if kind == 'movie':
+        try:
+            items, has_more = movies(query, page, sort, filters) if filters else movies(query, page, sort)
+            results.append([item for item in items if matches_filters(item, filters)] if filters else items)
+        except IntegrationError as error:
+            warnings.append(str(error))
+        except Exception:
+            warnings.append('Movie catalog is unavailable. Try again shortly.')
+    elif kind == 'tv':
+        try:
+            items, has_more = shows(query, page, sort)
+            results.append([item for item in items if matches_filters(item, filters)] if filters else items)
+        except IntegrationError as error:
+            warnings.append(str(error))
+        except Exception:
+            warnings.append('TV catalog is unavailable. Try again shortly.')
+    else:
+        tasks = [('Movie', _SEARCH_POOL.submit(movies, query, page, sort, filters) if filters else _SEARCH_POOL.submit(movies, query, page, sort)),
+                 ('TV', _SEARCH_POOL.submit(shows, query, page, sort))]
         for label, task in tasks:
             try:
                 items, more = task.result()
@@ -347,12 +443,15 @@ def search(query, kind, page, sort, filters=None):
                 warnings.append(str(error))
             except Exception:
                 warnings.append(f'{label} catalog is unavailable. Try again shortly.')
-    # Interleave sources without losing each provider's relevance ordering.
-    merged = []
-    for index in range(max((len(r) for r in results), default=0)):
-        for items in results:
-            if index < len(items):
-                merged.append(items[index])
+    if len(results) == 1:
+        merged = results[0]
+    else:
+        # Interleave sources without losing each provider's relevance ordering.
+        merged = []
+        for index in range(max((len(r) for r in results), default=0)):
+            for items in results:
+                if index < len(items):
+                    merged.append(items[index])
     if sort == 'rating':
         merged.sort(key=lambda x: x.get('rating') or 0, reverse=True)
     elif sort == 'newest':
@@ -384,7 +483,8 @@ def handler_outcome(status, warning):
 
 def selection_key(item):
     def numeric(value):
-        return str(int(str(value))) if re.fullmatch(r'[0-9]{1,12}', str(value)) else str(value)
+        text = str(value)
+        return str(int(text)) if _NUM_RE.fullmatch(text) else text
     return (item.get('source') or ('yts' if item['kind'] == 'movie' else 'tvmaze'),
             item['kind'], numeric(item['id']), numeric((item.get('season') or {}).get('id', '')))
 
@@ -393,7 +493,7 @@ def title_reference(payload):
     """Validate a catalog/receipt reference without contacting any provider."""
     if 'receiptId' in payload:
         receipt_id = payload['receiptId']
-        if not isinstance(receipt_id, str) or not re.fullmatch(r'[a-zA-Z0-9-]{1,80}', receipt_id):
+        if not isinstance(receipt_id, str) or not _RECEIPT_RE.fullmatch(receipt_id):
             raise ValueError('Invalid saved selection.')
         if any(key in payload for key in ('source', 'kind', 'id', 'seasonId')):
             raise ValueError('Use either a saved selection or a catalog reference.')
@@ -406,10 +506,10 @@ def title_reference(payload):
     kind, source, item_id = payload.get('kind'), payload.get('source'), payload.get('id')
     if kind not in ('movie', 'tv') or source not in (('tmdb', 'yts') if kind == 'movie' else ('tvmaze',)):
         raise ValueError('Choose a title from the current catalog.')
-    if not isinstance(item_id, str) or not re.fullmatch(r'[0-9]{1,12}', item_id):
+    if not isinstance(item_id, str) or not _NUM_RE.fullmatch(item_id):
         raise ValueError('Invalid title ID.')
     season_id = payload.get('seasonId')
-    if season_id is not None and (kind != 'tv' or not isinstance(season_id, str) or not re.fullmatch(r'[0-9]{1,12}', season_id)):
+    if season_id is not None and (kind != 'tv' or not isinstance(season_id, str) or not _NUM_RE.fullmatch(season_id)):
         raise ValueError('Invalid season selection.')
     item = {'source': source, 'kind': kind, 'id': str(int(item_id))}
     if season_id is not None:
@@ -426,7 +526,7 @@ def resolved_reference(payload, for_release=False):
         if not for_release:
             return reference, None, binding
         imdb = reference.get('imdbId')
-        if not isinstance(imdb, str) or not re.fullmatch(r'tt[0-9]{5,12}', imdb):
+        if not isinstance(imdb, str) or not _IMDB_RE.fullmatch(imdb):
             raise IntegrationError('Find this movie in the current catalog to choose a release.', 'legacy_title_unmapped', 409)
         with database() as db:
             mapped = db.execute('SELECT tmdb FROM movie_mappings WHERE imdb=?', (imdb,)).fetchone()
@@ -450,7 +550,7 @@ def resolved_reference(payload, for_release=False):
 
 def selection_retry(payload):
     request_id = payload.get('requestId')
-    if not isinstance(request_id, str) or not re.fullmatch(r'[a-zA-Z0-9-]{16,80}', request_id):
+    if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
         raise ValueError('Invalid request ID')
     with DB_LOCK, database() as db:
         prior = db.execute('SELECT payload,handler_status,handler_warning FROM selections WHERE id=?', (request_id,)).fetchone()
@@ -468,6 +568,7 @@ def selection_retry(payload):
 
 def remove_inbox_item(receipt_id):
     """Hide every receipt for a saved title/season, retaining retry idempotency."""
+    global _INBOX_CACHE
     with DB_LOCK, database() as db:
         row = db.execute('SELECT payload,removed FROM selections WHERE id=?', (receipt_id,)).fetchone()
         if row:
@@ -478,11 +579,18 @@ def remove_inbox_item(receipt_id):
                 return {'removed': False, 'stale': True}
             if ids:
                 db.executemany('UPDATE selections SET removed=1 WHERE id=?', ids)
+                _INBOX_CACHE = None
     return {'removed': True}
 
 
 def inbox_items():
     """Show the latest receipt per title/season, including existing duplicates."""
+    global _INBOX_CACHE
+    db_path = DATA / 'inbox.sqlite3'
+    stamp = _db_stamp(db_path)
+    cache = _INBOX_CACHE
+    if cache is not None and cache[0] == str(db_path) and cache[1] == stamp and stamp is not None:
+        return [dict(item) for item in cache[2]]
     items, seen = [], set()
     with database() as db:
         rows = db.execute('SELECT id,created,payload,handler_status,handler_warning FROM selections WHERE removed=0 ORDER BY created DESC, rowid DESC')
@@ -492,16 +600,22 @@ def inbox_items():
             if key in seen:
                 continue
             seen.add(key)
-            item = {k: v for k, v in item.items() if k not in ('torrents', 'magnetUri')}
-            items.append({**item, 'source': selection_key(item)[0], 'receiptId': receipt_id, 'receivedAt': created,
-                          **handler_outcome(status, warning)})
+            item.pop('torrents', None)
+            item.pop('magnetUri', None)
+            item['source'] = key[0]
+            item['receiptId'] = receipt_id
+            item['receivedAt'] = created
+            item.update(handler_outcome(status, warning))
+            items.append(item)
             if len(items) == 50:
                 break
+    _INBOX_CACHE = (str(db_path), _db_stamp(db_path), [dict(item) for item in items])
     return items
 
 
 def receive_selection(item, request_id):
     """Persist once per request ID. Hooks run after durable receipt, not on retries."""
+    global _INBOX_CACHE
     now = datetime.now(timezone.utc).isoformat()
     with DB_LOCK, database() as db:
         prior = db.execute('SELECT payload,handler_status,handler_warning FROM selections WHERE id=?', (request_id,)).fetchone()
@@ -511,6 +625,7 @@ def receive_selection(item, request_id):
                 raise ValueError('Request ID was already used for another title or season')
             return {'receiptId': request_id, 'duplicate': True, **handler_outcome(prior[1], prior[2])}
         db.execute("INSERT INTO selections (id,created,payload,handler_status) VALUES (?,?,?,'pending')", (request_id, now, json.dumps(item)))
+        _INBOX_CACHE = None
     status, warning = 'succeeded', None
     try:
         on_selection({**item, 'receiptId': request_id, 'receivedAt': now})
@@ -520,10 +635,50 @@ def receive_selection(item, request_id):
         warning = 'Saved on your computer, but the custom Python handler failed.'
     with DB_LOCK, database() as db:
         db.execute('UPDATE selections SET handler_status=?,handler_warning=? WHERE id=?', (status, warning, request_id))
+        _INBOX_CACHE = None
     return {'receiptId': request_id, **handler_outcome(status, warning)}
 
 
+def _static_asset(path):
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    stamp = (st.st_mtime_ns, st.st_size)
+    key = str(path)
+    with _STATIC_LOCK:
+        cached = _STATIC_CACHE.get(key)
+        if cached is not None and cached[0] == stamp:
+            return cached
+    raw = path.read_bytes()
+    ctype = mimetypes.guess_type(key)[0] or 'application/octet-stream'
+    etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+    gz = None
+    if len(raw) >= 512 and ctype.startswith(_COMPRESSIBLE_TYPES):
+        compressed = http_pool.compress_gzip(raw, level=6)
+        if len(compressed) < len(raw):
+            gz = compressed
+    entry = (stamp, ctype, etag, raw, gz)
+    with _STATIC_LOCK:
+        if len(_STATIC_CACHE) >= 128:
+            _STATIC_CACHE.pop(next(iter(_STATIC_CACHE)))
+        _STATIC_CACHE[key] = entry
+    return entry
+
+
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+    def _accepts_gzip(self):
+        return 'gzip' in (self.headers.get('Accept-Encoding') or '').lower()
+
     def can_manage_folders(self):
         # Trust the socket peer, never Host, user-agent, or forwarded headers.
         address = ipaddress.ip_address(self.client_address[0])
@@ -536,9 +691,18 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def json_response(self, status, value):
-        body = json.dumps(value).encode()
+        body = json.dumps(value, separators=(',', ':')).encode()
+        compressed = False
+        if len(body) >= 512 and self._accepts_gzip():
+            gz = http_pool.compress_gzip(body, level=1)
+            if len(gz) < len(body):
+                body = gz
+                compressed = True
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
+        if compressed:
+            self.send_header('Content-Encoding', 'gzip')
+        self.send_header('Vary', 'Accept-Encoding')
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
@@ -559,7 +723,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(attempts) >= 10:
                 self.json_response(429, {'error': 'Too many pairing attempts. Wait one minute.'})
                 return False
-            if not hmac.compare_digest(hashlib.sha256(provided.encode()).digest(), hashlib.sha256(PAIRING_CODE.encode()).digest()):
+            if not hmac.compare_digest(hashlib.sha256(provided.encode()).digest(), _pairing_digest()):
                 FAILURES[ip] = attempts + [now]
                 self.json_response(401, {'error': 'Enter the pairing code shown on your computer.'})
                 return False
@@ -576,7 +740,7 @@ class Handler(BaseHTTPRequestHandler):
             args = parse_qs(parsed.query)
             try:
                 if parsed.path == '/api/status':
-                    return self.json_response(200, {'name': socket.gethostname(), 'online': True,
+                    return self.json_response(200, {'name': _HOSTNAME, 'online': True,
                                                    'torrentEngineReady': ENGINE is not None and ENGINE.ready,
                                                    'torrentEngineError': getattr(ENGINE, 'error', '') or '',
                                                    'canManageFolders': self.can_manage_folders(),
@@ -609,7 +773,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json_response(200, list_torrents(offset=offset))
                 if parsed.path == '/api/seasons':
                     show_id = args.get('showId', [''])[0]
-                    if not re.fullmatch(r'[0-9]{1,12}', show_id):
+                    if not _NUM_RE.fullmatch(show_id):
                         raise ValueError('Invalid show ID')
                     return self.json_response(200, {'items': show_seasons(show_id)})
                 if parsed.path == '/api/search':
@@ -631,16 +795,37 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_response(400, {'error': str(error)})
             except Exception:
                 return self.json_response(502, {'error': 'Could not reach the catalog. Please try again.'})
-        path = (ROOT / 'dist' / parsed.path.lstrip('/')).resolve()
-        if not path.is_relative_to((ROOT / 'dist').resolve()):
+        dist_root = (ROOT / 'dist').resolve()
+        path = (dist_root / parsed.path.lstrip('/')).resolve()
+        if not path.is_relative_to(dist_root):
             return self.json_response(403, {'error': 'Forbidden'})
+        is_fallback = False
         if not path.is_file():
-            path = ROOT / 'dist' / 'index.html'
-        if not path.exists():
+            path = dist_root / 'index.html'
+            is_fallback = True
+        asset = _static_asset(path)
+        if asset is None:
             return self.json_response(503, {'error': 'Run npm install and npm run build first.'})
-        body = path.read_bytes()
+        _, ctype, etag, raw, gz = asset
+        is_immutable = not is_fallback and parsed.path.startswith('/assets/')
+        cache_control = 'public, max-age=31536000, immutable' if is_immutable else 'no-cache'
+        inm = self.headers.get('If-None-Match', '')
+        if inm and (inm.strip() == etag or etag in [part.strip() for part in inm.split(',')]):
+            self.send_response(304)
+            self.send_header('ETag', etag)
+            self.send_header('Cache-Control', cache_control)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        use_gzip = gz is not None and self._accepts_gzip()
+        body = gz if use_gzip else raw
         self.send_response(200)
-        self.send_header('Content-Type', mimetypes.guess_type(str(path))[0] or 'application/octet-stream')
+        self.send_header('Content-Type', ctype)
+        if use_gzip:
+            self.send_header('Content-Encoding', 'gzip')
+        self.send_header('Vary', 'Accept-Encoding')
+        self.send_header('ETag', etag)
+        self.send_header('Cache-Control', cache_control)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
@@ -683,12 +868,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_response(200, {'ok': True})
             if path == '/api/inbox/remove':
                 receipt_id = payload.get('receiptId')
-                if set(payload) != {'receiptId'} or not isinstance(receipt_id, str) or not re.fullmatch(r'[a-zA-Z0-9-]{1,80}', receipt_id):
+                if set(payload) != {'receiptId'} or not isinstance(receipt_id, str) or not _RECEIPT_RE.fullmatch(receipt_id):
                     raise ValueError('Select a saved entry; only receiptId is accepted.')
                 return self.json_response(200, remove_inbox_item(receipt_id))
             if path in ('/api/downloads/pause', '/api/downloads/resume'):
                 torrent_id = payload.get('torrentId')
-                if set(payload) != {'torrentId'} or not isinstance(torrent_id, str) or not re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', torrent_id):
+                if set(payload) != {'torrentId'} or not isinstance(torrent_id, str) or not _HEX_HASH_RE.fullmatch(torrent_id):
                     raise ValueError('Select a valid torrent; only torrentId is accepted.')
                 engine = require_engine()
                 action = engine.pause if path.endswith('/pause') else engine.resume
@@ -697,12 +882,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.require_local_folders():
                     return
                 torrent_id = payload.get('torrentId')
-                if set(payload) != {'torrentId', 'choice'} or not isinstance(torrent_id, str) or not re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', torrent_id) or payload.get('choice') not in ('source', 'destination'):
+                if set(payload) != {'torrentId', 'choice'} or not isinstance(torrent_id, str) or not _HEX_HASH_RE.fullmatch(torrent_id) or payload.get('choice') not in ('source', 'destination'):
                     raise ValueError('Select a valid torrent and recovery location.')
                 return self.json_response(200, require_engine().recover_storage(torrent_id, payload['choice']))
             if path == '/api/downloads/remove':
                 torrent_id = payload.get('torrentId')
-                if not isinstance(torrent_id, str) or not re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', torrent_id):
+                if not isinstance(torrent_id, str) or not _HEX_HASH_RE.fullmatch(torrent_id):
                     raise ValueError('Select a valid torrent.')
                 if set(payload) - {'torrentId', 'deleteFiles'} or not isinstance(payload.get('deleteFiles', False), bool):
                     raise ValueError('Only torrentId and a boolean deleteFiles are accepted.')
@@ -711,7 +896,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.require_local_folders():
                     return
                 torrent_id = payload.get('torrentId')
-                if not isinstance(torrent_id, str) or not re.fullmatch(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', torrent_id):
+                if not isinstance(torrent_id, str) or not _HEX_HASH_RE.fullmatch(torrent_id):
                     raise ValueError('Select a valid torrent.')
                 key = payload.get('folder')
                 if key not in ('tvFolder', 'moviesFolder', 'custom'):
@@ -736,9 +921,9 @@ class Handler(BaseHTTPRequestHandler):
                     lambda torrent: engine.add(torrent, binding[1])))
             if set(payload) - {'source', 'kind', 'id', 'requestId', 'seasonId'}:
                 raise ValueError('Invalid selection fields.')
-            if payload.get('kind') not in ('movie', 'tv') or not isinstance(payload.get('id'), str) or not re.fullmatch(r'[0-9]{1,12}', payload['id']):
+            if payload.get('kind') not in ('movie', 'tv') or not isinstance(payload.get('id'), str) or not _NUM_RE.fullmatch(payload['id']):
                 raise ValueError('Invalid title')
-            if 'seasonId' in payload and (payload['kind'] != 'tv' or not isinstance(payload['seasonId'], str) or not re.fullmatch(r'[0-9]{1,12}', payload['seasonId'])):
+            if 'seasonId' in payload and (payload['kind'] != 'tv' or not isinstance(payload['seasonId'], str) or not _NUM_RE.fullmatch(payload['seasonId'])):
                 raise ValueError('Invalid season selection')
             retry = selection_retry(payload)
             if retry:

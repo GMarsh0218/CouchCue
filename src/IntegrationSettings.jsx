@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 
 const emptySecret = () => ({ action: 'keep', value: '' });
 
-export function IntegrationSettings({ api, canManageIntegrations = false }) {
+export function IntegrationSettings({ api, canManageIntegrations = false, onSaved }) {
   const [snapshot, setSnapshot] = useState(null);
   const [url, setUrl] = useState('');
   const [provider, setProvider] = useState('auto');
@@ -46,6 +46,7 @@ export function IntegrationSettings({ api, canManageIntegrations = false }) {
     const values = payload();
     const result = await api('/integrations', { method: 'POST', body: JSON.stringify(values) });
     apply(result);
+    onSaved?.();
     return result;
   }
   async function run(provider) {

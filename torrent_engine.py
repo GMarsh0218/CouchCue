@@ -11,6 +11,15 @@ import time
 from concurrent.futures import Future
 
 
+_UNSET = object()
+_DELETE_ALERTS = frozenset({'torrent_deleted_alert', 'torrent_delete_failed_alert'})
+_HANDLED_ALERTS = frozenset({
+    'save_resume_data_alert', 'save_resume_data_failed_alert', 'torrent_checked_alert',
+    'storage_moved_alert', 'storage_moved_failed_alert', 'torrent_finished_alert',
+    'metadata_received_alert', 'torrent_paused_alert', 'torrent_error_alert', 'file_error_alert',
+})
+
+
 def _safe_error(value):
     # Native exceptions and alerts may contain tracker secrets even without a URL.
     # Only our own fixed messages are safe to relay to paired clients.
@@ -93,6 +102,7 @@ class TorrentEngine:
     def close(self):
         with self._guard:
             self._closing = True
+            self._commands.put(None)
             thread = self._thread
         if thread and thread is not threading.current_thread():
             thread.join()
@@ -135,7 +145,8 @@ class TorrentEngine:
                 self.db.execute('ALTER TABLE torrents ADD COLUMN source BLOB')
             self.db.commit()
             self.session = self.lt.session(self._session_settings(self.settings))
-            for tid, record, blob in self.db.execute('SELECT id,record,resume FROM torrents').fetchall():
+            rows_loaded = self.db.execute('SELECT id,record,resume,source FROM torrents').fetchall()
+            for tid, record, blob, source in rows_loaded:
                 row = json.loads(record)
                 self._rows[tid] = row
                 if row.get('deletion_pending'):
@@ -143,34 +154,43 @@ class TorrentEngine:
                     row['deletion_failed'] = True
                     row['pause_reason'] = 'manual'
                     row['error'] = 'Deletion was interrupted. Files may remain; review them and retry removal.'
-                    self._save(tid)
+                    self._save(tid, commit=False)
                 try:
-                    self._restore(tid, row, blob)
+                    self._restore(tid, row, blob, source=source, commit=False)
                 except Exception as exc:
                     row['error'] = 'Recovery failed: ' + _safe_error(exc)
-                    self._save(tid)
+                    self._save(tid, commit=False)
+            if rows_loaded:
+                self.db.commit()
             with self._guard:
                 self.ready = not self._closing
             self._started.set()
             checkpoint = time.monotonic()
+            last_policy = checkpoint
             while True:
                 if self._closing and self._commands.empty():
                     break
                 try:
-                    method, args, future = self._commands.get(timeout=.2)
+                    item = self._commands.get(timeout=.2)
                 except queue.Empty:
-                    method = None
-                if method:
+                    item = None
+                method = None
+                if item is not None:
+                    method, args, future = item
                     try:
                         future.set_result(getattr(self, '_cmd_' + method)(*args))
                     except Exception as exc:
                         future.set_exception(exc if isinstance(exc, TorrentError) else TorrentError(_safe_error(exc)))
                 self._alerts()
-                self._recovery_metadata_alerts()
-                self._policy()
-                if time.monotonic() - checkpoint >= 30:
+                if self._recovery_fetches:
+                    self._recovery_metadata_alerts()
+                now = time.monotonic()
+                if method != 'list' or now - last_policy >= 0.2:
+                    self._policy()
+                    last_policy = now
+                if now - checkpoint >= 30:
                     self._checkpoint()
-                    checkpoint = time.monotonic()
+                    checkpoint = now
             self.session.pause()
             self._checkpoint()
             deadline = time.monotonic() + 10
@@ -196,10 +216,18 @@ class TorrentEngine:
                 self._lockfile.close()
             while True:
                 try:
-                    _, _, future = self._commands.get_nowait()
-                    future.set_exception(TorrentError(self.error or 'Torrent engine stopped.'))
+                    item = self._commands.get_nowait()
+                    if item is not None:
+                        _, _, future = item
+                        future.set_exception(TorrentError(self.error or 'Torrent engine stopped.'))
                 except queue.Empty:
                     break
+
+    def _alert_mask(self):
+        category = getattr(getattr(self.lt, 'alert', None), 'category_t', None)
+        if category is not None:
+            return int(category.error_notification | category.storage_notification | category.status_notification)
+        return 0x49
 
     def _session_settings(self, settings):
         downloads = max(1, int(settings.get('maxDownloads', 3)))
@@ -208,9 +236,9 @@ class TorrentEngine:
                 'active_downloads': downloads, 'active_seeds': 5, 'active_limit': downloads + 5,
                 'dont_count_slow_torrents': False,
                 'ignore_limits_on_local_network': False,
-                'alert_mask': 0x7fffffff}
+                'alert_mask': self._alert_mask()}
 
-    def _save(self, tid, blob=None):
+    def _save(self, tid, blob=None, *, commit=True):
         row = self._rows[tid]
         if blob is None:
             self.db.execute('INSERT INTO torrents(id,record) VALUES (?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record',
@@ -218,7 +246,8 @@ class TorrentEngine:
         else:
             self.db.execute('INSERT INTO torrents(id,record,resume) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET record=excluded.record,resume=excluded.resume',
                             (tid, json.dumps(row), blob))
-        self.db.commit()
+        if commit:
+            self.db.commit()
 
     def _hashes(self, hashes):
         result = {}
@@ -248,9 +277,13 @@ class TorrentEngine:
         except Exception as exc:
             raise TorrentError('Invalid torrent source.') from exc
 
-    def _restore(self, tid, row, blob, metadata_info=None):
-        source = self.db.execute('SELECT source FROM torrents WHERE id=?', (tid,)).fetchone()[0]
-        original, hashes = self._source_params(row.get('magnet'), source)
+    def _restore(self, tid, row, blob, metadata_info=None, *, source=_UNSET, pre_parsed=None, commit=True):
+        if source is _UNSET:
+            source = self.db.execute('SELECT source FROM torrents WHERE id=?', (tid,)).fetchone()[0]
+        if pre_parsed is not None:
+            original, hashes = pre_parsed
+        else:
+            original, hashes = self._source_params(row.get('magnet'), source)
         if tid not in hashes.values():
             raise TorrentError('Stored torrent identity does not match its source.')
         saved_hashes = row.get('hashes', {})
@@ -340,7 +373,7 @@ class TorrentEngine:
             self._stop(handle)
         if recheck or row.get('recovery_recheck') or (blob is None and source is not None):
             handle.force_recheck()
-        self._save(tid)
+        self._save(tid, commit=commit)
 
     def _cmd_add(self, torrent, kind):
         if kind not in ('movie', 'tv'):
@@ -388,7 +421,7 @@ class TorrentEngine:
         self.db.commit()  # Source and registry commit before native add or acknowledgement.
         self._rows[tid] = row
         try:
-            self._restore(tid, row, None)
+            self._restore(tid, row, None, source=source, pre_parsed=(params, hashes))
             self._request_resume(tid)
         except Exception as exc:
             row['error'] = 'Add failed: ' + _safe_error(exc)
@@ -608,7 +641,7 @@ class TorrentEngine:
                 if handle:
                     handle.set_flags(self.lt.torrent_flags.auto_managed)
                     handle.resume()
-                self._save(tid)
+                self._save(tid, commit=False)
         self._policy()
         self._checkpoint()
 
@@ -708,19 +741,21 @@ class TorrentEngine:
                 self._metadata_checkpoint.discard(tid)
 
     def _checkpoint(self, request_resume=True):
-        for tid in list(self._rows):
+        tids = list(self._rows)
+        for tid in tids:
             if tid in self._handles:
                 self._counters(tid, self._handles[tid].status())
-            self._save(tid)
+            self._save(tid, commit=False)
             if request_resume:
                 self._request_resume(tid)
+        if tids:
+            self.db.commit()
 
     def _alerts(self):
         for alert in self.session.pop_alerts():
-            handle = getattr(alert, 'handle', None)
-            tid = next((key for key, value in self._handles.items() if value == handle), None)
             name = type(alert).__name__
-            if name in ('torrent_deleted_alert', 'torrent_delete_failed_alert'):
+            if name in _DELETE_ALERTS:
+                handle = getattr(alert, 'handle', None)
                 tid = next((key for key, value in self._deleting.items() if value == handle), None)
                 if tid is None:
                     try:
@@ -740,6 +775,10 @@ class TorrentEngine:
                         row['error'] = 'File deletion failed. Files may remain; resume to recover or retry removal.'
                         self._save(tid)
                 continue
+            if name not in _HANDLED_ALERTS:
+                continue
+            handle = getattr(alert, 'handle', None)
+            tid = next((key for key, value in self._handles.items() if value == handle), None)
             if tid is None:
                 continue
             row = self._rows[tid]
