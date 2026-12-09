@@ -1,7 +1,10 @@
 """YTS movie catalog and server-owned magnet release choices."""
+from concurrent.futures import Future
 import html
 import os
 import re
+import threading
+import time
 from urllib.parse import urlencode, urlsplit
 
 from integration_errors import IntegrationError
@@ -16,22 +19,59 @@ YTS_TRACKERS = ('udp://tracker.opentrackr.org:1337/announce',
                 'udp://open.stealth.si:80/announce',
                 'udp://open.demonii.com:1337/announce')
 
+_CACHE = {}
+_INFLIGHT = {}
+_LOCK = threading.RLock()
+_MAX_CACHE = 256
+
 
 class YTSClient:
     def __init__(self, transport=None):
         self.base = os.environ.get('YTS_API_BASE', 'https://movies-api.accel.li/api/v2/').rstrip('/')
         self.transport = transport or _http_json
+        self._namespace = None if transport is None else object()
 
     def _get(self, endpoint, params):
         try:
             url = urlsplit(self.base)
             if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password or url.query or url.fragment:
                 raise ValueError('Invalid API base')
-            result = self.transport(self.base + '/' + endpoint + '?' + urlencode(params),
-                                    {'Accept': 'application/json', 'User-Agent': 'CouchCue/1.0'})
-            if not isinstance(result, dict) or result.get('status') != 'ok' or not isinstance(result.get('data'), dict):
-                raise ValueError('Invalid response')
-            return result['data']
+            query = urlencode(sorted(params.items()))
+            key = (self.base, self._namespace, endpoint, query)
+            now = time.monotonic()
+            with _LOCK:
+                cached = _CACHE.get(key)
+                if cached and cached[0] > now:
+                    _CACHE.pop(key)
+                    _CACHE[key] = cached
+                    return cached[1]
+                pending = _INFLIGHT.get(key)
+                owner = pending is None
+                if owner:
+                    pending = _INFLIGHT[key] = Future()
+            if not owner:
+                return pending.result()
+            try:
+                result = self.transport(self.base + '/' + endpoint + '?' + query,
+                                        {'Accept': 'application/json', 'User-Agent': 'CouchCue/1.0'})
+                if not isinstance(result, dict) or result.get('status') != 'ok' or not isinstance(result.get('data'), dict):
+                    raise ValueError('Invalid response')
+                data = result['data']
+                ttl = 300 if endpoint == 'movie_details.json' else 180
+                with _LOCK:
+                    _CACHE.pop(key, None)
+                    if len(_CACHE) >= _MAX_CACHE:
+                        _CACHE.pop(next(iter(_CACHE)))
+                    _CACHE[key] = (time.monotonic() + ttl, data)
+                pending.set_result(data)
+                return data
+            except BaseException as exc:
+                pending.set_exception(exc)
+                raise
+            finally:
+                with _LOCK:
+                    if _INFLIGHT.get(key) is pending:
+                        _INFLIGHT.pop(key, None)
         except Exception:
             raise IntegrationError('YTS is unavailable. Try again later.', 'upstream_unavailable', 502) from None
 
@@ -42,9 +82,11 @@ class YTSClient:
         def image(value):
             return value if isinstance(value, str) and value.startswith(('https://', 'http://')) else None
         summary = movie.get('description_full') or movie.get('summary') or ''
+        poster = image(movie.get('large_cover_image') or movie.get('medium_cover_image'))
+        thumb = image(movie.get('medium_cover_image') or movie.get('large_cover_image'))
         return {'id': str(movie['id']), 'source': 'yts', 'kind': 'movie', 'title': movie['title'],
                 'year': movie.get('year'), 'rating': movie.get('rating'), 'runtime': movie.get('runtime'),
-                'genres': movie.get('genres', []), 'poster': image(movie.get('large_cover_image') or movie.get('medium_cover_image')),
+                'genres': movie.get('genres', []), 'poster': poster, 'posterThumb': thumb,
                 'backdrop': image(movie.get('background_image_original')),
                 'summary': html.unescape(re.sub('<[^>]+>', '', summary)).strip(),
                 'imdbId': movie.get('imdb_code'), 'language': movie.get('language')}

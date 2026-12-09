@@ -1,4 +1,5 @@
 """Computer-side integration settings, separate from download engine options."""
+from concurrent.futures import Future
 from contextlib import contextmanager
 import hashlib
 import ipaddress
@@ -53,6 +54,10 @@ class IntegrationSettings:
         self.path = self.data_dir / 'integrations.sqlite3'
         self.guard = threading.RLock()
         self._availability = {}
+        self._probes = {}
+        self._probe_lock = threading.Lock()
+        self._saved_cache = None
+        self._gen_cache = None
         self.data_dir.mkdir(parents=True, exist_ok=True)
         with self._database() as db:
             db.execute('CREATE TABLE IF NOT EXISTS integrations (key TEXT PRIMARY KEY,value TEXT NOT NULL)')
@@ -68,16 +73,40 @@ class IntegrationSettings:
         finally:
             db.close()
 
-    def config(self):
-        with self.guard, self._database() as db:
+    def _stat_key(self):
+        try:
+            st = self.path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _saved_rows(self):
+        stat_key = self._stat_key()
+        if self._saved_cache is not None and self._saved_cache[0] == stat_key and stat_key is not None:
+            return self._saved_cache[1]
+        with self._database() as db:
             saved = {key: json.loads(value) for key, value in db.execute('SELECT key,value FROM integrations')}
-            values = {key: saved.get(key, value) for key, value in DEFAULTS.items()}
+        self._saved_cache = (self._stat_key(), saved)
+        return saved
+
+    def config(self):
+        with self.guard:
+            saved = self._saved_rows()
+            values = {key: list(saved[key]) if isinstance(saved.get(key), list) else saved.get(key, list(value) if isinstance(value, list) else value)
+                      for key, value in DEFAULTS.items()}
             for key, env in ENV.items():
                 if env in os.environ:
                     values[key] = os.environ[env]
-            values['effectiveReleaseProvider'] = self.effective_provider(values)
-            values['generation'] = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
-            return values
+        values['effectiveReleaseProvider'] = self.effective_provider(values)
+        cache_key = tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in sorted(values.items()))
+        gen_cache = self._gen_cache
+        if gen_cache is not None and gen_cache[0] == cache_key:
+            values['generation'] = gen_cache[1]
+        else:
+            generation = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+            self._gen_cache = (cache_key, generation)
+            values['generation'] = generation
+        return values
 
     def effective_provider(self, values):
         if values['releaseProvider'] != 'auto':
@@ -87,16 +116,33 @@ class IntegrationSettings:
         try:
             url = urlsplit(checked_url(values['prowlarrUrl']))
             address = (url.hostname, url.port or (443 if url.scheme == 'https' else 80))
-            cached = self._availability.get(address)
-            if cached and cached[0] > time.monotonic():
-                return cached[1]
+            with self._probe_lock:
+                cached = self._availability.get(address)
+                if cached and cached[0] > time.monotonic():
+                    return cached[1]
+                pending = self._probes.get(address)
+                owner = pending is None
+                if owner:
+                    pending = self._probes[address] = Future()
+            if not owner:
+                return pending.result()
             try:
-                with socket.create_connection(address, timeout=0.5):
-                    provider = 'prowlarr'
-            except OSError:
-                provider = 'yts'
-            self._availability = {address: (time.monotonic() + 10, provider)}
-            return provider
+                try:
+                    with socket.create_connection(address, timeout=0.5):
+                        provider = 'prowlarr'
+                except OSError:
+                    provider = 'yts'
+                with self._probe_lock:
+                    self._availability = {address: (time.monotonic() + 10, provider)}
+                pending.set_result(provider)
+                return provider
+            except BaseException as exc:
+                pending.set_exception(exc)
+                raise
+            finally:
+                with self._probe_lock:
+                    if self._probes.get(address) is pending:
+                        self._probes.pop(address, None)
         except ValueError:
             return 'yts'
 
@@ -157,6 +203,8 @@ class IntegrationSettings:
         with self.guard, self._database() as db:
             db.executemany('INSERT OR REPLACE INTO integrations VALUES (?,?)',
                            [(key, json.dumps(value)) for key, value in updates.items()])
+            self._saved_cache = None
+            self._gen_cache = None
         return self.snapshot(local=True)
 
     @contextmanager
