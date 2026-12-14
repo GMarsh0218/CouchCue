@@ -6,7 +6,7 @@ on your computer. Browse movies from YTS or TMDB and shows from TVmaze.
 
 ## Set up and start
 
-Windows setup uses **CPython 3.12 x64** and **Node.js 22.12+**. From this folder run:
+Windows setup uses **CPython 3.12 x64**, **Node.js 22.12+**, and **Rust** (`rustup` / `cargo`, pinned via `desktop/rust-toolchain.toml`). From this folder run:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Build-Tray.ps1
@@ -26,16 +26,12 @@ same box. Right-click the icon and choose **Quit Couch Cue** to stop the server
 and save download state. Quit waits up to 30 seconds for shutdown before forcing
 an unresponsive child process to exit. No HTTP shutdown endpoint is exposed.
 
-The desktop window is built in React and hosted by Electron, with a native Windows
-tray icon and folder picker. It shares the web app's settings form and Python backend.
-Keep the executable in this folder with `desktop-build`, `.venv`, the Python files,
-`dist`, and `data`. The small root executable launches the bundled Electron app;
-Node is needed only for setup and builds. Quit before rebuilding. Stop any terminal server before using the tray.
+The desktop window and system tray are built natively in Rust with [Rune](https://github.com/anomalyco/rune) (`desktop/`), with a native Windows tray icon, zero-GPU idle when hidden, and native folder picker. It shares the same Python backend and settings endpoints as the web app.
+Keep `Couch Cue.exe` in this folder with `.venv`, the Python files, `dist`, and `data`.
+Node and Rust are needed only for setup and builds. Quit before rebuilding. Stop any terminal server before using the tray.
 The launcher does not add itself to Windows Startup.
 
-For desktop development, run `npm run build` then `npm run tray`. Rebuild after
-editing the React UI. `npm run build:tray` bundles the Windows desktop runtime;
-`Build-Tray.ps1` also sets up Python and creates the root `Couch Cue.exe` launcher.
+For desktop development, run `npm run build` then `npm run tray`. `npm run build:tray` builds the web app and compiles the native Rune release binary to `Couch Cue.exe`; `Build-Tray.ps1` also sets up Python. Run `npm run test:tray` to run the Rust desktop and headless Rune UI test suite.
 
 For a terminal launch, double-click `Start.cmd` or run `.\Start.cmd` in PowerShell.
 It performs setup if needed, installs web dependencies on first use, builds the
