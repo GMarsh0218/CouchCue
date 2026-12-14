@@ -100,6 +100,7 @@ async fn restart_uses_verified_pieces_but_recovery_and_readd_recheck() {
     let dest = root.join("moved");
     fs::create_dir(&dest).unwrap();
     recovered.relocate(&id, dest.to_str().unwrap()).await.unwrap();
+    let dest = resolve_clean_path(&dest).unwrap();
     timeout(Duration::from_secs(5), async {
         loop {
             let row = recovered.list_torrents(1, 0).unwrap().items.remove(0);
