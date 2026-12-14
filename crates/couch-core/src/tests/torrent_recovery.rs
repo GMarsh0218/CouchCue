@@ -1,0 +1,358 @@
+use super::*;
+use crate::server::AppBackend;
+use sha1::{Digest, Sha1};
+use std::{fs, path::Path};
+use tokio::time::{sleep, timeout};
+
+const FAIL_UPDATE: &str = "CREATE TRIGGER fail_update BEFORE UPDATE ON torrents
+    BEGIN SELECT RAISE(ABORT, 'update failed'); END;";
+
+fn source(name: &[u8]) -> ResolvedTorrentSource {
+    let mut bytes = format!("d4:infod6:lengthi4e4:name{}:", name.len()).into_bytes();
+    bytes.extend(name);
+    bytes.extend(b"12:piece lengthi16384e6:pieces20:");
+    bytes.extend(Sha1::digest(b"data"));
+    bytes.extend(b"ee");
+    ResolvedTorrentSource {
+        torrent_bytes: Some(bytes),
+        magnet_uri: None,
+        hash: None,
+        expected_hashes: HashMap::new(),
+        title: None,
+    }
+}
+
+async fn isolated(root: &Path, mode: &str) -> Arc<TorrentEngine> {
+    let settings = DownloadOptions {
+        download_folder: root.join("downloads").to_string_lossy().into_owned(),
+        seeding_mode: mode.into(),
+        ..Default::default()
+    };
+    TorrentEngine::start_with_config(root, settings, EngineConfig { isolated: true })
+        .await
+        .unwrap()
+}
+
+async fn completed(engine: &Arc<TorrentEngine>, root: &Path) -> (String, PathBuf) {
+    let src = source(b"done.bin");
+    let meta = parse_torrent_bytes(src.torrent_bytes.as_ref().unwrap()).unwrap();
+    let id = &meta.hashes["v1"];
+    let dir = root.join("downloads/.couchcue-staging").join(id);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("done.bin");
+    fs::write(&file, b"data").unwrap();
+    engine.add(src, "movie").await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !engine.list_torrents(1, 0).unwrap().items[0].is_finished {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("could not verify local payload");
+    (id.clone(), file)
+}
+
+#[tokio::test]
+async fn interrupted_move_preserves_both_copies_until_folder_selection() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let engine = isolated(root, "unlimited").await;
+    let (id, source) = completed(&engine, root).await;
+    engine.close().await;
+    drop(engine);
+
+    // The manifest expects four bytes. Opening the source would truncate it.
+    let destination = root.join("movies");
+    fs::create_dir(&destination).unwrap();
+    let target = destination.join("done.bin");
+    fs::write(&source, b"ORIGINAL").unwrap();
+    fs::write(&target, b"data").unwrap();
+    {
+        let db = Connection::open(root.join("torrents.sqlite3")).unwrap();
+        db.execute(
+            "UPDATE torrents SET record=json_set(record, '$.moving_to', ?1, '$.destination', ?1)
+             WHERE id=?2",
+            rusqlite::params![destination.to_str().unwrap(), id],
+        )
+        .unwrap();
+    }
+
+    // Cover both the interrupted move and the saved conflict on the next launch.
+    for launch in 1..=2 {
+        let engine = isolated(root, "unlimited").await;
+        let row = engine.list_torrents(1, 0).unwrap().items.remove(0);
+        assert_eq!(row.pause_reason, "storage_error");
+        assert!(engine.resume(&id).await.is_err());
+        assert_eq!(engine.session().with_torrents(|it| it.count()), 0);
+        assert_eq!(fs::read(&source).unwrap(), b"ORIGINAL");
+        assert_eq!(fs::read(&target).unwrap(), b"data");
+        if launch == 2 {
+            engine.recover_storage(&id, "destination").await.unwrap();
+            let handle = engine
+                .session()
+                .with_torrents(|it| it.next().unwrap().1.clone());
+            timeout(Duration::from_secs(5), handle.wait_until_initialized())
+                .await
+                .unwrap()
+                .unwrap();
+            let row = engine.list_torrents(1, 0).unwrap().items.remove(0);
+            assert_eq!(PathBuf::from(row.download_location), destination);
+            assert_eq!(row.pause_reason, "manual");
+            assert!(row.is_finished);
+            assert_eq!(fs::read(&source).unwrap(), b"ORIGINAL");
+            assert_eq!(fs::read(&target).unwrap(), b"data");
+        }
+        engine.close().await;
+    }
+}
+
+#[tokio::test]
+async fn stop_sharing_survives_sqlite_write_failure() {
+    let tmp = TempDir::new().unwrap();
+    let engine = isolated(tmp.path(), "stop").await;
+    let db = Connection::open(tmp.path().join("torrents.sqlite3")).unwrap();
+    db.execute_batch(FAIL_UPDATE).unwrap();
+    let (id, _) = completed(&engine, tmp.path()).await;
+
+    timeout(Duration::from_secs(5), async {
+        while !engine
+            .session()
+            .with_torrents(|it| it.next().unwrap().1.is_paused())
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the native session must stop even when SQLite rejects the pause");
+    let row = engine.list_torrents(1, 0).unwrap().items.remove(0);
+    assert_eq!(row.pause_reason, "seeding_stopped");
+    db.execute_batch("DROP TRIGGER fail_update").unwrap();
+    engine.close().await;
+    let saved: String = db
+        .query_row("SELECT record FROM torrents WHERE id=?1", [&id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&saved).unwrap()["pause_reason"],
+        "seeding_stopped"
+    );
+}
+
+#[tokio::test]
+async fn rejected_settings_leave_native_limits_pauses_and_destination_unchanged() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let original = root.join("downloads");
+    let rejected = root.join("other");
+    fs::create_dir_all(&original).unwrap();
+    fs::create_dir_all(&rejected).unwrap();
+    let inbox = Connection::open(root.join("inbox.sqlite3")).unwrap();
+    inbox
+        .execute_batch(
+            "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);
+        INSERT INTO settings VALUES ('seedingMode', 'stop');",
+        )
+        .unwrap();
+    inbox
+        .execute(
+            "INSERT INTO settings VALUES ('downloadFolder', ?1)",
+            [original.to_str().unwrap()],
+        )
+        .unwrap();
+    drop(inbox);
+    let app = AppBackend::initialize(&ServerOptions {
+        data_dir: Some(root.to_path_buf()),
+        pairing_code: Some("test".into()),
+        isolated_torrent_engine: true,
+        ..ServerOptions::for_root(root.to_path_buf())
+    })
+    .await
+    .unwrap();
+    let engine = app.require_engine().unwrap();
+    completed(engine, root).await;
+    timeout(Duration::from_secs(5), async {
+        while engine.list_torrents(1, 0).unwrap().items[0].pause_reason != "seeding_stopped" {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let db = Connection::open(root.join("torrents.sqlite3")).unwrap();
+    db.execute_batch(FAIL_UPDATE).unwrap();
+    let old_options = app.download_options();
+    let old_limits = engine.session().ratelimits.get_config();
+    let changes = json!({
+        "downloadFolder": rejected, "downloadLimitKiB": 500, "uploadLimitKiB": 100,
+        "seedingMode": "unlimited", "maxDownloads": 1
+    });
+    assert!(
+        app.save_options(changes.as_object().unwrap())
+            .await
+            .is_err()
+    );
+    db.execute_batch("DROP TRIGGER fail_update").unwrap();
+    assert_eq!(app.download_options(), old_options);
+    assert_eq!(engine.session().ratelimits.get_config(), old_limits);
+    assert!(
+        engine
+            .session()
+            .with_torrents(|it| it.next().unwrap().1.is_paused())
+    );
+
+    let ack = engine.add(source(b"next.bin"), "movie").await.unwrap();
+    let rows = engine.list_torrents(10, 0).unwrap().items;
+    let added = rows
+        .iter()
+        .find(|r| r.torrent_id == ack.torrent_id)
+        .unwrap();
+    assert!(Path::new(&added.download_location).starts_with(&original));
+    app.save_options(changes.as_object().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.session().ratelimits.get_upload_bps().unwrap().get(),
+        100 * 1024
+    );
+    assert!(
+        engine.list_torrents(1, 0).unwrap().items[0]
+            .pause_reason
+            .is_empty()
+    );
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_filenames_match_storage_for_move_and_delete() {
+    let tmp = TempDir::new().unwrap();
+    let engine = isolated(tmp.path(), "unlimited").await;
+    let src = source(b"caf\xe9.bin");
+    let meta = parse_torrent_bytes(src.torrent_bytes.as_ref().unwrap()).unwrap();
+    let dir = tmp
+        .path()
+        .join("downloads/.couchcue-staging")
+        .join(&meta.hashes["v1"]);
+    fs::create_dir_all(&dir).unwrap();
+    let name = "caf\u{e9}.bin";
+    let unrelated = dir.join("caf\u{fffd}.bin");
+    fs::write(&unrelated, b"other").unwrap();
+    fs::write(dir.join(name), b"data").unwrap();
+    let id = engine.add(src, "movie").await.unwrap().torrent_id;
+    let dest = tmp.path().join("movies");
+    fs::create_dir(&dest).unwrap();
+    engine.relocate(&id, dest.to_str().unwrap()).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let row = engine.list_torrents(1, 0).unwrap().items.remove(0);
+            if row.is_finished && !row.moving && Path::new(&row.download_location) == dest {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::read(dest.join(name)).unwrap(), b"data");
+    engine.remove(&id, true).await.unwrap();
+    assert!(!dest.join(name).exists());
+    assert_eq!(fs::read(unrelated).unwrap(), b"other");
+    engine.close().await;
+
+    let multi = b"d4:infod5:filesld6:lengthi4e4:pathl8:caf\xe9.bineee4:name4:show12:piece lengthi16384e6:pieces20:01234567890123456789ee";
+    assert_eq!(
+        parse_torrent_bytes(multi).unwrap().relative_files,
+        [PathBuf::from("show").join(name)]
+    );
+}
+
+#[tokio::test]
+async fn unresolved_magnet_does_not_forget_kept_data_on_delete() {
+    let tmp = TempDir::new().unwrap();
+    let engine = isolated(tmp.path(), "unlimited").await;
+    let (id, file) = completed(&engine, tmp.path()).await;
+    engine.remove(&id, false).await.unwrap();
+    let magnet = ResolvedTorrentSource {
+        torrent_bytes: None,
+        magnet_uri: Some(format!("magnet:?xt=urn:btih:{id}")),
+        hash: None,
+        expected_hashes: HashMap::new(),
+        title: None,
+    };
+    engine.add(magnet, "movie").await.unwrap();
+    engine.pause(&id).await.unwrap();
+    let err = engine.remove(&id, true).await.unwrap_err();
+    assert!(err.0.contains("metadata"));
+    assert_eq!(engine.list_torrents(1, 0).unwrap().total, 1);
+    assert_eq!(fs::read(&file).unwrap(), b"data");
+    engine.remove(&id, false).await.unwrap();
+    engine.add(source(b"done.bin"), "movie").await.unwrap();
+    engine.remove(&id, true).await.unwrap();
+    assert!(!file.exists());
+    engine.close().await;
+}
+
+#[tokio::test]
+async fn failed_registry_delete_does_not_recreate_files_on_restart() {
+    let tmp = TempDir::new().unwrap();
+    let engine = isolated(tmp.path(), "unlimited").await;
+    let (id, file) = completed(&engine, tmp.path()).await;
+    let db = Connection::open(tmp.path().join("torrents.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_delete BEFORE DELETE ON torrents
+        BEGIN SELECT RAISE(ABORT, 'delete failed'); END;",
+    )
+    .unwrap();
+    assert!(engine.remove(&id, true).await.is_err());
+    assert!(!file.exists());
+    db.execute_batch("DROP TRIGGER fail_delete").unwrap();
+    engine.close().await;
+
+    let restarted = isolated(tmp.path(), "unlimited").await;
+    assert_eq!(restarted.session().with_torrents(|it| it.count()), 0);
+    assert!(!file.exists());
+    assert_eq!(
+        restarted.list_torrents(1, 0).unwrap().items[0].state,
+        "Error"
+    );
+    restarted.remove(&id, true).await.unwrap();
+    assert_eq!(restarted.list_torrents(1, 0).unwrap().total, 0);
+    restarted.close().await;
+}
+
+#[tokio::test]
+async fn failed_retry_preserves_error_and_retry_action() {
+    let tmp = TempDir::new().unwrap();
+    // Simulate an invalid source persisted by an earlier version.
+    let db = Connection::open(tmp.path().join("torrents.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE torrents (id TEXT PRIMARY KEY, record TEXT NOT NULL, source BLOB)",
+    )
+    .unwrap();
+    let id = "a".repeat(40);
+    let bytes = b"d4:infod6:lengthi4e4:name7:bad.binee";
+    db.execute(
+        "INSERT INTO torrents VALUES (?1, ?2, ?3)",
+        rusqlite::params![id, r#"{"error":"Add failed"}"#, bytes.as_slice()],
+    )
+    .unwrap();
+    let engine = isolated(tmp.path(), "unlimited").await;
+    for _ in 0..2 {
+        assert!(engine.resume(&id).await.is_err());
+        let row = engine.list_torrents(1, 0).unwrap().items.remove(0);
+        assert_eq!(row.state, "Error");
+        assert_eq!(row.action.as_deref(), Some("retry"));
+        assert!(!row.error.is_empty());
+        let saved: String = db
+            .query_row("SELECT record FROM torrents WHERE id=?1", [&id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&saved).unwrap()["error"],
+            row.error
+        );
+        assert_eq!(engine.session().with_torrents(|it| it.count()), 0);
+    }
+    engine.close().await;
+}

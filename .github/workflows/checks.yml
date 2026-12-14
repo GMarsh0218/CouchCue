@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  python-and-build:
+  rust-and-build:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
@@ -20,14 +20,15 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: node scripts/setup-python.cjs
+      - name: Install Rust toolchain
+        run: rustup show
       - run: npm ci
-      - run: npm test
-      - run: node --test tests/launcher.test.cjs
       - run: npm run build
+      - name: Run Rust core tests
+        run: cargo test -p couch-core
+      - name: Run Rust desktop tests (Windows)
+        if: matrix.os == 'windows-latest'
+        run: npm run test:tray
 
   browser:
     runs-on: ubuntu-latest

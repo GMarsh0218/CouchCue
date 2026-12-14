@@ -1,0 +1,29 @@
+[package]
+name = "couch-cue-desktop"
+version = "1.0.0"
+edition = "2024"
+description = "Couch Cue native desktop app built with Rune"
+
+[[bin]]
+name = "couch-cue"
+path = "src/main.rs"
+
+[dependencies]
+couch-core = { path = "../crates/couch-core" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "4b9cbef96c08ffeec59de0081647ad48e0221da9", features = ["native-file-dialog"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false }
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
