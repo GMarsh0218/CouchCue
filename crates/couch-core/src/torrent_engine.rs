@@ -19,7 +19,8 @@ use librqbit::api::TorrentIdOrHash;
 use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode,
-    ListenerOptions, ManagedTorrent, Session, SessionOptions, TorrentStatsState,
+    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
+    TorrentStatsState,
 };
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
@@ -92,8 +93,39 @@ impl Default for DownloadOptions {
     }
 }
 
+// librqbit's bitfields are keyed only by v1 hash. Bind our snapshot to the
+// actual payload too, before librqbit can create or resize any files.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ResumeSnapshot {
+    hash: String,
+    path: String,
+    files: Vec<(u64, Duration)>,
+    pieces: String,
+}
+
+// A malformed or obsolete cache must never make a registry row unreadable.
+fn read_snapshot<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ResumeSnapshot>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
+fn payload_stamp(path: &str, meta: &ParsedTorrentMeta) -> Option<Vec<(u64, Duration)>> {
+    meta.relative_files
+        .iter()
+        .map(|rel| {
+            let file = std::fs::metadata(Path::new(path).join(rel)).ok()?;
+            let modified = file.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            file.is_file().then_some((file.len(), modified))
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct TorrentRow {
+    #[serde(default, deserialize_with = "read_snapshot", skip_serializing_if = "Option::is_none")]
+    fastresume: Option<ResumeSnapshot>,
     #[serde(default)]
     magnet: Option<String>,
     #[serde(default)]
@@ -229,6 +261,7 @@ pub struct TorrentEngine {
     error: Mutex<String>,
     lock_file: Mutex<Option<File>>,
     session: Arc<Session>,
+    session_dir: tempfile::TempDir,
     state: Arc<Mutex<EngineState>>,
     op_lock: Arc<AsyncMutex<()>>,
     cancel: CancellationToken,
@@ -313,12 +346,10 @@ impl TorrentEngine {
         let _ = std::fs::create_dir_all(&staging_default);
 
         let cancel = CancellationToken::new();
-        let session_opts = if config.isolated {
+        let mut session_opts = if config.isolated {
             SessionOptions {
                 dht: None,
                 disable_trackers: false,
-                fastresume: false,
-                persistence: None,
                 listen: Some(ListenerOptions {
                     mode: ListenerMode::TcpOnly,
                     listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -339,8 +370,6 @@ impl TorrentEngine {
                     ..Default::default()
                 }),
                 disable_trackers: false,
-                fastresume: false,
-                persistence: None,
                 listen: Some(ListenerOptions {
                     mode: ListenerMode::TcpAndUtp,
                     listen_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
@@ -355,6 +384,16 @@ impl TorrentEngine {
             }
         };
 
+        // 9.1 couples BitVFactory to session persistence and auto-adds every
+        // session.json entry. Never open an old registry, even after a crash.
+        let session_dir = tempfile::Builder::new()
+            .prefix("rqbit-")
+            .tempdir_in(&data_dir)
+            .map_err(|_| TorrentError::new(generic_engine_error()))?;
+        session_opts.fastresume = true;
+        session_opts.persistence = Some(SessionPersistenceConfig::Json {
+            folder: Some(session_dir.path().to_owned()),
+        });
         let session = Session::new_with_opts(staging_default, session_opts)
             .await
             .map_err(|_| TorrentError::new(generic_engine_error()))?;
@@ -367,6 +406,7 @@ impl TorrentEngine {
             error: Mutex::new(String::new()),
             lock_file: Mutex::new(Some(lock_file)),
             session,
+            session_dir,
             state: Arc::new(Mutex::new(EngineState {
                 settings,
                 rows: HashMap::new(),
@@ -385,6 +425,8 @@ impl TorrentEngine {
             bg_handle: Mutex::new(None),
         });
 
+        // Serialize attachment with magnet callbacks (JSON IDs use max + 1).
+        let startup = engine.op_lock.lock().await;
         // Restore all persisted torrents from SQLite (migrating cached metadata from
         // legacy libtorrent `resume` blobs when `source` is absent).
         for (tid, record_json, resume_opt, source_opt) in loaded_rows {
@@ -433,10 +475,11 @@ impl TorrentEngine {
                     r.error = format!("Recovery failed: {}", safe_error_msg(&err));
                 }
             }
-            engine.save_row(&tid).await?;
         }
-
+        // Commit migrations, recovery decisions and consumed snapshots together.
+        engine.checkpoint_all().await?;
         engine.enforce_policy().await;
+        drop(startup);
         engine.ready.store(true, Ordering::Release);
 
         // Background policy + checkpoint loop (200ms policy ticks, 30s checkpoints).
@@ -574,6 +617,19 @@ impl TorrentEngine {
         .await
     }
 
+    fn snapshot(&self, id: usize, path: &str, meta: &ParsedTorrentMeta) -> Option<ResumeSnapshot> {
+        // The disk flusher is asynchronous and session.delete removes its file.
+        let (bits, _) = librqbit::Api::new(self.session.clone(), None)
+            .api_dump_haves(TorrentIdOrHash::Id(id))
+            .ok()?;
+        Some(ResumeSnapshot {
+            hash: meta.hashes.get("v1")?.clone(),
+            path: path.to_owned(),
+            files: payload_stamp(path, meta)?,
+            pieces: hex::encode(bits.as_raw_slice()),
+        })
+    }
+
     async fn restore_torrent(
         self: &Arc<Self>,
         tid: &str,
@@ -588,6 +644,7 @@ impl TorrentEngine {
         };
 
         let mut row = row_snapshot;
+        let resume = row.fastresume.take();
         let parsed_opt = if let Some(ref bytes) = source_opt {
             let meta = parse_torrent_bytes(bytes)?;
             if !meta.hashes.values().any(|h| h == tid) {
@@ -635,6 +692,7 @@ impl TorrentEngine {
             row.recovery_paths = vec![row.path.clone(), row.destination.clone()];
         }
         if !row.moving_to.is_empty() {
+            row.recovery_recheck = true;
             let destination = row.moving_to.clone();
             let (source_files, target_files) = if let Some(ref meta) = parsed_opt {
                 let s = meta
@@ -652,7 +710,6 @@ impl TorrentEngine {
             };
             if target_files && !source_files {
                 row.path = destination;
-                row.recovery_recheck = true;
             } else if target_files && source_files {
                 let err_msg = format!(
                     "Interrupted move left files in both {} and {}. Keep both folders and resolve the move before resuming.",
@@ -687,10 +744,28 @@ impl TorrentEngine {
         }
         let should_pause = !row.pause_reason.is_empty();
         if let (Some(bytes), Some(meta)) = (source_opt, parsed_opt) {
-            if meta.hashes.get("v1").is_none() {
+            let Some(hash) = meta.hashes.get("v1") else {
                 return Err(TorrentError::new(
                     "This torrent only has a v2 info hash; v1 or hybrid torrents are required.",
                 ));
+            };
+            // JSON deletion is best-effort. Fail closed if a previous attachment
+            // left a bitmap we cannot invalidate (including remove and re-add).
+            let bitv = self.session_dir.path().join(format!("{hash}.bitv"));
+            match std::fs::remove_file(&bitv) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(TorrentError::new(generic_engine_error())),
+            }
+            if !row.recovery_recheck
+                && let Some(cache) = resume
+                && cache.hash == *hash
+                && cache.path == row.path
+                && payload_stamp(&row.path, &meta).as_ref() == Some(&cache.files)
+                && let Ok(bits) = hex::decode(cache.pieces)
+            {
+                std::fs::write(bitv, bits)
+                    .map_err(|_| TorrentError::new(generic_engine_error()))?;
             }
             let out_dir = meta.rqbit_output_folder(Path::new(&row.path));
             let _ = std::fs::create_dir_all(&out_dir);
@@ -1646,6 +1721,7 @@ impl TorrentEngine {
         };
 
         // Detach from librqbit first so file handles are closed on Windows before moving.
+        let resume = rqbit_id_opt.and_then(|id| self.snapshot(id, &old_path, &meta));
         if let Some(rq_id) = rqbit_id_opt {
             let _ = self.session.delete(TorrentIdOrHash::Id(rq_id), false).await;
         }
@@ -1669,11 +1745,19 @@ impl TorrentEngine {
                 return;
             }
             match move_res {
-                Ok(()) => {
+                Ok(renamed) => {
                     {
                         let mut st = engine.state.lock();
                         if let Some(r) = st.rows.get_mut(&tid_owned) {
                             r.path = dest_owned.clone();
+                            // Only direct renames preserve the verified files.
+                            // Copies, skipped files and interrupted moves rehash.
+                            if renamed {
+                                r.fastresume = resume.map(|mut cache| {
+                                    cache.path = dest_owned.clone();
+                                    cache
+                                });
+                            }
                             r.moving_to.clear();
                             r.error.clear();
                         }
@@ -2212,6 +2296,21 @@ impl TorrentEngine {
         }
 
         let _op = self.op_lock.lock().await;
+        {
+            let mut st = self.state.lock();
+            Self::sync_counters_locked(&mut st);
+            let EngineState {
+                handles, parsed_meta, rows, ..
+            } = &mut *st;
+            for (tid, entry) in handles {
+                if let (Some(row), Some(meta)) = (rows.get_mut(tid), parsed_meta.get(tid))
+                    && !row.recovery_recheck
+                    && row.moving_to.is_empty()
+                {
+                    row.fastresume = self.snapshot(entry.rqbit_id, &row.path, meta);
+                }
+            }
+        }
         let _ = self.checkpoint_all().await;
         self.session.stop().await;
 
@@ -2340,12 +2439,18 @@ fn init_torrents_db(path: &Path) -> Result<(Connection, Vec<LoadedTorrentRow>), 
     Ok((conn, rows))
 }
 
-fn move_files_safely(src_root: &Path, dst_root: &Path, relative_files: &[PathBuf]) -> Result<(), String> {
+fn move_files_safely(
+    src_root: &Path,
+    dst_root: &Path,
+    relative_files: &[PathBuf],
+) -> Result<bool, String> {
+    let mut renamed_all = true;
     let mut dirs_to_prune: HashSet<PathBuf> = HashSet::new();
     for rel in relative_files {
         let src = src_root.join(rel);
         let dst = dst_root.join(rel);
         if !src.exists() {
+            renamed_all = false;
             continue;
         }
         if dst.exists() {
@@ -2356,6 +2461,7 @@ fn move_files_safely(src_root: &Path, dst_root: &Path, relative_files: &[PathBuf
         }
         // Try atomic same-volume rename first; fall back to copy + rename + remove across volumes.
         if std::fs::rename(&src, &dst).is_err() {
+            renamed_all = false;
             let tmp_name = format!(
                 ".{}.couchcue-moving",
                 dst.file_name()
@@ -2394,7 +2500,7 @@ fn move_files_safely(src_root: &Path, dst_root: &Path, relative_files: &[PathBuf
     {
         let _ = std::fs::remove_dir(src_root);
     }
-    Ok(())
+    Ok(renamed_all)
 }
 
 #[cfg(test)]
