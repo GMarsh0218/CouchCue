@@ -17,7 +17,7 @@ use tempfile::TempDir;
 
 use crate::errors::{ApiFailure, IntegrationError};
 use crate::integration_settings::IntegrationSettings;
-use crate::media_libraries::discover_libraries_in;
+use crate::media_libraries::{discover_libraries_in, resolve_clean_path};
 use crate::prowlarr::{
     HttpRawResponse, InternalRelease, ProwlarrClient, ProwlarrTransport, PublicRelease,
     ResolvedTorrentSource, TransportFuture, is_global_ip, normalize_url,
@@ -878,6 +878,8 @@ async fn torrent_engine_local_transfer_move_pause_restart_keep_and_delete() {
     assert!(dup.duplicate);
 
     // Wait for download to finish AND automatically move into `movies_dir`.
+    // The engine resolves paths, so the Windows temp directory can change casing.
+    let movies_dir = resolve_clean_path(&movies_dir).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let list = engine.list_torrents(100, 0).unwrap();

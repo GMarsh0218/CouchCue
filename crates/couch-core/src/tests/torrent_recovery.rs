@@ -207,7 +207,8 @@ async fn rejected_settings_leave_native_limits_pauses_and_destination_unchanged(
         .iter()
         .find(|r| r.torrent_id == ack.torrent_id)
         .unwrap();
-    assert!(Path::new(&added.download_location).starts_with(&original));
+    let expected_root = resolve_clean_path(&original).unwrap();
+    assert!(Path::new(&added.download_location).starts_with(&expected_root));
     app.save_options(changes.as_object().unwrap())
         .await
         .unwrap();
@@ -242,6 +243,7 @@ async fn legacy_filenames_match_storage_for_move_and_delete() {
     let dest = tmp.path().join("movies");
     fs::create_dir(&dest).unwrap();
     engine.relocate(&id, dest.to_str().unwrap()).await.unwrap();
+    let dest = resolve_clean_path(&dest).unwrap();
     timeout(Duration::from_secs(5), async {
         loop {
             let row = engine.list_torrents(1, 0).unwrap().items.remove(0);
