@@ -241,7 +241,8 @@ pub struct AppBackend {
     pub engine: Option<Arc<TorrentEngine>>,
     pub engine_error: String,
     pub stopping: AtomicBool,
-    db_lock: Mutex<()>,
+    inbox: Arc<AsyncMutex<Connection>>,
+    options: Arc<Mutex<DownloadOptions>>,
     options_lock: AsyncMutex<()>,
     failures: Mutex<HashMap<String, Vec<Instant>>>,
     static_cache: Mutex<(HashMap<PathBuf, Arc<CachedStaticAsset>>, Vec<PathBuf>)>,
@@ -280,16 +281,22 @@ impl AppBackend {
             .map_err(|e| format!("Could not write pairing code: {e}"))?;
 
         let inbox_db_path = data_dir.join("inbox.sqlite3");
-        init_inbox_db(&inbox_db_path)?;
-
-        let integrations = Arc::new(IntegrationSettings::new(&data_dir)?);
+        let path = inbox_db_path.clone();
+        let dir = data_dir.clone();
+        let (inbox, initial_options, integrations) = tokio::task::spawn_blocking(move || {
+            let inbox = init_inbox_db(&path)?;
+            let options = load_download_options(&inbox);
+            let integrations = IntegrationSettings::new(&dir)?;
+            Ok::<_, String>((inbox, options, Arc::new(integrations)))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         let releases = Arc::new(ReleaseBroker::new(Arc::clone(&integrations)));
 
-        let initial_options = load_download_options(&inbox_db_path);
         let (engine, engine_error) = if opts.start_torrent_engine {
             match TorrentEngine::start_with_config(
                 &data_dir,
-                initial_options,
+                initial_options.clone(),
                 EngineConfig {
                     isolated: opts.isolated_torrent_engine,
                 },
@@ -319,7 +326,8 @@ impl AppBackend {
             engine,
             engine_error,
             stopping: AtomicBool::new(false),
-            db_lock: Mutex::new(()),
+            inbox: Arc::new(AsyncMutex::new(inbox)),
+            options: Arc::new(Mutex::new(initial_options)),
             options_lock: AsyncMutex::new(()),
             failures: Mutex::new(HashMap::new()),
             static_cache: Mutex::new((HashMap::new(), Vec::new())),
@@ -332,7 +340,17 @@ impl AppBackend {
     }
 
     pub fn download_options(&self) -> DownloadOptions {
-        load_download_options(&self.inbox_db_path)
+        self.options.lock().clone()
+    }
+
+    async fn with_inbox<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let mut conn = self.inbox.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || work(&mut conn))
+            .await
+            .map_err(|e| e.to_string())?
     }
 
     pub fn require_engine(&self) -> Result<&Arc<TorrentEngine>, TorrentError> {
@@ -452,40 +470,17 @@ impl AppBackend {
             }
         }
 
-        let pairs: Vec<(&str, String)> = vec![
-            ("tvFolder", next.tv_folder.clone()),
-            ("moviesFolder", next.movies_folder.clone()),
-            ("downloadFolder", next.download_folder.clone()),
-            ("downloadLimitKiB", next.download_limit_ki_b.to_string()),
-            ("uploadLimitKiB", next.upload_limit_ki_b.to_string()),
-            ("maxDownloads", next.max_downloads.to_string()),
-            ("seedingMode", next.seeding_mode.clone()),
-            ("seedRatio", next.seed_ratio.to_string()),
-        ];
-
-        {
-            let _db_guard = self.db_lock.lock();
-            let mut conn = open_inbox_db(&self.inbox_db_path)
-                .map_err(|e| ApiFailure::Internal(e))?;
-            let tx = conn
-                .transaction()
-                .map_err(|e| ApiFailure::Internal(e.to_string()))?;
-            for (k, v) in &pairs {
-                tx.execute(
-                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-                    rusqlite::params![k, v],
-                )
-                .map_err(|e| ApiFailure::Internal(e.to_string()))?;
-            }
-            tx.commit()
-                .map_err(|e| ApiFailure::Internal(e.to_string()))?;
-        }
+        self.persist_options(next.clone())
+            .await
+            .map_err(ApiFailure::Internal)?;
 
         if let Some(ref eng) = self.engine {
             if eng.is_ready() {
                 if let Err(err) = eng.update_settings(next.clone()).await {
                     // Roll back persisted DB settings if live engine update failed.
-                    self.restore_previous_options(&previous).map_err(ApiFailure::Internal)?;
+                    self.persist_options(previous)
+                        .await
+                        .map_err(ApiFailure::Internal)?;
                     return Err(ApiFailure::Torrent(err));
                 }
             }
@@ -494,28 +489,32 @@ impl AppBackend {
         Ok(next)
     }
 
-    fn restore_previous_options(&self, prev: &DownloadOptions) -> Result<(), String> {
-        let _db_guard = self.db_lock.lock();
-        let mut conn = open_inbox_db(&self.inbox_db_path)?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        for (k, v) in [
-            ("tvFolder", prev.tv_folder.clone()),
-            ("moviesFolder", prev.movies_folder.clone()),
-            ("downloadFolder", prev.download_folder.clone()),
-            ("downloadLimitKiB", prev.download_limit_ki_b.to_string()),
-            ("uploadLimitKiB", prev.upload_limit_ki_b.to_string()),
-            ("maxDownloads", prev.max_downloads.to_string()),
-            ("seedingMode", prev.seeding_mode.clone()),
-            ("seedRatio", prev.seed_ratio.to_string()),
-        ] {
-            tx.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-                rusqlite::params![k, v],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(())
+    async fn persist_options(&self, options: DownloadOptions) -> Result<(), String> {
+        let cache = self.options.clone();
+        self.with_inbox(move |conn| {
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for (k, v) in [
+                ("tvFolder", options.tv_folder.clone()),
+                ("moviesFolder", options.movies_folder.clone()),
+                ("downloadFolder", options.download_folder.clone()),
+                ("downloadLimitKiB", options.download_limit_ki_b.to_string()),
+                ("uploadLimitKiB", options.upload_limit_ki_b.to_string()),
+                ("maxDownloads", options.max_downloads.to_string()),
+                ("seedingMode", options.seeding_mode.clone()),
+                ("seedRatio", options.seed_ratio.to_string()),
+            ] {
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                    rusqlite::params![k, v],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            // Publish each commit (including a rollback) even if the caller disconnects.
+            *cache.lock() = options;
+            Ok(())
+        })
+        .await
     }
 
     async fn remote_json(&self, url: &str) -> Result<Value, JsonHttpError> {
@@ -811,7 +810,10 @@ impl AppBackend {
         })
     }
 
-    fn title_reference(&self, payload: &Map<String, Value>) -> Result<(Value, BindingKey), String> {
+    async fn title_reference(
+        &self,
+        payload: &Map<String, Value>,
+    ) -> Result<(Value, BindingKey), String> {
         if let Some(receipt_val) = payload.get("receiptId") {
             let Some(receipt_id) = receipt_val.as_str().filter(|s| receipt_re().is_match(s)) else {
                 return Err("Invalid saved selection.".to_string());
@@ -821,15 +823,16 @@ impl AppBackend {
                     return Err("Use either a saved selection or a catalog reference.".to_string());
                 }
             }
-            let conn = open_inbox_db(&self.inbox_db_path)?;
-            let row: Option<String> = conn
-                .query_row(
-                    "SELECT payload FROM selections WHERE id = ?1",
-                    [receipt_id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
+            let id = receipt_id.to_owned();
+            let row: Option<String> = self
+                .with_inbox(move |conn| {
+                    conn.query_row("SELECT payload FROM selections WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+                    .map_err(|e| e.to_string())
+                })
+                .await?;
             let Some(json_str) = row else {
                 return Err("This saved selection is no longer available.".to_string());
             };
@@ -887,6 +890,7 @@ impl AppBackend {
     ) -> Result<(Value, Option<Value>, BindingKey), ApiFailure> {
         let (reference, binding) = self
             .title_reference(payload)
+            .await
             .map_err(ApiFailure::BadRequest)?;
         let (ref source, ref kind, ref item_id, ref season_id, ref receipt_id) = binding;
 
@@ -908,16 +912,20 @@ impl AppBackend {
                             409,
                         )
                     })?;
-                let mapped: Option<String> = {
-                    let conn = open_inbox_db(&self.inbox_db_path).map_err(ApiFailure::Internal)?;
-                    conn.query_row(
-                        "SELECT tmdb FROM movie_mappings WHERE imdb = ?1",
-                        [imdb],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .unwrap_or(None)
-                };
+                let key = imdb.to_owned();
+                let mapped: Option<String> = self
+                    .with_inbox(move |conn| {
+                        Ok(conn
+                            .query_row(
+                                "SELECT tmdb FROM movie_mappings WHERE imdb = ?1",
+                                [key],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .unwrap_or(None))
+                    })
+                    .await
+                    .map_err(ApiFailure::Internal)?;
                 let tmdb = TMDBClient::new(&cfg.tmdb_read_access_token);
                 let found = if let Some(tmdb_id) = mapped {
                     Some(tmdb.details(&tmdb_id).await?)
@@ -932,13 +940,18 @@ impl AppBackend {
                     )));
                 };
                 if let Some(tid) = found_movie.get("id").and_then(Value::as_str) {
-                    let _g = self.db_lock.lock();
-                    if let Ok(conn) = open_inbox_db(&self.inbox_db_path) {
-                        let _ = conn.execute(
-                            "INSERT OR REPLACE INTO movie_mappings (imdb, tmdb) VALUES (?1, ?2)",
-                            rusqlite::params![imdb, tid],
-                        );
-                    }
+                    let imdb = imdb.to_owned();
+                    let tid = tid.to_owned();
+                    let _ = self
+                        .with_inbox(move |conn| {
+                            conn.execute(
+                                "INSERT OR REPLACE INTO movie_mappings (imdb, tmdb) VALUES (?1, ?2)",
+                                rusqlite::params![imdb, tid],
+                            )
+                            .map_err(|e| e.to_string())?;
+                            Ok(())
+                        })
+                        .await;
                 }
                 found_movie
             }
@@ -992,7 +1005,16 @@ impl AppBackend {
         Ok((item, season_out, binding))
     }
 
-    fn selection_retry(&self, payload: &Map<String, Value>) -> Result<Option<Value>, String> {
+    async fn selection_retry(&self, payload: &Map<String, Value>) -> Result<Option<Value>, String> {
+        let payload = payload.to_owned();
+        self.with_inbox(move |conn| Self::selection_retry_db(conn, &payload))
+            .await
+    }
+
+    fn selection_retry_db(
+        conn: &mut Connection,
+        payload: &Map<String, Value>,
+    ) -> Result<Option<Value>, String> {
         let Some(request_id) = payload
             .get("requestId")
             .and_then(Value::as_str)
@@ -1000,8 +1022,6 @@ impl AppBackend {
         else {
             return Err("Invalid request ID".to_string());
         };
-        let _g = self.db_lock.lock();
-        let conn = open_inbox_db(&self.inbox_db_path)?;
         let prior: Option<(String, String, Option<String>)> = conn
             .query_row(
                 "SELECT payload, handler_status, handler_warning FROM selections WHERE id = ?1",
@@ -1039,11 +1059,20 @@ impl AppBackend {
         Ok(None)
     }
 
-    fn receive_selection(&self, item: &Value, request_id: &str) -> Result<Value, String> {
+    async fn receive_selection(&self, item: &Value, request_id: &str) -> Result<Value, String> {
+        let item = item.to_owned();
+        let request_id = request_id.to_owned();
+        self.with_inbox(move |conn| Self::receive_selection_db(conn, &item, &request_id))
+            .await
+    }
+
+    fn receive_selection_db(
+        conn: &mut Connection,
+        item: &Value,
+        request_id: &str,
+    ) -> Result<Value, String> {
         let now = Utc::now().to_rfc3339();
         {
-            let _g = self.db_lock.lock();
-            let conn = open_inbox_db(&self.inbox_db_path)?;
             let prior: Option<(String, String, Option<String>)> = conn
                 .query_row(
                     "SELECT payload, handler_status, handler_warning FROM selections WHERE id = ?1",
@@ -1077,8 +1106,7 @@ impl AppBackend {
         Ok(resp)
     }
 
-    fn inbox_items(&self) -> Result<Vec<Value>, String> {
-        let conn = open_inbox_db(&self.inbox_db_path)?;
+    fn inbox_items(conn: &mut Connection) -> Result<Vec<Value>, String> {
         let mut stmt = conn
             .prepare(
                 "SELECT id, created, payload, handler_status, handler_warning \
@@ -1124,9 +1152,13 @@ impl AppBackend {
         Ok(items)
     }
 
-    fn remove_inbox_item(&self, receipt_id: &str) -> Result<Value, String> {
-        let _g = self.db_lock.lock();
-        let mut conn = open_inbox_db(&self.inbox_db_path)?;
+    async fn remove_inbox_item(&self, receipt_id: &str) -> Result<Value, String> {
+        let receipt_id = receipt_id.to_owned();
+        self.with_inbox(move |conn| Self::remove_inbox_item_db(conn, &receipt_id))
+            .await
+    }
+
+    fn remove_inbox_item_db(conn: &mut Connection, receipt_id: &str) -> Result<Value, String> {
         let row: Option<(String, i64)> = conn
             .query_row(
                 "SELECT payload, removed FROM selections WHERE id = ?1",
@@ -1693,7 +1725,10 @@ async fn handle_api_get(
             Ok(state.search(&q, kind, page, sort, &filters).await)
         }
         "/api/inbox" => {
-            let items = state.inbox_items().map_err(ApiFailure::Internal)?;
+            let items = state
+                .with_inbox(AppBackend::inbox_items)
+                .await
+                .map_err(ApiFailure::Internal)?;
             Ok(json!({ "items": items }))
         }
         _ => Err(ApiFailure::NotFound("Endpoint not found".to_string())),
@@ -1857,6 +1892,7 @@ async fn handle_api_post(
                 })?;
             state
                 .remove_inbox_item(receipt_id)
+                .await
                 .map_err(ApiFailure::Internal)
         }
         "/api/downloads/pause" | "/api/downloads/resume" => {
@@ -2039,6 +2075,7 @@ async fn handle_api_post(
                 .unwrap_or("");
             let (_, binding) = state
                 .title_reference(payload)
+                .await
                 .map_err(ApiFailure::BadRequest)?;
             let kind = binding.1.clone();
             let ack = state
@@ -2073,6 +2110,7 @@ async fn handle_api_post(
             }
             if let Some(retry) = state
                 .selection_retry(payload)
+                .await
                 .map_err(ApiFailure::BadRequest)?
             {
                 return Ok(retry);
@@ -2084,6 +2122,7 @@ async fn handle_api_post(
             let (item, _, _) = state.resolved_reference(payload, false).await?;
             state
                 .receive_selection(&item, request_id)
+                .await
                 .map_err(ApiFailure::BadRequest)
         }
         _ => Err(ApiFailure::NotFound("Endpoint not found".to_string())),
@@ -2518,14 +2557,10 @@ fn year_as_i64(val: Option<&Value>) -> i64 {
     }
 }
 
-fn open_inbox_db(path: &Path) -> Result<Connection, String> {
+fn init_inbox_db(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(|e| format!("Could not open inbox database: {e}"))?;
-    let _ = conn.busy_timeout(Duration::from_secs(5));
-    Ok(conn)
-}
-
-fn init_inbox_db(path: &Path) -> Result<(), String> {
-    let conn = open_inbox_db(path)?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| e.to_string())?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;\
          PRAGMA synchronous=NORMAL;\
@@ -2570,14 +2605,11 @@ fn init_inbox_db(path: &Path) -> Result<(), String> {
         [],
     )
     .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(conn)
 }
 
-fn load_download_options(path: &Path) -> DownloadOptions {
+fn load_download_options(conn: &Connection) -> DownloadOptions {
     let mut opts = DownloadOptions::default();
-    let Ok(conn) = open_inbox_db(path) else {
-        return opts;
-    };
     let Ok(mut stmt) = conn.prepare("SELECT key, value FROM settings") else {
         return opts;
     };
@@ -2616,4 +2648,58 @@ fn load_download_options(path: &Path) -> DownloadOptions {
         }
     }
     opts
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn inbox_options_cache_tracks_successful_commits_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = AppBackend::initialize(&ServerOptions {
+        start_torrent_engine: false,
+        pairing_code: Some("test".into()),
+        ..ServerOptions::for_root(tmp.path().to_owned())
+    })
+    .await
+    .unwrap();
+    let changes = json!({"maxDownloads": 3});
+    let saved = app
+        .save_options(changes.as_object().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(saved.max_downloads, 3);
+    assert_eq!(app.download_options(), saved);
+    app.with_inbox(move |db| {
+        assert_eq!(load_download_options(db), saved);
+        assert_eq!(
+            db.query_row("PRAGMA synchronous", [], |r| r.get::<_, i32>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        assert_eq!(
+            db.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i32>(0))
+                .unwrap(),
+            5000
+        );
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail_settings BEFORE INSERT ON settings
+            BEGIN SELECT RAISE(ABORT, 'failed save'); END;",
+        )
+        .unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let rejected = json!({"maxDownloads": 4});
+    assert!(
+        app.save_options(rejected.as_object().unwrap())
+            .await
+            .is_err()
+    );
+    assert_eq!(app.download_options().max_downloads, 3);
+    app.shutdown().await;
 }

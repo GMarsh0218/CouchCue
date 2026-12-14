@@ -194,6 +194,15 @@ async fn rejected_settings_leave_native_limits_pauses_and_destination_unchanged(
     );
     db.execute_batch("DROP TRIGGER fail_update").unwrap();
     assert_eq!(app.download_options(), old_options);
+    let inbox = Connection::open(&app.inbox_db_path).unwrap();
+    let folder: String = inbox
+        .query_row(
+            "SELECT value FROM settings WHERE key='downloadFolder'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(folder, old_options.download_folder);
     assert_eq!(engine.session().ratelimits.get_config(), old_limits);
     assert!(
         engine
