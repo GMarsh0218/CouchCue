@@ -1,10 +1,10 @@
-//! Headless Rune UI tests and live mock Python backend integration tests.
+//! Headless Rune UI tests and live in-process Rust backend integration tests.
 
 use std::fs;
-use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use couch_core::ServerOptions;
 use rune::{Env, Runtime};
 
 use crate::api::{self, SecretAction};
@@ -100,31 +100,9 @@ fn connect_and_settings_navigation_and_dropdowns_work_headlessly() {
 }
 
 #[test]
-fn live_mock_backend_lifecycle_settings_and_graceful_shutdown() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("repo root")
-        .to_path_buf();
-    let venv_python = if cfg!(windows) {
-        repo_root.join(".venv").join("Scripts").join("python.exe")
-    } else {
-        repo_root.join(".venv").join("bin").join("python")
-    };
-    let python = std::env::var("COUCH_PYTHON")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| venv_python.is_file().then_some(venv_python));
-
-    let Some(python_exe) = python else {
-        // Skip only if no local Python runtime is installed.
-        eprintln!("skipping live mock backend test: no local Python runtime found");
-        return;
-    };
-
+fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
     let unique = format!(
-        "couch-cue-rune-test-{}-{}",
+        "couch-cue-rune-embedded-test-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -132,60 +110,24 @@ fn live_mock_backend_lifecycle_settings_and_graceful_shutdown() {
             .as_nanos()
     );
     let fixture = std::env::temp_dir().join(unique);
+    let chosen_dir = fixture.join("chosen-downloads");
     fs::create_dir_all(fixture.join("dist")).unwrap();
-    fs::create_dir_all(fixture.join("scripts")).unwrap();
+    fs::create_dir_all(&chosen_dir).unwrap();
     fs::write(fixture.join("dist").join("index.html"), "<!doctype html>").unwrap();
 
-    let mock_server = r#"
-import json, sys, threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
-options = dict(downloadFolder='C:\\Downloads', moviesFolder='', tvFolder='', downloadLimitKiB=0, uploadLimitKiB=0, maxDownloads=3, seedingMode='ratio', seedRatio=1)
-integrations = dict(releaseProvider='auto', effectiveReleaseProvider='yts', prowlarrUrl='http://localhost:9696', prowlarrIndexerIds=[], prowlarrRedirectHosts=[], environmentControlled=['prowlarrUrl'], prowlarrConfigured=False, tmdbConfigured=False, prowlarrApiKeySet=False, tmdbReadAccessTokenSet=False)
-events = []
-class Handler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        assert self.headers.get('X-Pairing-Code') == '123456'
-        self.send_response(200); self.end_headers()
-        self.wfile.write(json.dumps(integrations if self.path == '/api/integrations' else options).encode())
-    def do_POST(self):
-        assert self.headers.get('X-Pairing-Code') == '123456'
-        values = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        if self.path.startswith('/api/integrations'):
-            events.append(dict(path=self.path, values=values))
-            Path('integration-events.json').write_text(json.dumps(events))
-            if self.path == '/api/integrations/test':
-                self.send_response(200); self.end_headers()
-                self.wfile.write(json.dumps(dict(version='2.0', indexers=[dict(id=4, name='Test indexer')], warnings=[])).encode())
-                return
-            for key, value in values.items():
-                if key in ('prowlarrApiKey', 'tmdbReadAccessToken'):
-                    if value['action'] != 'keep': integrations[key + 'Set'] = value['action'] == 'replace'
-                else: integrations[key] = value
-        else:
-            options.update(values)
-        self.do_GET()
-    def log_message(self, *args): pass
-server = HTTPServer(('127.0.0.1', 0), Handler)
-threading.Thread(target=server.serve_forever, daemon=True).start()
-print('Pairing code: 123456', flush=True)
-print(f'Desktop link: http://127.0.0.1:{server.server_port}', flush=True)
-print('Phone link: http://192.0.2.10:8000/', flush=True)
-print('Phone QR: ' + '1' * 441, flush=True)
-for line in sys.stdin:
-    if line.strip() == 'shutdown': break
-server.shutdown()
-Path('stopped.txt').write_text('graceful')
-"#;
-    fs::write(fixture.join("scripts").join("tray_server.py"), mock_server).unwrap();
-
-    // Point COUCH_PYTHON to the resolved interpreter for this test fixture.
-    unsafe {
-        std::env::set_var("COUCH_PYTHON", &python_exe);
-    }
+    let opts = ServerOptions {
+        root: fixture.clone(),
+        data_dir: Some(fixture.join("data")),
+        bind_host: "127.0.0.1".to_string(),
+        port: 0,
+        pairing_code: Some("123456".to_string()),
+        phone_host: Some("192.0.2.10".to_string()),
+        start_torrent_engine: true,
+        isolated_torrent_engine: true,
+    };
 
     let (tx, rx) = mpsc::channel();
-    let backend = BackendProcess::start(fixture.clone(), move |ev| {
+    let backend = BackendProcess::start_with_options(opts, move |ev| {
         let _ = tx.send(ev);
     });
 
@@ -194,26 +136,23 @@ Path('stopped.txt').write_text('graceful')
     while !(state.ready && !state.phone_link.is_empty() && state.qr_pixels.is_some()) {
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for mock tray_server.py (error={})",
+            "timed out waiting for embedded Rust backend (error={})",
             state.error
         );
-        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(50)) {
             state.apply_backend_event(ev);
         }
     }
 
     assert_eq!(state.code, "123456");
-    assert_eq!(state.phone_link, "http://192.0.2.10:8000/");
+    assert!(state.phone_link.starts_with("http://192.0.2.10:"));
     assert!(state.qr_pixels.is_some());
 
-    // Fetch integrations and verify env-controlled prowlarrUrl.
+    // Fetch & save integrations through the real loopback Axum API.
     let loaded = api::fetch_integrations(&state.desktop_origin, &state.code).unwrap();
-    assert_eq!(loaded.environment_controlled, vec!["prowlarrUrl"]);
-
-    // Save + test Prowlarr integrations via the desktop API client.
     let payload = api::build_integrations_payload(
         &loaded.environment_controlled,
-        "prowlarr",
+        "yts",
         "http://localhost:9696",
         "4",
         "",
@@ -224,35 +163,32 @@ Path('stopped.txt').write_text('graceful')
     )
     .unwrap();
     let saved = api::save_integrations(&state.desktop_origin, &state.code, &payload).unwrap();
-    assert_eq!(saved.release_provider, "prowlarr");
+    assert_eq!(saved.release_provider, "yts");
     assert!(saved.prowlarr_api_key_set);
 
-    let test_res = api::test_integration(&state.desktop_origin, &state.code, "prowlarr").unwrap();
-    assert_eq!(test_res.version.as_deref(), Some("2.0"));
-    assert_eq!(test_res.indexers.len(), 1);
-    assert_eq!(test_res.indexers[0].name, "Test indexer");
-    assert_eq!(test_res.indexers[0].id, 4);
-
-    // Save options (chosen folder + simultaneous downloads = 7).
-    let opts = api::validate_options_form(
-        r"C:\Chosen",
+    // Save options (real folder + simultaneous downloads = 7) and verify persistence.
+    let chosen_str = chosen_dir.to_string_lossy().into_owned();
+    let form_opts = api::validate_options_form(
+        &chosen_str,
         "",
         "",
         "0",
         "0",
         "7",
         "ratio",
-        "1",
+        "1.5",
     )
     .unwrap();
-    let saved_opts = api::save_options(&state.desktop_origin, &state.code, &opts).unwrap();
-    assert_eq!(saved_opts.download_folder, r"C:\Chosen");
+    let saved_opts = api::save_options(&state.desktop_origin, &state.code, &form_opts).unwrap();
     assert_eq!(saved_opts.max_downloads, 7);
+    assert!((saved_opts.seed_ratio - 1.5).abs() < 1e-6);
 
-    // Graceful shutdown writes `stopped.txt` with "graceful".
+    // Media libraries endpoint returns cleanly.
+    let _libs = api::fetch_media_libraries(&state.desktop_origin, &state.code).unwrap();
+
+    // Graceful shutdown releases the port and torrent engine cleanly.
     backend.shutdown_graceful(Duration::from_secs(10));
-    let stopped = fs::read_to_string(fixture.join("stopped.txt")).expect("stopped.txt written");
-    assert_eq!(stopped, "graceful");
+    assert!(backend.is_stopped());
 
     let _ = fs::remove_dir_all(&fixture);
 }

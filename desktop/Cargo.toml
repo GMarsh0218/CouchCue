@@ -9,6 +9,7 @@ name = "couch-cue"
 path = "src/main.rs"
 
 [dependencies]
+couch-core = { path = "../crates/couch-core" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "4b9cbef96c08ffeec59de0081647ad48e0221da9", features = ["native-file-dialog"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,20 +27,3 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
-
-[profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
-debug = false
-
-[profile.release]
-codegen-units = 16
-incremental = true
-
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "4b9cbef96c08ffeec59de0081647ad48e0221da9" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "4b9cbef96c08ffeec59de0081647ad48e0221da9" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "4b9cbef96c08ffeec59de0081647ad48e0221da9" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "4b9cbef96c08ffeec59de0081647ad48e0221da9" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "4b9cbef96c08ffeec59de0081647ad48e0221da9" }

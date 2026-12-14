@@ -3,11 +3,11 @@ const { copyFileSync } = require('node:fs');
 const { join, resolve } = require('node:path');
 
 const root = resolve(__dirname, '..');
-const desktopDir = join(root, 'desktop');
 const mode = process.argv[2] || 'run';
+const extraArgs = process.argv.slice(3);
 
 function runCargo(args) {
-  const result = spawnSync('cargo', args, { cwd: desktopDir, stdio: 'inherit', shell: false });
+  const result = spawnSync('cargo', args, { cwd: root, stdio: 'inherit', shell: false });
   if (result.error) {
     console.error(`Could not run cargo (${result.error.message}). Install Rust from https://rustup.rs.`);
     process.exit(1);
@@ -16,12 +16,14 @@ function runCargo(args) {
 }
 
 if (mode === 'run') {
-  runCargo(['run', '--', '--open']);
+  runCargo(['run', '-p', 'couch-cue-desktop', '--', '--open', ...extraArgs]);
+} else if (mode === 'server') {
+  runCargo(['run', '-p', 'couch-core', '--bin', 'couch-server', '--', ...extraArgs]);
 } else if (mode === 'build') {
-  runCargo(['build', '--release']);
+  runCargo(['build', '--release', '-p', 'couch-cue-desktop']);
   const exeName = process.platform === 'win32' ? 'couch-cue.exe' : 'couch-cue';
   const targetName = process.platform === 'win32' ? 'Couch Cue.exe' : 'couch-cue';
-  const built = join(desktopDir, 'target', 'release', exeName);
+  const built = join(root, 'target', 'release', exeName);
   const dest = join(root, targetName);
   try {
     copyFileSync(built, dest);
@@ -35,7 +37,7 @@ if (mode === 'run') {
     process.exit(1);
   }
 } else if (mode === 'test') {
-  runCargo(['test']);
+  runCargo(['test', '--workspace']);
 } else {
   console.error(`Unknown desktop command: ${mode}`);
   process.exit(1);

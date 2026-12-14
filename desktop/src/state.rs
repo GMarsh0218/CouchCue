@@ -695,7 +695,7 @@ impl AppState {
 
     pub fn scene_error(&mut self) {
         *self = Self::new(None, Arc::new(Mutex::new(None)));
-        self.error = "Run Build-Tray.ps1 to set up the Python runtime.".to_string();
+        self.error = "Build Couch Cue first with Build-Tray.ps1.".to_string();
         self.view = ViewTab::Connect;
     }
 

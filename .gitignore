@@ -3,6 +3,7 @@ node_modules/
 dist/
 desktop-build/
 desktop/target/
+/target/
 Couch Cue.exe
 
 # Python environments and caches

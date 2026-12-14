@@ -12,8 +12,8 @@
     "tray": "node scripts/desktop.cjs run",
     "test:tray": "node --test tests/tray.test.cjs",
     "build:tray": "npm run build && node scripts/desktop.cjs build",
-    "start": "node scripts/python.cjs server.py",
-    "test": "node scripts/python.cjs -m unittest discover -s tests -v",
+    "start": "node scripts/desktop.cjs server",
+    "test": "node scripts/desktop.cjs test",
     "test:ui": "playwright test"
   },
   "dependencies": {

@@ -1,7 +1,7 @@
 //! Couch Cue native desktop app powered by Rune.
 //!
 //! Runs as a single native process with a system tray icon, zero-GPU idle when hidden,
-//! single-instance enforcement, and graceful 30-second shutdown of `scripts/tray_server.py`.
+//! single-instance enforcement, and an embedded pure-Rust HTTP + `librqbit` backend.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

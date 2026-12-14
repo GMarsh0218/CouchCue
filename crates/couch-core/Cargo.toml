@@ -1,0 +1,47 @@
+[package]
+name = "couch-core"
+version = "1.0.0"
+edition = "2024"
+description = "Couch Cue pure-Rust backend: HTTP API, catalog integrations, and librqbit torrent engine"
+
+[[bin]]
+name = "couch-server"
+path = "src/bin/couch_server.rs"
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+data-encoding = "2"
+flate2 = "1"
+hex = "0.4"
+idna = "1"
+librqbit = { version = "9.1.0", default-features = false, features = ["default-tls"] }
+librqbit-bencode = "9.1.0"
+librqbit-core = "9.1.0"
+mime_guess = "2"
+parking_lot = "0.12"
+percent-encoding = "2"
+qrcodegen = "1.8"
+rand = "0.10"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["default-tls", "gzip", "json"] }
+roxmltree = "0.21"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.11"
+socket2 = { version = "0.6", features = ["all"] }
+subtle = "2.6"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
+[dev-dependencies]
+tempfile = "3"
