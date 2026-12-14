@@ -184,8 +184,8 @@ struct CachedStaticAsset {
     stamp: (Option<SystemTime>, u64),
     content_type: String,
     etag: String,
-    raw: Vec<u8>,
-    gz: Option<Vec<u8>>,
+    raw: bytes::Bytes,
+    gz: Option<bytes::Bytes>,
 }
 
 struct RemoteJsonCache {
@@ -244,7 +244,8 @@ pub struct AppBackend {
     inbox: Arc<AsyncMutex<Connection>>,
     options: Arc<Mutex<DownloadOptions>>,
     options_lock: AsyncMutex<()>,
-    failures: Mutex<HashMap<String, Vec<Instant>>>,
+    failures: Mutex<HashMap<IpAddr, Vec<Instant>>>,
+    dist_root: OnceLock<PathBuf>,
     static_cache: Mutex<(HashMap<PathBuf, Arc<CachedStaticAsset>>, Vec<PathBuf>)>,
     remote_cache: Mutex<RemoteJsonCache>,
 }
@@ -330,6 +331,7 @@ impl AppBackend {
             options: Arc::new(Mutex::new(initial_options)),
             options_lock: AsyncMutex::new(()),
             failures: Mutex::new(HashMap::new()),
+            dist_root: OnceLock::new(),
             static_cache: Mutex::new((HashMap::new(), Vec::new())),
             remote_cache: Mutex::new(RemoteJsonCache {
                 entries: HashMap::new(),
@@ -1224,7 +1226,6 @@ impl AppBackend {
             }
         }
 
-        let ip_key = peer_ip.to_string();
         let now = Instant::now();
         let provided = headers
             .get("x-pairing-code")
@@ -1234,24 +1235,27 @@ impl AppBackend {
         let matches = bool::from(provided_digest.as_slice().ct_eq(&self.pairing_digest));
 
         let mut failures = self.failures.lock();
-        let attempts = failures.entry(ip_key.clone()).or_default();
-        attempts.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
-        if attempts.len() >= 10 {
-            return Err(json_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                &json!({ "error": "Too many pairing attempts. Wait one minute." }),
-                accepts_gz,
-            ));
+        if let Some(attempts) = failures.get_mut(&peer_ip) {
+            attempts.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+            if attempts.len() >= 10 {
+                return Err(json_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &json!({ "error": "Too many pairing attempts. Wait one minute." }),
+                    accepts_gz,
+                ));
+            }
+            if matches {
+                failures.remove(&peer_ip);
+            }
         }
         if !matches {
-            attempts.push(now);
+            failures.entry(peer_ip).or_default().push(now);
             return Err(json_response(
                 StatusCode::UNAUTHORIZED,
                 &json!({ "error": "Enter the pairing code shown on your computer." }),
                 accepts_gz,
             ));
         }
-        failures.remove(&ip_key);
         Ok(())
     }
 
@@ -1286,8 +1290,8 @@ impl AppBackend {
             stamp,
             content_type: ctype,
             etag,
-            raw,
-            gz,
+            raw: raw.into(),
+            gz: gz.map(bytes::Bytes::from),
         });
         let mut cache = self.static_cache.lock();
         if cache.0.len() >= 128 && !cache.0.contains_key(path) {
@@ -2135,41 +2139,44 @@ fn serve_static(
     headers: &HeaderMap,
     accepts_gz: bool,
 ) -> Response {
-    let dist_root = match resolve_clean_path(&state.root.join("dist")) {
-        Ok(p) => p,
-        Err(_) => {
-            return json_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &json!({ "error": "Run npm install and npm run build first." }),
-                accepts_gz,
-            );
-        }
+    let unavailable = || {
+        json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": "Run npm install and npm run build first." }),
+            accepts_gz,
+        )
+    };
+    let forbidden = || {
+        json_response(StatusCode::FORBIDDEN, &json!({ "error": "Forbidden" }), accepts_gz)
+    };
+    // A build may create dist after startup. Cache only a successful resolution.
+    let dist_root = if let Some(root) = state.dist_root.get() {
+        root
+    } else if let Ok(root) = resolve_clean_path(&state.root.join("dist")) {
+        state.dist_root.get_or_init(|| root)
+    } else {
+        return unavailable();
     };
     let rel = req_path.trim_start_matches('/');
     let candidate = dist_root.join(rel);
     let (target, is_fallback) = match resolve_clean_path(&candidate) {
-        Ok(resolved) if resolved.starts_with(&dist_root) && resolved.is_file() => (resolved, false),
-        Ok(resolved) if !resolved.starts_with(&dist_root) => {
-            return json_response(StatusCode::FORBIDDEN, &json!({ "error": "Forbidden" }), accepts_gz);
-        }
+        Ok(resolved) if !resolved.starts_with(dist_root) => return forbidden(),
+        Ok(resolved) if resolved.is_file() => (resolved, false),
         _ => {
             if rel.split('/').any(|s| s == "..") {
-                return json_response(
-                    StatusCode::FORBIDDEN,
-                    &json!({ "error": "Forbidden" }),
-                    accepts_gz,
-                );
+                return forbidden();
             }
-            (dist_root.join("index.html"), true)
+            // The fallback can itself be a symlink outside the cached root.
+            match resolve_clean_path(&dist_root.join("index.html")) {
+                Ok(index) if index.starts_with(dist_root) => (index, true),
+                Ok(_) => return forbidden(),
+                Err(_) => return unavailable(),
+            }
         }
     };
 
     let Some(asset) = state.load_static_asset(&target) else {
-        return json_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &json!({ "error": "Run npm install and npm run build first." }),
-            accepts_gz,
-        );
+        return unavailable();
     };
 
     let is_immutable = !is_fallback && req_path.starts_with("/assets/");
@@ -2702,4 +2709,70 @@ async fn inbox_options_cache_tracks_successful_commits_only() {
     );
     assert_eq!(app.download_options().max_downloads, 3);
     app.shutdown().await;
+}
+
+#[cfg(test)]
+mod hot_path_tests {
+    use super::*;
+
+    async fn backend(root: &Path) -> Arc<AppBackend> {
+        let mut opts = ServerOptions::for_root(root.to_owned());
+        opts.start_torrent_engine = false;
+        opts.pairing_code = Some("Test99".into());
+        AppBackend::initialize(&opts).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn static_cache_handles_late_build_and_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = backend(tmp.path()).await;
+        let headers = HeaderMap::new();
+        let page = |gzip| serve_static(&state, "/route", &headers, gzip);
+        assert_eq!(page(false).status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let dist = tmp.path().join("dist");
+        std::fs::create_dir(&dist).unwrap();
+        let index = dist.join("index.html");
+        std::fs::write(&index, "hello".repeat(500)).unwrap();
+        let cached = state.load_static_asset(&resolve_clean_path(&index).unwrap()).unwrap();
+        for gzip in [false, true] {
+            let response = page(gzip);
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let expected = if gzip { cached.gz.as_ref().unwrap() } else { &cached.raw };
+            assert_eq!(body.as_ptr(), expected.as_ptr());
+        }
+        std::fs::write(&index, "new build").unwrap();
+        let body = axum::body::to_bytes(page(false).into_body(), 4096).await.unwrap();
+        assert_eq!(body, "new build");
+
+        std::fs::write(tmp.path().join("outside.html"), "private").unwrap();
+        let escape = serve_static(&state, "/../outside.html", &headers, false);
+        assert_eq!(escape.status(), StatusCode::FORBIDDEN);
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&index).unwrap();
+            std::os::unix::fs::symlink("../outside.html", &index).unwrap();
+            assert_eq!(page(false).status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_pairing_only_clears_the_matching_peer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = backend(tmp.path()).await;
+        let peer = IpAddr::from([127, 0, 0, 1]);
+        let other = IpAddr::from([127, 0, 0, 2]);
+        let mut valid = HeaderMap::new();
+        valid.insert("x-pairing-code", "Test99".parse().unwrap());
+        state.check_authorized(&valid, peer).unwrap();
+        assert_eq!(state.failures.lock().capacity(), 0);
+        for ip in [peer, other] {
+            assert!(state.check_authorized(&HeaderMap::new(), ip).is_err());
+        }
+        state.check_authorized(&valid, peer).unwrap();
+        let failures = state.failures.lock();
+        assert!(!failures.contains_key(&peer));
+        assert_eq!(failures[&other].len(), 1);
+    }
 }
