@@ -26,6 +26,13 @@ pub struct Colors {
     pub error_text: Color,
     pub error_bg: Color,
     pub error_border: Color,
+    pub danger_hover: Color,
+    pub progress_track: Color,
+    pub progress_fill: Color,
+    pub badge_bg: Color,
+    pub badge_text: Color,
+    pub badge_muted_bg: Color,
+    pub badge_muted_text: Color,
     pub focus_ring: Color,
     pub selection: Color,
 }
@@ -55,6 +62,13 @@ static LIGHT: LazyLock<Colors> = LazyLock::new(|| Colors {
     error_text: c("#a34229"),
     error_bg: c("#f8e9e1"),
     error_border: c("#dfb4a3"),
+    danger_hover: c("#f2dad0"),
+    progress_track: c("#e5e8dd"),
+    progress_fill: c("#678054"),
+    badge_bg: c("#e7ecde"),
+    badge_text: c("#203b2d"),
+    badge_muted_bg: c("#e8e9e1"),
+    badge_muted_text: c("#4e564b"),
     focus_ring: c("#da653c"),
     selection: c("#203b2d"),
 });
@@ -80,6 +94,13 @@ static DARK: LazyLock<Colors> = LazyLock::new(|| Colors {
     error_text: c("#f29c85"),
     error_bg: c("#341f1a"),
     error_border: c("#6e392c"),
+    danger_hover: c("#472922"),
+    progress_track: c("#2d3630"),
+    progress_fill: c("#7ca66c"),
+    badge_bg: c("#29372c"),
+    badge_text: c("#d8e8d6"),
+    badge_muted_bg: c("#2b322d"),
+    badge_muted_text: c("#b5beb3"),
     focus_ring: c("#e87a52"),
     selection: c("#7ca66c"),
 });
@@ -146,3 +167,8 @@ pub const FOOTER: TextStyle = TextStyle::new(10.5, 400.0).family(SANS).lh(16.0);
 
 pub const DROPDOWN_ITEM: TextStyle = TextStyle::new(12.5, 400.0).family(SANS).lh(18.0);
 pub const DROPDOWN_ITEM_ACTIVE: TextStyle = TextStyle::new(12.5, 600.0).family(SANS).lh(18.0);
+
+pub const STAT_VALUE: TextStyle = TextStyle::new(19.0, 600.0).family(SANS).lh(24.0);
+pub const CARD_TITLE: TextStyle = TextStyle::new(13.5, 600.0).family(SANS).lh(19.0);
+pub const BADGE: TextStyle = TextStyle::new(10.5, 600.0).family(SANS).lh(14.0);
+pub const BUTTON_COMPACT: TextStyle = TextStyle::new(11.5, 500.0).family(SANS).lh(15.0);
