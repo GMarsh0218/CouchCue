@@ -210,6 +210,7 @@ pub struct AppState {
     pub settings_tab: SettingsTab,
     pub open_dropdown: Option<DropdownId>,
     pub toast: String,
+    pub window_focused: bool,
 
     pub connections: ConnectionsForm,
     pub options: OptionsForm,
@@ -234,6 +235,7 @@ impl AppState {
             settings_tab: SettingsTab::Connections,
             open_dropdown: None,
             toast: String::new(),
+            window_focused: true,
             connections: ConnectionsForm::default(),
             options: OptionsForm::default(),
         }
@@ -626,7 +628,7 @@ impl AppState {
             return;
         }
         tx.copy(self.phone_link.clone());
-        self.toast = "Phone link copied.".to_string();
+        self.toast = "Link copied.".to_string();
     }
 
     pub fn copy_code(&mut self, tx: &mut Tx) {

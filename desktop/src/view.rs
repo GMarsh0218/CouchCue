@@ -2,36 +2,55 @@
 //! anchored dropdown selects, secret inputs, and responsive layout.
 
 use rune::{
-    Align, Cursor, Cx, El, ImageFilter, ScrollSpec, Side, TextEdit, Tx, col, el, row,
-    secret_input, text, text_input,
+    Align, ChromeInsets, Color, Cursor, Cx, El, ImageFilter, ScrollSpec, Side, TextEdit, Tx, col,
+    el, row, secret_input, text, text_input,
 };
 
 use crate::api::SecretAction;
 use crate::state::{AppState, DropdownId, FolderField, SettingsTab, ViewTab};
-use crate::theme::{self as t, colors};
+use crate::theme::{self as t, Colors, palette};
+
+pub const TITLEBAR_HEIGHT: f32 = 52.0;
+pub const TITLEBAR_HEIGHT_COMPACT: f32 = 44.0;
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let (win_w, win_h) = cx.window_size();
     let compact = win_h <= 680.0;
     let narrow = win_w <= 550.0;
     let pad_x = if narrow { 20.0 } else { 24.0 };
-    let pal = colors();
+    let dark = cx.system_dark();
+    let pal = palette(dark);
+
+    let titlebar_h = if compact {
+        TITLEBAR_HEIGHT_COMPACT
+    } else {
+        TITLEBAR_HEIGHT
+    };
+    cx.titlebar_height(titlebar_h);
+    cx.caption_color(pal.green);
+    let insets = cx.chrome_insets();
+
+    let root_bg = if cx.window_backdrop().is_active() && s.window_focused {
+        Color::TRANSPARENT
+    } else {
+        pal.bg
+    };
 
     let mut overlays: Vec<El> = Vec::new();
 
-    let header = header_bar(s, pad_x, compact);
-    let nav = nav_bar(s, pad_x);
+    let header = header_bar(s, pad_x, compact, titlebar_h, insets, pal);
+    let nav = nav_bar(s, pad_x, pal);
     let main = match s.view {
-        ViewTab::Connect => connect_panel(s, pad_x, win_h, compact),
-        ViewTab::Settings => settings_panel(s, pad_x, narrow, &mut overlays),
+        ViewTab::Connect => connect_panel(s, pad_x, win_h, compact, dark, pal),
+        ViewTab::Settings => settings_panel(s, pad_x, narrow, pal, &mut overlays),
     };
-    let footer = footer_bar(pad_x, compact);
+    let footer = footer_bar(pad_x, compact, pal);
 
     let mut root = col()
         .key("tray-app")
         .w_full()
         .h_full()
-        .fill(pal.bg)
+        .fill(root_bg)
         .child(header)
         .child(nav)
         .child(main)
@@ -43,24 +62,31 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     root
 }
 
-fn header_bar(s: &AppState, pad_x: f32, compact: bool) -> El {
-    let pal = colors();
-    let py = if compact { 10.0 } else { 15.0 };
+fn header_bar(
+    s: &AppState,
+    pad_x: f32,
+    compact: bool,
+    titlebar_h: f32,
+    insets: ChromeInsets,
+    pal: &'static Colors,
+) -> El {
+    let logo_size = if compact { 26.0 } else { 30.0 };
+    let logo_radius = if compact { 6.0 } else { 7.0 };
 
     let logo_el = if let Some(px) = crate::qr::brand_logo_pixels() {
         el().key("brand-logo")
-            .size(34.0, 34.0)
-            .radius(8.0)
+            .size(logo_size, logo_size)
+            .radius(logo_radius)
             .pixels(px)
             .a11y_hidden()
     } else {
         el().key("brand-logo-fallback")
-            .size(34.0, 34.0)
-            .radius(8.0)
-            .fill(pal.green)
+            .size(logo_size, logo_size)
+            .radius(logo_radius)
+            .fill(pal.primary_fill)
             .center()
             .a11y_hidden()
-            .child(text("▶").font(t::BUTTON_PRIMARY).color(pal.bg))
+            .child(text("▶").font(t::BUTTON_PRIMARY).color(pal.on_primary))
     };
 
     let brand = row()
@@ -99,21 +125,28 @@ fn header_bar(s: &AppState, pad_x: f32, compact: bool) -> El {
         .child(dot)
         .child(text(s.status_label()).font(t::STATUS).color(pal.muted));
 
+    let pr = if insets.trailing > 0.0 {
+        insets.trailing + 14.0
+    } else {
+        pad_x
+    };
+
     row()
         .key("header")
         .w_full()
-        .px(pad_x)
-        .py(py)
+        .h(titlebar_h)
+        .pl(insets.leading + pad_x)
+        .pr(pr)
         .items_center()
         .justify_between()
         .gap(16.0)
+        .window_drag()
         .border_sides([0.0, 0.0, 1.0, 0.0], pal.border)
         .child(brand)
         .child(status)
 }
 
-fn nav_bar(s: &AppState, pad_x: f32) -> El {
-    let pal = colors();
+fn nav_bar(s: &AppState, pad_x: f32, pal: &'static Colors) -> El {
     let tab = |id: ViewTab, key: &'static str, label: &'static str| {
         let active = s.view == id;
         el().key(key)
@@ -125,7 +158,7 @@ fn nav_bar(s: &AppState, pad_x: f32) -> El {
             .py(13.0)
             .border_sides(
                 [0.0, 0.0, 2.0, 0.0],
-                if active { pal.green } else { rune::Color::TRANSPARENT },
+                if active { pal.green } else { Color::TRANSPARENT },
             )
             .focus_ring(2.0, 2.0, pal.focus_ring)
             .on_press(move |s: &mut AppState| s.switch_view(id))
@@ -149,8 +182,14 @@ fn nav_bar(s: &AppState, pad_x: f32) -> El {
         .child(tab(ViewTab::Settings, "nav-settings", "Settings"))
 }
 
-fn connect_panel(s: &AppState, pad_x: f32, win_h: f32, compact: bool) -> El {
-    let pal = colors();
+fn connect_panel(
+    s: &AppState,
+    pad_x: f32,
+    win_h: f32,
+    compact: bool,
+    dark: bool,
+    pal: &'static Colors,
+) -> El {
     let py = if compact { 12.0 } else { 20.0 };
     let err_trim = if s.error.is_empty() { 0.0 } else { 52.0 };
     let qr_size = if compact {
@@ -167,7 +206,7 @@ fn connect_panel(s: &AppState, pad_x: f32, win_h: f32, compact: bool) -> El {
         .gap(if compact { 6.0 } else { 10.0 });
 
     if !s.error.is_empty() {
-        content = content.child(error_banner("tray-error", &s.error));
+        content = content.child(error_banner("tray-error", &s.error, pal));
     }
 
     let h1_font = if compact {
@@ -229,9 +268,21 @@ fn connect_panel(s: &AppState, pad_x: f32, win_h: f32, compact: bool) -> El {
         .size(qr_size, qr_size)
         .padding(if compact { 5.0 } else { 8.0 })
         .radius(12.0)
-        .fill(pal.white)
+        .fill(if s.qr_pixels.is_some() {
+            pal.qr_card
+        } else {
+            pal.surface
+        })
         .border(1.0, pal.border)
-        .shadow(6.0, 20.0, pal.green.alpha(0.05))
+        .shadow(
+            6.0,
+            20.0,
+            if dark {
+                Color::BLACK.alpha(0.28)
+            } else {
+                pal.green.alpha(0.05)
+            },
+        )
         .child(qr_inner);
     content = content.child(qr_card);
 
@@ -340,6 +391,7 @@ fn connect_panel(s: &AppState, pad_x: f32, win_h: f32, compact: bool) -> El {
         "open-pc-app",
         "Open Couch Cue on this PC   ↗",
         !s.ready || s.shutting_down,
+        pal,
         |s: &mut AppState, tx: &mut Tx| s.open_pc_app(tx),
     );
     content = content.child(open_btn);
@@ -371,16 +423,16 @@ fn settings_panel(
     s: &AppState,
     pad_x: f32,
     narrow: bool,
+    pal: &'static Colors,
     overlays: &mut Vec<El>,
 ) -> El {
-    let pal = colors();
     let mut inner = col()
         .key("options-page")
         .w_full()
         .gap(16.0);
 
     if !s.error.is_empty() {
-        inner = inner.child(error_banner("tray-error", &s.error));
+        inner = inner.child(error_banner("tray-error", &s.error, pal));
     }
 
     if !s.ready {
@@ -399,19 +451,19 @@ fn settings_panel(
     } else {
         inner = inner
             .child(text("Settings").key("settings-title").font(t::SETTINGS_H2).color(pal.green))
-            .child(settings_tabs_bar(s));
+            .child(settings_tabs_bar(s, pal));
 
         inner = match s.settings_tab {
-            SettingsTab::Connections => inner.child(connections_tab(s, overlays)),
-            SettingsTab::Folders => inner.child(folders_tab(s)),
-            SettingsTab::Downloads => inner.child(downloads_tab(s, narrow, overlays)),
-            SettingsTab::Credits => inner.child(credits_tab()),
+            SettingsTab::Connections => inner.child(connections_tab(s, pal, overlays)),
+            SettingsTab::Folders => inner.child(folders_tab(s, pal)),
+            SettingsTab::Downloads => inner.child(downloads_tab(s, narrow, pal, overlays)),
+            SettingsTab::Credits => inner.child(credits_tab(pal)),
         };
 
         if matches!(s.settings_tab, SettingsTab::Folders | SettingsTab::Downloads)
             && s.options.loaded
         {
-            inner = inner.child(options_save_bar(s));
+            inner = inner.child(options_save_bar(s, pal));
         }
     }
 
@@ -436,8 +488,7 @@ fn settings_panel(
         .child(inner)
 }
 
-fn settings_tabs_bar(s: &AppState) -> El {
-    let pal = colors();
+fn settings_tabs_bar(s: &AppState, pal: &'static Colors) -> El {
     let mut track = row()
         .key("settings-tabs")
         .role("tablist")
@@ -470,12 +521,12 @@ fn settings_tabs_bar(s: &AppState) -> El {
                 .center()
                 .radius(6.0)
                 .fill(if active {
-                    pal.green
+                    pal.primary_fill
                 } else {
-                    rune::Color::TRANSPARENT
+                    Color::TRANSPARENT
                 })
                 .hover(if active {
-                    pal.green_hover
+                    pal.primary_hover
                 } else {
                     pal.surface_hover
                 })
@@ -485,7 +536,7 @@ fn settings_tabs_bar(s: &AppState) -> El {
                 .child(
                     text(label)
                         .font(if active { t::BUTTON_PRIMARY } else { t::BUTTON })
-                        .color(if active { pal.white } else { pal.muted })
+                        .color(if active { pal.on_primary } else { pal.muted })
                         .a11y_hidden(),
                 ),
         );
@@ -493,8 +544,7 @@ fn settings_tabs_bar(s: &AppState) -> El {
     track
 }
 
-fn connections_tab(s: &AppState, overlays: &mut Vec<El>) -> El {
-    let pal = colors();
+fn connections_tab(s: &AppState, pal: &'static Colors, overlays: &mut Vec<El>) -> El {
     let c = &s.connections;
     let mut panel = col().key("settings-panel-connections").w_full().gap(14.0);
 
@@ -510,7 +560,7 @@ fn connections_tab(s: &AppState, overlays: &mut Vec<El>) -> El {
                 .wrap(),
         );
         if c.snapshot.is_none() {
-            err_row = err_row.child(text_link_button("connections-retry", "Retry", |s, _| {
+            err_row = err_row.child(text_link_button("connections-retry", "Retry", pal, |s, _| {
                 s.load_connections();
             }));
         }
@@ -569,10 +619,12 @@ fn connections_tab(s: &AppState, overlays: &mut Vec<El>) -> El {
                 &c.release_provider,
                 provider_options,
                 c.busy,
+                pal,
                 |s, val| s.connections.release_provider = val.to_string(),
                 overlays,
             ),
             Some("Automatic uses configured Prowlarr while it is reachable, otherwise YTS. YTS needs no API key or TMDB setup. Save to apply, then return to Discover."),
+            pal,
         ),
     );
 
@@ -591,9 +643,11 @@ fn connections_tab(s: &AppState, overlays: &mut Vec<El>) -> El {
             &c.prowlarr_url,
             "http://localhost:9696",
             c.busy || url_controlled,
+            pal,
             |s: &mut AppState| &mut s.connections.prowlarr_url,
         ),
         None,
+        pal,
     ));
 
     let pk_controlled = c.is_controlled("prowlarrApiKey");
@@ -621,6 +675,7 @@ fn connections_tab(s: &AppState, overlays: &mut Vec<El>) -> El {
         c.prowlarr_key_action,
         &c.prowlarr_key_secret,
         c.busy || pk_controlled,
+        pal,
         |s, act| {
             s.connections.prowlarr_key_action = act;
             s.connections.prowlarr_key_secret.clear_and_hide();
@@ -662,6 +717,7 @@ fn connections_tab(s: &AppState, overlays: &mut Vec<El>) -> El {
                 &c.prowlarr_indexer_ids,
                 "All enabled torrent indexers",
                 c.busy,
+                pal,
                 |s: &mut AppState| &mut s.connections.prowlarr_indexer_ids,
             ))
             .child(indexer_help),
@@ -676,9 +732,11 @@ fn connections_tab(s: &AppState, overlays: &mut Vec<El>) -> El {
             &c.prowlarr_redirect_hosts,
             "Optional hostnames, separated by commas",
             c.busy,
+            pal,
             |s: &mut AppState| &mut s.connections.prowlarr_redirect_hosts,
         ),
         Some("Only add private network tracker hosts you trust."),
+        pal,
     ));
 
     let tk_controlled = c.is_controlled("tmdbReadAccessToken");
@@ -706,6 +764,7 @@ fn connections_tab(s: &AppState, overlays: &mut Vec<El>) -> El {
         c.tmdb_action,
         &c.tmdb_secret,
         c.busy || tk_controlled,
+        pal,
         |s, act| {
             s.connections.tmdb_action = act;
             s.connections.tmdb_secret.clear_and_hide();
@@ -736,18 +795,21 @@ fn connections_tab(s: &AppState, overlays: &mut Vec<El>) -> El {
                     "save-connections",
                     "Save connections",
                     c.busy,
+                    pal,
                     |s, _| s.save_or_test_connections(None),
                 ))
                 .child(secondary_button(
                     "test-prowlarr",
                     "Test Prowlarr",
                     c.busy,
+                    pal,
                     |s, _| s.save_or_test_connections(Some("prowlarr")),
                 ))
                 .child(secondary_button(
                     "test-tmdb",
                     "Test TMDB",
                     c.busy,
+                    pal,
                     |s, _| s.save_or_test_connections(Some("tmdb")),
                 )),
         );
@@ -775,8 +837,7 @@ fn connections_tab(s: &AppState, overlays: &mut Vec<El>) -> El {
     panel
 }
 
-fn folders_tab(s: &AppState) -> El {
-    let pal = colors();
+fn folders_tab(s: &AppState, pal: &'static Colors) -> El {
     let o = &s.options;
     let locked = o.locked();
     let mut panel = col().key("settings-panel-folders").w_full().gap(14.0);
@@ -791,7 +852,7 @@ fn folders_tab(s: &AppState) -> El {
                 .wrap(),
         );
         if !o.loaded {
-            err_row = err_row.child(text_link_button("options-reload", "Reload", |s, _| {
+            err_row = err_row.child(text_link_button("options-reload", "Reload", pal, |s, _| {
                 s.load_options();
             }));
         }
@@ -824,6 +885,7 @@ fn folders_tab(s: &AppState) -> El {
             &o.download_folder,
             locked,
             FolderField::Download,
+            pal,
             |s: &mut AppState| &mut s.options.download_folder,
         ))
         .child(folder_picker_row(
@@ -833,6 +895,7 @@ fn folders_tab(s: &AppState) -> El {
             &o.movies_folder,
             locked,
             FolderField::Movies,
+            pal,
             |s: &mut AppState| &mut s.options.movies_folder,
         ))
         .child(folder_picker_row(
@@ -842,6 +905,7 @@ fn folders_tab(s: &AppState) -> El {
             &o.tv_folder,
             locked,
             FolderField::Tv,
+            pal,
             |s: &mut AppState| &mut s.options.tv_folder,
         ));
 
@@ -854,6 +918,7 @@ fn folders_tab(s: &AppState) -> El {
                 "Find Jellyfin / Plex folders"
             },
             locked,
+            pal,
             |s, _| s.find_libraries(),
         )),
     );
@@ -905,6 +970,7 @@ fn folders_tab(s: &AppState) -> El {
                         "Use for Movies"
                     },
                     locked,
+                    pal,
                     move |s: &mut AppState, _| {
                         if is_tv {
                             s.options.tv_folder = TextEdit::new(path_clone.clone());
@@ -932,8 +998,12 @@ fn folders_tab(s: &AppState) -> El {
     panel.child(lib_section)
 }
 
-fn downloads_tab(s: &AppState, narrow: bool, overlays: &mut Vec<El>) -> El {
-    let pal = colors();
+fn downloads_tab(
+    s: &AppState,
+    narrow: bool,
+    pal: &'static Colors,
+    overlays: &mut Vec<El>,
+) -> El {
     let o = &s.options;
     let locked = o.locked();
     let mut panel = col().key("settings-panel-downloads").w_full().gap(14.0);
@@ -948,7 +1018,7 @@ fn downloads_tab(s: &AppState, narrow: bool, overlays: &mut Vec<El>) -> El {
                 .wrap(),
         );
         if !o.loaded {
-            err_row = err_row.child(text_link_button("options-reload", "Reload", |s, _| {
+            err_row = err_row.child(text_link_button("options-reload", "Reload", pal, |s, _| {
                 s.load_options();
             }));
         }
@@ -982,9 +1052,11 @@ fn downloads_tab(s: &AppState, narrow: bool, overlays: &mut Vec<El>) -> El {
             &o.download_limit,
             "0",
             locked,
+            pal,
             |s: &mut AppState| &mut s.options.download_limit,
         ),
         Some("0 means unlimited. 1 KiB/s = 1,024 bytes per second."),
+        pal,
     );
 
     let ul_limit = field_group(
@@ -996,9 +1068,11 @@ fn downloads_tab(s: &AppState, narrow: bool, overlays: &mut Vec<El>) -> El {
             &o.upload_limit,
             "0",
             locked,
+            pal,
             |s: &mut AppState| &mut s.options.upload_limit,
         ),
         Some("0 means unlimited. 1 KiB/s = 1,024 bytes per second."),
+        pal,
     );
 
     if narrow {
@@ -1023,9 +1097,11 @@ fn downloads_tab(s: &AppState, narrow: bool, overlays: &mut Vec<El>) -> El {
             &o.max_downloads,
             "3",
             locked,
+            pal,
             |s: &mut AppState| &mut s.options.max_downloads,
         ),
         None,
+        pal,
     ));
 
     panel = panel
@@ -1053,6 +1129,7 @@ fn downloads_tab(s: &AppState, narrow: bool, overlays: &mut Vec<El>) -> El {
             &o.seeding_mode,
             seeding_options,
             locked,
+            pal,
             |s, val| {
                 s.options.seeding_mode = val.to_string();
                 s.options.message.clear();
@@ -1060,6 +1137,7 @@ fn downloads_tab(s: &AppState, narrow: bool, overlays: &mut Vec<El>) -> El {
             overlays,
         ),
         Some("Sharing uploads downloaded files to other people."),
+        pal,
     ));
 
     if o.seeding_mode == "ratio" {
@@ -1072,17 +1150,18 @@ fn downloads_tab(s: &AppState, narrow: bool, overlays: &mut Vec<El>) -> El {
                 &o.seed_ratio,
                 "1",
                 locked,
+                pal,
                 |s: &mut AppState| &mut s.options.seed_ratio,
             ),
             Some("A ratio of 1 means you have uploaded as much as you downloaded. Downloads pause at the target. Choose Resume to keep sharing beyond it."),
+            pal,
         ));
     }
 
     panel
 }
 
-fn options_save_bar(s: &AppState) -> El {
-    let pal = colors();
+fn options_save_bar(s: &AppState, pal: &'static Colors) -> El {
     let o = &s.options;
     let mut bar = col()
         .key("settings-save")
@@ -1094,6 +1173,7 @@ fn options_save_bar(s: &AppState) -> El {
             "save-settings",
             if o.saving { "Saving…" } else { "Save settings" },
             o.locked(),
+            pal,
             |s, _| s.save_options(),
         )))
         .child(
@@ -1115,8 +1195,7 @@ fn options_save_bar(s: &AppState) -> El {
     bar
 }
 
-fn credits_tab() -> El {
-    let pal = colors();
+fn credits_tab(pal: &'static Colors) -> El {
     col()
         .key("settings-panel-credits")
         .w_full()
@@ -1131,6 +1210,7 @@ fn credits_tab() -> El {
                     "link-tmdb",
                     "TMDB",
                     "https://www.themoviedb.org",
+                    pal,
                 ))
                 .child(text(".").font(t::BODY).color(pal.muted)),
         )
@@ -1149,19 +1229,20 @@ fn credits_tab() -> El {
                     "link-tvmaze",
                     "TVmaze",
                     "https://www.tvmaze.com",
+                    pal,
                 ))
                 .child(text(", licensed under ").font(t::BODY).color(pal.muted))
                 .child(external_link(
                     "link-cc",
                     "CC BY-SA 4.0",
                     "https://creativecommons.org/licenses/by-sa/4.0/",
+                    pal,
                 ))
                 .child(text(".").font(t::BODY).color(pal.muted)),
         )
 }
 
-fn footer_bar(pad_x: f32, compact: bool) -> El {
-    let pal = colors();
+fn footer_bar(pad_x: f32, compact: bool, pal: &'static Colors) -> El {
     row()
         .key("footer")
         .w_full()
@@ -1186,8 +1267,7 @@ fn footer_bar(pad_x: f32, compact: bool) -> El {
 
 // --- Shared Couch Cue UI Controls ---
 
-fn error_banner(key: &'static str, msg: &str) -> El {
-    let pal = colors();
+fn error_banner(key: &'static str, msg: &str, pal: &'static Colors) -> El {
     el().key(key)
         .role("alert")
         .w_full()
@@ -1203,8 +1283,13 @@ fn error_banner(key: &'static str, msg: &str) -> El {
         )
 }
 
-fn field_group(key: &'static str, label: &str, control: El, help: Option<&str>) -> El {
-    let pal = colors();
+fn field_group(
+    key: &'static str,
+    label: &str,
+    control: El,
+    help: Option<&str>,
+    pal: &'static Colors,
+) -> El {
     let mut g = col()
         .key(key)
         .w_full()
@@ -1217,6 +1302,7 @@ fn field_group(key: &'static str, label: &str, control: El, help: Option<&str>) 
     g
 }
 
+#[allow(clippy::too_many_arguments)]
 fn folder_picker_row(
     group_key: &'static str,
     input_key: &'static str,
@@ -1224,9 +1310,9 @@ fn folder_picker_row(
     edit: &TextEdit,
     locked: bool,
     field: FolderField,
+    pal: &'static Colors,
     access: impl for<'a> Fn(&'a mut AppState) -> &'a mut TextEdit + 'static,
 ) -> El {
-    let pal = colors();
     let browse_key = match field {
         FolderField::Download => "browse-download",
         FolderField::Movies => "browse-movies",
@@ -1249,6 +1335,7 @@ fn folder_picker_row(
                         edit,
                         "Select a folder on the PC",
                         locked,
+                        pal,
                         access,
                     )
                     .grow(1.0)
@@ -1258,6 +1345,7 @@ fn folder_picker_row(
                     browse_key,
                     "Browse PC",
                     locked,
+                    pal,
                     move |s, tx| s.browse_folder(field, tx),
                 )),
         )
@@ -1275,11 +1363,11 @@ fn secret_credential_group(
     action: SecretAction,
     secret: &rune::SecretInput,
     disabled: bool,
+    pal: &'static Colors,
     on_action: impl Fn(&mut AppState, SecretAction) + Copy + 'static,
     access: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::SecretInput + 'static,
     overlays: &mut Vec<El>,
 ) -> El {
-    let pal = colors();
     let options: &[(&str, &str)] = &[
         ("keep", "Keep current"),
         ("replace", "Replace"),
@@ -1298,6 +1386,7 @@ fn secret_credential_group(
             action.as_str(),
             options,
             disabled,
+            pal,
             move |s, val| {
                 let next = match val {
                     "replace" => SecretAction::Replace,
@@ -1324,7 +1413,7 @@ fn secret_credential_group(
             .fill(if disabled {
                 pal.input_disabled
             } else {
-                pal.white
+                pal.card
             })
             .border(1.0, pal.border_input)
             .disabled(disabled)
@@ -1344,9 +1433,9 @@ fn styled_text_input(
     edit: &TextEdit,
     placeholder: &'static str,
     disabled: bool,
+    pal: &'static Colors,
     access: impl for<'a> Fn(&'a mut AppState) -> &'a mut TextEdit + 'static,
 ) -> El {
-    let pal = colors();
     let mut field = text_input(edit, t::INPUT)
         .key(key)
         .label(label.to_string())
@@ -1362,7 +1451,7 @@ fn styled_text_input(
         .fill(if disabled {
             pal.input_disabled
         } else {
-            pal.white
+            pal.card
         })
         .border(1.0, pal.border_input)
         .disabled(disabled)
@@ -1383,10 +1472,10 @@ fn select_dropdown(
     current_value: &str,
     options: &'static [(&'static str, &'static str)],
     disabled: bool,
+    pal: &'static Colors,
     on_choose: impl Fn(&mut AppState, &'static str) + Copy + 'static,
     overlays: &mut Vec<El>,
 ) -> El {
-    let pal = colors();
     let is_open = s.open_dropdown == Some(id) && !disabled;
     let current_label = options
         .iter()
@@ -1407,7 +1496,7 @@ fn select_dropdown(
         .fill(if disabled {
             pal.input_disabled
         } else {
-            pal.white
+            pal.card
         })
         .border(1.0, if is_open { pal.green } else { pal.border_input })
         .disabled(disabled)
@@ -1453,9 +1542,9 @@ fn select_dropdown(
             .padding(4.0)
             .gap(2.0)
             .radius(8.0)
-            .fill(pal.white)
+            .fill(pal.card)
             .border(1.0, pal.border_input)
-            .shadow(6.0, 18.0, pal.green.alpha(0.12))
+            .shadow(6.0, 18.0, Color::BLACK.alpha(0.14))
             .anchored_fit(trigger_key, Side::Bottom, Align::Start, 4.0);
 
         for (val, opt_label) in options {
@@ -1477,7 +1566,7 @@ fn select_dropdown(
                     .fill(if selected {
                         pal.surface
                     } else {
-                        rune::Color::TRANSPARENT
+                        Color::TRANSPARENT
                     })
                     .hover(pal.surface_hover)
                     .cursor(Cursor::Pointer)
@@ -1514,9 +1603,9 @@ fn primary_button(
     key: impl Into<String>,
     label: &'static str,
     disabled: bool,
+    pal: &'static Colors,
     on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
-    let pal = colors();
     let mut btn = row()
         .key(key.into())
         .role("button")
@@ -1525,8 +1614,8 @@ fn primary_button(
         .px(18.0)
         .center()
         .radius(6.0)
-        .fill(pal.green)
-        .border(1.0, pal.green)
+        .fill(pal.primary_fill)
+        .border(1.0, pal.primary_fill)
         .disabled(disabled)
         .opacity(if disabled { 0.5 } else { 1.0 })
         .focusable(!disabled)
@@ -1539,11 +1628,11 @@ fn primary_button(
         .child(
             text(label)
                 .font(t::BUTTON_PRIMARY)
-                .color(pal.white)
+                .color(pal.on_primary)
                 .a11y_hidden(),
         );
     if !disabled {
-        btn = btn.hover(pal.green_hover).on_press(on_press);
+        btn = btn.hover(pal.primary_hover).on_press(on_press);
     }
     btn
 }
@@ -1552,9 +1641,9 @@ fn secondary_button(
     key: impl Into<String>,
     label: &'static str,
     disabled: bool,
+    pal: &'static Colors,
     on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
-    let pal = colors();
     let mut btn = row()
         .key(key.into())
         .role("button")
@@ -1563,7 +1652,7 @@ fn secondary_button(
         .px(16.0)
         .center()
         .radius(6.0)
-        .fill(rune::Color::TRANSPARENT)
+        .fill(Color::TRANSPARENT)
         .border(1.0, pal.border_input)
         .disabled(disabled)
         .opacity(if disabled { 0.5 } else { 1.0 })
@@ -1584,9 +1673,9 @@ fn secondary_button(
 fn text_link_button(
     key: &'static str,
     label: &'static str,
+    pal: &'static Colors,
     on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
-    let pal = colors();
     el().key(key)
         .role("button")
         .label(label)
@@ -1606,8 +1695,12 @@ fn text_link_button(
         )
 }
 
-fn external_link(key: &'static str, label: &'static str, url: &'static str) -> El {
-    let pal = colors();
+fn external_link(
+    key: &'static str,
+    label: &'static str,
+    url: &'static str,
+    pal: &'static Colors,
+) -> El {
     el().key(key)
         .role("link")
         .label(label)
