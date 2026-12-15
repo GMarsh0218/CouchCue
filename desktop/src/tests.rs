@@ -141,7 +141,11 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
         let _ = tx.send(ev);
     });
 
-    let mut state = AppState::new(None, std::sync::Arc::new(std::sync::Mutex::new(None)));
+    let mut state = AppState::new(
+        None,
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+        std::sync::Arc::new(std::sync::Mutex::new(None)),
+    );
     let deadline = Instant::now() + Duration::from_secs(15);
     while !(state.ready && !state.phone_link.is_empty() && state.qr_pixels.is_some()) {
         assert!(

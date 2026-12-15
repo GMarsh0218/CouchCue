@@ -26,7 +26,7 @@ use rune::{
 
 use backend::{BackendProcess, resolve_app_root};
 use qr::{install_app_icon, load_tray_icon};
-use state::{AppState, SettingsTab, TraySlot, ViewTab};
+use state::{AppState, FrameMetricsSlot, SettingsTab, TraySlot, ViewTab};
 
 const APP_ID: &str = "com.couchcue.desktop";
 const WINDOW_SIZE: (f32, f32) = (660.0, 820.0);
@@ -47,6 +47,7 @@ fn main() {
     }
 
     let tray_slot: TraySlot = Arc::new(Mutex::new(None));
+    let frame_slot: FrameMetricsSlot = Arc::new(Mutex::new(None));
 
     let spec = AppSpec::<AppState> {
         min_size: Some(MIN_WINDOW_SIZE),
@@ -98,13 +99,19 @@ fn main() {
     let app_handle = app.handle();
     let init_handle = app_handle.clone();
     let init_tray = Arc::clone(&tray_slot);
+    let init_frame = Arc::clone(&frame_slot);
 
     let window_tray = Arc::clone(&tray_slot);
+    let window_frame = Arc::clone(&frame_slot);
     let window_handle_ref = app_handle.clone();
+    let released_frame = Arc::clone(&frame_slot);
 
     if !headless {
-        install_tray(app_handle.clone(), Arc::clone(&tray_slot));
-        position_near_tray(&app_handle, &tray_slot, 1.0);
+        install_tray(
+            app_handle.clone(),
+            Arc::clone(&tray_slot),
+            Arc::clone(&frame_slot),
+        );
 
         let backend_handle = app_handle.clone();
         let root = resolve_app_root();
@@ -115,7 +122,7 @@ fn main() {
         });
 
         app = app.init(move || {
-            let mut s = AppState::new(Some(init_handle), init_tray);
+            let mut s = AppState::new(Some(init_handle), init_tray, init_frame);
             s.backend = backend;
             s
         });
@@ -124,8 +131,10 @@ fn main() {
     }
 
     app.on_window(move |window: &WindowHandle| {
-        let scale = window.scale().unwrap_or(1.0) as f32;
-        position_near_tray(&window_handle_ref, &window_tray, scale);
+        position_live_window(window, &window_handle_ref, &window_tray, &window_frame);
+    })
+    .on_window_released(move |window: &WindowHandle| {
+        record_live_frame_metrics(window, &released_frame);
     })
     .run();
 
@@ -150,10 +159,12 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-fn on_reopen(s: &mut AppState, _has_visible_windows: bool, _tx: &mut Tx) -> bool {
+fn on_reopen(s: &mut AppState, has_visible_windows: bool, _tx: &mut Tx) -> bool {
     s.switch_view(ViewTab::Connect);
     if let Some(handle) = &s.app_handle {
-        position_near_tray(handle, &s.tray, 1.0);
+        if !has_visible_windows && !handle.is_visible() {
+            position_near_tray(handle, &s.tray, &s.frame_metrics);
+        }
         handle.open();
         return true;
     }
@@ -183,7 +194,11 @@ fn on_quit(s: &mut AppState, _tx: &mut Tx) {
     s.backend.force_kill();
 }
 
-fn install_tray(app_handle: AppHandle<AppState>, tray_slot: TraySlot) {
+fn install_tray(
+    app_handle: AppHandle<AppState>,
+    tray_slot: TraySlot,
+    frame_slot: FrameMetricsSlot,
+) {
     let menu = vec![
         TrayItem::action("connect", "Show connect code"),
         TrayItem::action("settings", "Settings"),
@@ -196,14 +211,15 @@ fn install_tray(app_handle: AppHandle<AppState>, tray_slot: TraySlot) {
 
     let cb_handle = app_handle.clone();
     let cb_tray = Arc::clone(&tray_slot);
+    let cb_frame = Arc::clone(&frame_slot);
 
     match Tray::new(spec, move |event| match event {
         TrayEvent::Activate { token } => {
-            show_view(&cb_handle, &cb_tray, ViewTab::Connect, token);
+            show_view(&cb_handle, &cb_tray, &cb_frame, ViewTab::Connect, token);
         }
         TrayEvent::Menu(id) => match id.as_str() {
-            "connect" => show_view(&cb_handle, &cb_tray, ViewTab::Connect, None),
-            "settings" => show_view(&cb_handle, &cb_tray, ViewTab::Settings, None),
+            "connect" => show_view(&cb_handle, &cb_tray, &cb_frame, ViewTab::Connect, None),
+            "settings" => show_view(&cb_handle, &cb_tray, &cb_frame, ViewTab::Settings, None),
             "quit" => cb_handle.request_quit(),
             _ => {}
         },
@@ -222,10 +238,13 @@ fn install_tray(app_handle: AppHandle<AppState>, tray_slot: TraySlot) {
 fn show_view(
     handle: &AppHandle<AppState>,
     tray_slot: &TraySlot,
+    frame_slot: &FrameMetricsSlot,
     view: ViewTab,
     token: Option<String>,
 ) {
-    position_near_tray(handle, tray_slot, 1.0);
+    if !handle.is_visible() {
+        position_near_tray(handle, tray_slot, frame_slot);
+    }
     handle.update(move |s, _| {
         s.switch_view(view);
     });
@@ -236,19 +255,76 @@ fn show_view(
     }
 }
 
-fn position_near_tray(handle: &AppHandle<AppState>, tray_slot: &TraySlot, scale: f32) {
-    let tray_rect = tray_slot
+fn tray_rect_of(tray_slot: &TraySlot) -> Option<(f64, f64, f64, f64)> {
+    tray_slot
         .lock()
         .ok()
         .and_then(|guard| guard.as_ref().and_then(|tray| tray.rect()))
-        .map(|r| (r[0] as f64, r[1] as f64, r[2] as f64, r[3] as f64));
+        .map(|r| (r[0] as f64, r[1] as f64, r[2] as f64, r[3] as f64))
+}
 
-    if let Some(area) = win32::work_area_for_tray(tray_rect) {
-        let s = scale.max(1.0);
-        let win_w = (WINDOW_SIZE.0 * s).round() as i32;
-        let win_h = (WINDOW_SIZE.1 * s).round() as i32;
-        let margin = (TRAY_MARGIN_PX as f32 * s).round() as i32;
-        let pos = win32::anchor_bottom_right(area, win_w, win_h, margin);
-        handle.set_position(pos);
+fn win32_hwnd(window: &WindowHandle) -> Option<isize> {
+    window
+        .with_raw_handle(|raw| match raw.as_raw() {
+            rune::raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        })
+        .ok()
+        .flatten()
+}
+
+fn record_live_frame_metrics(
+    window: &WindowHandle,
+    frame_slot: &FrameMetricsSlot,
+) -> Option<(isize, win32::WindowFrameMetrics)> {
+    let hwnd = win32_hwnd(window)?;
+    let fallback_scale = window.scale().unwrap_or(1.0) as f32;
+    let metrics = win32::window_frame_metrics(hwnd, fallback_scale)?;
+    if let Ok(mut guard) = frame_slot.lock() {
+        *guard = Some(metrics);
     }
+    Some((hwnd, metrics))
+}
+
+fn position_near_tray(
+    handle: &AppHandle<AppState>,
+    tray_slot: &TraySlot,
+    frame_slot: &FrameMetricsSlot,
+) {
+    let Some(mon) = win32::work_area_for_tray(tray_rect_of(tray_slot)) else {
+        return;
+    };
+    let saved = frame_slot.lock().ok().and_then(|guard| *guard);
+    let metrics = match saved {
+        Some(prev) => prev.scaled_to(mon.scale),
+        None => win32::WindowFrameMetrics::from_logical_client(
+            WINDOW_SIZE.0,
+            WINDOW_SIZE.1,
+            mon.scale,
+        ),
+    };
+    let margin = (TRAY_MARGIN_PX as f32 * mon.scale).round() as i32;
+    let pos = win32::anchor_bottom_right_with_insets(mon.area, metrics, margin);
+    handle.set_position(pos);
+}
+
+fn position_live_window(
+    window: &WindowHandle,
+    handle: &AppHandle<AppState>,
+    tray_slot: &TraySlot,
+    frame_slot: &FrameMetricsSlot,
+) {
+    let Some((hwnd, metrics)) = record_live_frame_metrics(window, frame_slot) else {
+        return;
+    };
+    let Some(mon) = win32::work_area_for_tray(tray_rect_of(tray_slot)) else {
+        return;
+    };
+    let metrics = metrics.scaled_to(mon.scale);
+    let margin = (TRAY_MARGIN_PX as f32 * mon.scale).round() as i32;
+    let pos = win32::anchor_bottom_right_with_insets(mon.area, metrics, margin);
+    // Move synchronously while the newly created window is still cloaked so it never flashes
+    // before Rune drains the queued `AppHandle::set_position` update.
+    win32::move_window_now(hwnd, pos);
+    handle.set_position(pos);
 }
