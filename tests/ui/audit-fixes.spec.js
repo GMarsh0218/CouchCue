@@ -599,3 +599,24 @@ test('remove torrent and data requires confirmation and sends explicit deletion 
   await expect(page.getByRole('heading', { name: 'Delete this movie' })).toHaveCount(0);
   expect(calls).toBe(1);
 });
+
+test('phone search bar uses a 16px font to prevent iOS zoom and blurs on submit', async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const page = await context.newPage();
+  try {
+    await start(page);
+    const input = page.getByLabel('Search movies and TV shows', { exact: true });
+    await expect(input).toHaveAttribute('enterkeyhint', 'search');
+    const portraitSize = await input.evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+    expect(portraitSize).toBeGreaterThanOrEqual(16);
+    await input.fill('Dune');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+    await input.press('Enter');
+    await expect(input).not.toBeFocused();
+    await page.setViewportSize({ width: 844, height: 390 });
+    const landscapeSize = await input.evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+    expect(landscapeSize).toBeGreaterThanOrEqual(16);
+  } finally {
+    await context.close();
+  }
+});
