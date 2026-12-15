@@ -20,12 +20,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::{
-    App, AppHandle, AppSpec, ColorScheme, Key, KeyEvent, QuitCleanup, Tray, TrayEvent, TrayItem,
-    TraySpec, Tx, WindowHandle,
+    App, AppHandle, AppSpec, ColorScheme, Key, KeyEvent, QuitCleanup, Titlebar, Tray, TrayEvent,
+    TrayItem, TraySpec, Tx, WindowBackdrop, WindowHandle, WindowOptions,
 };
 
 use backend::{BackendProcess, resolve_app_root};
-use qr::load_tray_icon;
+use qr::{install_app_icon, load_tray_icon};
 use state::{AppState, SettingsTab, TraySlot, ViewTab};
 
 const APP_ID: &str = "com.couchcue.desktop";
@@ -40,6 +40,10 @@ fn main() {
 
     if !headless && !rune::single_instance(APP_ID) {
         return;
+    }
+
+    if !headless {
+        install_app_icon();
     }
 
     let tray_slot: TraySlot = Arc::new(Mutex::new(None));
@@ -70,11 +74,19 @@ fn main() {
         ..AppSpec::new("Couch Cue", WINDOW_SIZE, AppState::default_scene, view::view)
     };
 
+    let window_options = WindowOptions::default()
+        .transparent(true)
+        .windows(|w| w.skip_taskbar(true));
+
     let mut app = App::new(spec)
-        .color_scheme(ColorScheme::Light)
+        .window_options(window_options)
+        .titlebar(Titlebar::new(view::TITLEBAR_HEIGHT))
+        .color_scheme(ColorScheme::System)
+        .window_backdrop(WindowBackdrop::Mica)
         .keep_running()
         .release_gpu_when_closed()
         .keep_visible_during_quit_cleanup(true)
+        .on_focus(|s, focused, _| s.window_focused = focused)
         .on_reopen(on_reopen)
         .on_quit_cleanup(Duration::from_secs(30), on_quit_cleanup)
         .on_quit(on_quit);

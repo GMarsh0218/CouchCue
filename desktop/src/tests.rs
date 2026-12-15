@@ -10,7 +10,7 @@ use rune::{Env, Runtime};
 use crate::api::{self, SecretAction};
 use crate::backend::BackendProcess;
 use crate::state::{AppState, DropdownId, SettingsTab, ViewTab};
-use crate::view::view;
+use crate::view::{TITLEBAR_HEIGHT, TITLEBAR_HEIGHT_COMPACT, view};
 
 fn tap(rt: &mut Runtime<AppState>, key: &str, t: f64) {
     let (x, y) = rt
@@ -23,24 +23,34 @@ fn tap(rt: &mut Runtime<AppState>, key: &str, t: f64) {
 
 #[test]
 fn connect_screen_fits_standard_and_compact_viewports_without_overflow() {
-    for (w, h) in [(660.0f32, 780.0f32), (520.0f32, 560.0f32)] {
-        let mut rt = Runtime::new(AppState::default_scene(), view, (w, h), Env::new(false, 1.0));
-        rt.frame(0.0);
+    for dark in [false, true] {
+        for (w, h, expected_header_h) in [
+            (660.0f32, 780.0f32, TITLEBAR_HEIGHT),
+            (520.0f32, 560.0f32, TITLEBAR_HEIGHT_COMPACT),
+        ] {
+            let mut rt = Runtime::new(AppState::default_scene(), view, (w, h), Env::new(dark, 1.0));
+            rt.frame(0.0);
 
-        let main = rt.presented("main-connect").expect("main-connect rect").0;
-        let panel = rt.presented("connect-panel").expect("connect-panel rect").0;
-        let footer = rt.presented("footer").expect("footer rect").0;
-        assert!(
-            panel[1] >= main[1] - 1.0 && panel[1] + panel[3] <= main[1] + main[3] + 1.0,
-            "connect panel overflows {w}x{h}: panel={panel:?} main={main:?}"
-        );
-        assert!(
-            footer[1] + footer[3] <= h + 1.0,
-            "footer overflows {w}x{h}: footer={footer:?}"
-        );
-        assert!(rt.find("qr-image").is_some());
-        assert!(rt.find("connect-code").is_some());
-        assert!(rt.find("open-pc-app").is_some());
+            let header = rt.presented("header").expect("header rect").0;
+            let main = rt.presented("main-connect").expect("main-connect rect").0;
+            let panel = rt.presented("connect-panel").expect("connect-panel rect").0;
+            let footer = rt.presented("footer").expect("footer rect").0;
+            assert!(
+                (header[3] - expected_header_h).abs() <= 1.0,
+                "header height mismatch for {w}x{h} (dark={dark}): header={header:?}, expected={expected_header_h}"
+            );
+            assert!(
+                panel[1] >= main[1] - 1.0 && panel[1] + panel[3] <= main[1] + main[3] + 1.0,
+                "connect panel overflows {w}x{h} (dark={dark}): panel={panel:?} main={main:?}"
+            );
+            assert!(
+                footer[1] + footer[3] <= h + 1.0,
+                "footer overflows {w}x{h} (dark={dark}): footer={footer:?}"
+            );
+            assert!(rt.find("qr-image").is_some());
+            assert!(rt.find("connect-code").is_some());
+            assert!(rt.find("open-pc-app").is_some());
+        }
     }
 }
 

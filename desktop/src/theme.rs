@@ -1,4 +1,5 @@
-//! Couch Cue desktop design tokens matching the warm-paper & forest-green palette.
+//! Couch Cue desktop design tokens: warm-paper & forest-green light palette
+//! plus a matching warm forest-charcoal dark palette for system dark mode / Mica.
 
 use std::sync::LazyLock;
 
@@ -8,10 +9,13 @@ pub struct Colors {
     pub bg: Color,
     pub surface: Color,
     pub surface_hover: Color,
-    pub white: Color,
+    pub card: Color,
+    pub qr_card: Color,
     pub input_disabled: Color,
     pub green: Color,
-    pub green_hover: Color,
+    pub primary_fill: Color,
+    pub primary_hover: Color,
+    pub on_primary: Color,
     pub secondary_hover: Color,
     pub muted: Color,
     pub border: Color,
@@ -30,14 +34,17 @@ fn c(s: &str) -> Color {
     hex(s).expect("valid hex color")
 }
 
-static COLORS: LazyLock<Colors> = LazyLock::new(|| Colors {
+static LIGHT: LazyLock<Colors> = LazyLock::new(|| Colors {
     bg: c("#f6f5ef"),
     surface: c("#eeefe6"),
     surface_hover: c("#e1e5d8"),
-    white: c("#ffffff"),
+    card: c("#ffffff"),
+    qr_card: c("#ffffff"),
     input_disabled: c("#f2f1ea"),
     green: c("#203b2d"),
-    green_hover: c("#36533c"),
+    primary_fill: c("#203b2d"),
+    primary_hover: c("#36533c"),
+    on_primary: c("#ffffff"),
     secondary_hover: c("#e5e8db"),
     muted: c("#737b6f"),
     border: c("#dedfd5"),
@@ -52,8 +59,33 @@ static COLORS: LazyLock<Colors> = LazyLock::new(|| Colors {
     selection: c("#203b2d"),
 });
 
-pub fn colors() -> &'static Colors {
-    &COLORS
+static DARK: LazyLock<Colors> = LazyLock::new(|| Colors {
+    bg: c("#181d1a"),
+    surface: c("#232a25"),
+    surface_hover: c("#2d3630"),
+    card: c("#1f2621"),
+    qr_card: c("#ffffff"),
+    input_disabled: c("#1b211d"),
+    green: c("#e8efe6"),
+    primary_fill: c("#3c684e"),
+    primary_hover: c("#4a7d5f"),
+    on_primary: c("#f6f8f4"),
+    secondary_hover: c("#2a332d"),
+    muted: c("#a1aba0"),
+    border: c("#2e3731"),
+    border_card: c("#343f38"),
+    border_input: c("#3f4c43"),
+    dot_online: c("#7ca66c"),
+    dot_starting: c("#cdb06f"),
+    error_text: c("#f29c85"),
+    error_bg: c("#341f1a"),
+    error_border: c("#6e392c"),
+    focus_ring: c("#e87a52"),
+    selection: c("#7ca66c"),
+});
+
+pub fn palette(dark: bool) -> &'static Colors {
+    if dark { &DARK } else { &LIGHT }
 }
 
 pub const SANS: Family = Family::Named("Segoe UI");
