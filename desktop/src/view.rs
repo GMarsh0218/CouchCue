@@ -1,13 +1,16 @@
-//! Couch Cue Rune UI: Connect phone screen, Settings (Connections/Folders/Downloads/Credits),
-//! anchored dropdown selects, secret inputs, and responsive layout.
+//! Couch Cue Rune UI: Connect phone screen, Downloads manager, Settings
+//! (Connections/Folders/Downloads/Credits), anchored dropdown selects, secret inputs,
+//! and responsive layout.
 
 use rune::{
     Align, ChromeInsets, Color, Cursor, Cx, El, ImageFilter, ScrollSpec, Side, TextEdit, Tx, col,
     el, row, secret_input, text, text_input,
 };
 
-use crate::api::SecretAction;
-use crate::state::{AppState, DropdownId, FolderField, SettingsTab, ViewTab};
+use crate::api::{self, SecretAction, TorrentItem};
+use crate::state::{
+    AppState, ConfirmDownloadAction, DropdownId, FolderField, SettingsTab, ViewTab,
+};
 use crate::theme::{self as t, Colors, palette};
 
 pub const TITLEBAR_HEIGHT: f32 = 52.0;
@@ -42,6 +45,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let nav = nav_bar(s, pad_x, pal);
     let main = match s.view {
         ViewTab::Connect => connect_panel(s, pad_x, win_h, compact, dark, pal),
+        ViewTab::Downloads => downloads_panel(s, pad_x, narrow, pal, &mut overlays),
         ViewTab::Settings => settings_panel(s, pad_x, narrow, pal, &mut overlays),
     };
     let footer = footer_bar(pad_x, compact, pal);
@@ -147,8 +151,34 @@ fn header_bar(
 }
 
 fn nav_bar(s: &AppState, pad_x: f32, pal: &'static Colors) -> El {
-    let tab = |id: ViewTab, key: &'static str, label: &'static str| {
+    let tab = |id: ViewTab, key: &'static str, label: &'static str, badge: Option<usize>| {
         let active = s.view == id;
+        let mut inner = row().items_center().gap(6.0).child(
+            text(label)
+                .font(if active { t::NAV_TAB_ACTIVE } else { t::NAV_TAB })
+                .color(if active { pal.green } else { pal.muted })
+                .a11y_hidden(),
+        );
+        if let Some(count) = badge.filter(|&n| n > 0) {
+            inner = inner.child(
+                el().key("nav-downloads-badge")
+                    .px(6.0)
+                    .py(1.0)
+                    .radius(9.0)
+                    .fill(if active { pal.primary_fill } else { pal.badge_bg })
+                    .a11y_hidden()
+                    .child(
+                        text(count.to_string())
+                            .font(t::BADGE)
+                            .color(if active {
+                                pal.on_primary
+                            } else {
+                                pal.badge_text
+                            }),
+                    ),
+            );
+        }
+
         el().key(key)
             .role("tab")
             .label(label)
@@ -162,13 +192,10 @@ fn nav_bar(s: &AppState, pad_x: f32, pal: &'static Colors) -> El {
             )
             .focus_ring(2.0, 2.0, pal.focus_ring)
             .on_press(move |s: &mut AppState| s.switch_view(id))
-            .child(
-                text(label)
-                    .font(if active { t::NAV_TAB_ACTIVE } else { t::NAV_TAB })
-                    .color(if active { pal.green } else { pal.muted })
-                    .a11y_hidden(),
-            )
+            .child(inner)
     };
+
+    let downloads_count = s.downloads.items.len();
 
     row()
         .key("nav")
@@ -178,8 +205,14 @@ fn nav_bar(s: &AppState, pad_x: f32, pal: &'static Colors) -> El {
         .px(pad_x)
         .gap(28.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], pal.border)
-        .child(tab(ViewTab::Connect, "nav-connect", "Connect phone"))
-        .child(tab(ViewTab::Settings, "nav-settings", "Settings"))
+        .child(tab(ViewTab::Connect, "nav-connect", "Connect phone", None))
+        .child(tab(
+            ViewTab::Downloads,
+            "nav-downloads",
+            "Downloads",
+            Some(downloads_count),
+        ))
+        .child(tab(ViewTab::Settings, "nav-settings", "Settings", None))
 }
 
 fn connect_panel(
@@ -417,6 +450,1053 @@ fn connect_panel(
         .items_center()
         .justify_center()
         .child(content)
+}
+
+fn downloads_panel(
+    s: &AppState,
+    pad_x: f32,
+    narrow: bool,
+    pal: &'static Colors,
+    overlays: &mut Vec<El>,
+) -> El {
+    let d = &s.downloads;
+    let mut inner = col().key("downloads-page").w_full().gap(14.0);
+
+    if !s.error.is_empty() {
+        inner = inner.child(error_banner("tray-error", &s.error, pal));
+    }
+
+    if !s.ready {
+        let msg = if !s.error.is_empty() {
+            "Downloads are unavailable until Couch Cue starts."
+        } else {
+            "Waiting for Couch Cue to start…"
+        };
+        inner = inner.child(
+            text(msg)
+                .key("downloads-waiting")
+                .role("status")
+                .font(t::BODY)
+                .color(pal.muted),
+        );
+    } else {
+        let dl_folder = s
+            .saved_options
+            .as_ref()
+            .map(|o| o.download_folder.trim().to_string())
+            .unwrap_or_default();
+        let mut header_actions = row().items_center().gap(8.0);
+        if !dl_folder.is_empty() {
+            let folder_clone = dl_folder.clone();
+            header_actions = header_actions.child(compact_button(
+                "downloads-open-folder",
+                "Open folder",
+                "Open download folder",
+                false,
+                false,
+                pal,
+                move |s, tx| s.open_local_folder(&folder_clone, tx),
+            ));
+        }
+        header_actions = header_actions.child(compact_button(
+            "downloads-refresh",
+            if d.loading { "Updating…" } else { "Refresh" },
+            "Refresh downloads",
+            d.loading,
+            false,
+            pal,
+            |s, _| s.refresh_downloads(false),
+        ));
+
+        inner = inner.child(
+            row()
+                .key("downloads-header")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .flex_wrap()
+                .child(
+                    text("Downloads")
+                        .key("downloads-title")
+                        .font(t::SETTINGS_H2)
+                        .color(pal.green),
+                )
+                .child(header_actions),
+        );
+
+        if !d.engine_ready {
+            let err_text = if d.engine_error.is_empty() {
+                "Downloads are unavailable. Restart Couch Cue and try again."
+            } else {
+                d.engine_error.as_str()
+            };
+            inner = inner.child(
+                col()
+                    .key("downloads-unavailable")
+                    .w_full()
+                    .padding(22.0)
+                    .gap(10.0)
+                    .items_center()
+                    .radius(10.0)
+                    .fill(pal.surface)
+                    .border(1.0, pal.border_card)
+                    .child(
+                        text("Downloads are unavailable.")
+                            .font(t::SETTINGS_H3)
+                            .color(pal.green),
+                    )
+                    .child(
+                        text(err_text)
+                            .role("alert")
+                            .font(t::BODY)
+                            .color(pal.error_text)
+                            .align(Align::Center)
+                            .wrap(),
+                    )
+                    .child(secondary_button(
+                        "downloads-retry-engine",
+                        "Try again",
+                        d.loading,
+                        pal,
+                        |s, _| s.refresh_downloads(false),
+                    )),
+            );
+        } else {
+            let (total, transferring, total_down, total_up) = d.summary();
+            inner = inner.child(downloads_summary_bar(
+                total,
+                transferring,
+                total_down,
+                total_up,
+                narrow,
+                pal,
+            ));
+
+            let filter_options: &[(&str, &str)] = &[
+                ("all", "All torrents"),
+                ("active", "Actively transferring"),
+                ("Downloading", "Downloading"),
+                ("Seeding", "Seeding"),
+                ("Paused", "Paused"),
+                ("Queued", "Queued"),
+                ("Error", "Error"),
+            ];
+            let updated_text = if !d.error.is_empty() {
+                "Updates unavailable. Displayed values may be out of date.".to_string()
+            } else if !d.updated_label.is_empty() {
+                format!("Updated {} · Auto-refreshes", d.updated_label)
+            } else {
+                "Connecting to downloads…".to_string()
+            };
+
+            let filter_control = row()
+                .items_center()
+                .gap(8.0)
+                .child(text("Show").font(t::LABEL).color(pal.green))
+                .child(
+                    el().w(188.0).child(select_dropdown(
+                        s,
+                        DropdownId::DownloadFilter,
+                        "downloads-filter",
+                        "Filter downloads",
+                        &d.filter,
+                        filter_options,
+                        false,
+                        pal,
+                        |s, val| s.set_downloads_filter(val),
+                        overlays,
+                    )),
+                );
+
+            let toolbar = if narrow {
+                col()
+                    .key("downloads-toolbar")
+                    .w_full()
+                    .gap(8.0)
+                    .child(filter_control)
+                    .child(
+                        text(updated_text)
+                            .key("downloads-updated")
+                            .role("status")
+                            .font(t::SMALL)
+                            .color(pal.muted)
+                            .wrap(),
+                    )
+            } else {
+                row()
+                    .key("downloads-toolbar")
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(12.0)
+                    .child(filter_control)
+                    .child(
+                        text(updated_text)
+                            .key("downloads-updated")
+                            .role("status")
+                            .font(t::SMALL)
+                            .color(pal.muted),
+                    )
+            };
+            inner = inner.child(toolbar);
+
+            if !d.error.is_empty() {
+                inner = inner.child(
+                    row()
+                        .key("downloads-error")
+                        .role("alert")
+                        .w_full()
+                        .padding(12.0)
+                        .gap(10.0)
+                        .items_center()
+                        .justify_between()
+                        .radius(8.0)
+                        .fill(pal.error_bg)
+                        .border(1.0, pal.error_border)
+                        .child(
+                            text(d.error.clone())
+                                .font(t::BODY)
+                                .color(pal.error_text)
+                                .wrap()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(text_link_button(
+                            "downloads-error-retry",
+                            "Try again",
+                            pal,
+                            |s, _| s.refresh_downloads(false),
+                        )),
+                );
+            }
+
+            if !d.action_error.is_empty() {
+                inner = inner.child(error_banner(
+                    "downloads-action-error",
+                    &d.action_error,
+                    pal,
+                ));
+            }
+
+            if !d.message.is_empty() {
+                inner = inner.child(
+                    text(d.message.clone())
+                        .key("downloads-message")
+                        .role("status")
+                        .font(t::BODY)
+                        .color(pal.green)
+                        .wrap(),
+                );
+            }
+
+            let visible = d.filtered_items();
+            let move_in_visible = d
+                .moving
+                .as_ref()
+                .is_some_and(|mv| visible.iter().any(|t| t.torrent_id == mv.torrent_id));
+            if d.moving.is_some() && !move_in_visible {
+                inner = inner.child(move_download_card(s, true, pal, overlays));
+            }
+
+            if !visible.is_empty() {
+                let mut list = col().key("downloads-list").w_full().gap(12.0);
+                for item in visible {
+                    list = list.child(torrent_card(s, item, narrow, pal, overlays));
+                }
+                inner = inner.child(list);
+            } else if d.loaded && d.error.is_empty() {
+                let is_filtered = !d.items.is_empty();
+                let mut empty = col()
+                    .key("downloads-empty")
+                    .w_full()
+                    .padding(26.0)
+                    .gap(10.0)
+                    .items_center()
+                    .radius(10.0)
+                    .fill(pal.surface)
+                    .border(1.0, pal.border_card)
+                    .child(
+                        text(if is_filtered {
+                            "No torrents match this filter."
+                        } else {
+                            "Your download queue is empty."
+                        })
+                        .font(t::SETTINGS_H3)
+                        .color(pal.green),
+                    )
+                    .child(
+                        text(if is_filtered {
+                            "Choose another filter to see more torrents."
+                        } else {
+                            "Start a download from Couch Cue on your phone or browser to see it here."
+                        })
+                        .font(t::BODY)
+                        .color(pal.muted)
+                        .align(Align::Center)
+                        .wrap(),
+                    );
+                if is_filtered {
+                    empty = empty.child(secondary_button(
+                        "downloads-clear-filter",
+                        "Show all torrents",
+                        false,
+                        pal,
+                        |s, _| s.set_downloads_filter("all"),
+                    ));
+                } else {
+                    empty = empty.child(primary_button(
+                        "downloads-open-pc-app",
+                        "Open Couch Cue on this PC   ↗",
+                        !s.ready || s.shutting_down,
+                        pal,
+                        |s, tx| s.open_pc_app(tx),
+                    ));
+                }
+                inner = inner.child(empty);
+            }
+        }
+    }
+
+    if !s.toast.is_empty() {
+        inner = inner.child(
+            text(s.toast.clone())
+                .key("tray-message")
+                .role("status")
+                .font(t::SMALL)
+                .color(pal.green),
+        );
+    }
+
+    col()
+        .key("main-downloads")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .px(pad_x)
+        .py(20.0)
+        .child(inner)
+}
+
+fn downloads_summary_bar(
+    total: usize,
+    transferring: usize,
+    total_down: u64,
+    total_up: u64,
+    narrow: bool,
+    pal: &'static Colors,
+) -> El {
+    let cell = |key: &'static str, label: &'static str, value: String| {
+        col()
+            .key(key)
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.0)
+            .child(text(label).font(t::SMALL).color(pal.muted))
+            .child(text(value).font(t::STAT_VALUE).color(pal.green))
+    };
+
+    let c1 = cell("stat-total", "Downloads", total.to_string());
+    let c2 = cell("stat-active", "Transferring", transferring.to_string());
+    let c3 = cell(
+        "stat-down",
+        "Download",
+        format!("↓ {}/s", api::format_bytes(total_down)),
+    );
+    let c4 = cell(
+        "stat-up",
+        "Upload",
+        format!("↑ {}/s", api::format_bytes(total_up)),
+    );
+
+    if narrow {
+        col()
+            .key("downloads-summary")
+            .w_full()
+            .padding(14.0)
+            .gap(12.0)
+            .radius(9.0)
+            .fill(pal.surface)
+            .border(1.0, pal.border_card)
+            .child(row().w_full().gap(12.0).child(c1).child(c2))
+            .child(row().w_full().gap(12.0).child(c3).child(c4))
+    } else {
+        row()
+            .key("downloads-summary")
+            .w_full()
+            .padding(16.0)
+            .gap(14.0)
+            .radius(9.0)
+            .fill(pal.surface)
+            .border(1.0, pal.border_card)
+            .child(c1)
+            .child(c2)
+            .child(c3)
+            .child(c4)
+    }
+}
+
+fn move_download_card(
+    s: &AppState,
+    show_title: bool,
+    pal: &'static Colors,
+    overlays: &mut Vec<El>,
+) -> El {
+    let Some(mv) = &s.downloads.moving else {
+        return el();
+    };
+    let locked = s.downloads.any_action_busy();
+    let has_movies = !mv.movies_folder.trim().is_empty();
+    let has_tv = !mv.tv_folder.trim().is_empty();
+
+    let move_options: &[(&str, &str)] = &[
+        ("moviesFolder", "Movies folder"),
+        ("tvFolder", "TV Show folder"),
+        ("custom", "Another folder…"),
+    ];
+
+    let mut card = col()
+        .key("move-download-panel")
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .radius(8.0)
+        .fill(pal.surface)
+        .border(1.5, pal.green)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(text("Move download").font(t::SETTINGS_H3).color(pal.green))
+                .child(text_link_button("move-close", "Cancel", pal, |s, _| {
+                    s.close_move_dialog();
+                })),
+        );
+    if show_title {
+        card = card.child(
+            text(mv.torrent_name.clone())
+                .key("move-torrent-name")
+                .font(t::BODY_STRONG)
+                .color(pal.green)
+                .wrap_anywhere(),
+        );
+    }
+    card = card.child(
+            text(if mv.is_finished {
+                "The downloaded files will move to this folder."
+            } else {
+                "The files will move to this folder when the download finishes."
+            })
+            .font(t::SMALL)
+            .color(pal.muted)
+            .wrap(),
+        );
+
+    if mv.loading_options {
+        return card.child(
+            text("Loading saved folders…")
+                .key("move-loading")
+                .role("status")
+                .font(t::SMALL)
+                .color(pal.muted),
+        );
+    }
+
+    card = card.child(field_group(
+        "move-field-destination",
+        "Destination on this PC",
+        select_dropdown(
+            s,
+            DropdownId::MoveDestination,
+            "move-destination",
+            "Destination on this PC",
+            &mv.folder_key,
+            move_options,
+            locked,
+            pal,
+            |s, val| {
+                if let Some(m) = s.downloads.moving.as_mut() {
+                    m.folder_key = val.to_string();
+                    m.error.clear();
+                }
+            },
+            overlays,
+        ),
+        None,
+        pal,
+    ));
+
+    if mv.folder_key == "custom" {
+        card = card.child(
+            row()
+                .key("move-custom-row")
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    styled_text_input(
+                        "move-custom-path",
+                        "Destination folder path",
+                        &mv.custom_path,
+                        "Choose or enter a folder on this PC",
+                        locked,
+                        pal,
+                        |s: &mut AppState| {
+                            &mut s
+                                .downloads
+                                .moving
+                                .as_mut()
+                                .expect("move dialog open")
+                                .custom_path
+                        },
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(secondary_button(
+                    "move-browse-pc",
+                    "Browse PC",
+                    locked,
+                    pal,
+                    |s, tx| s.browse_move_folder(tx),
+                )),
+        );
+    } else {
+        let preview = match mv.folder_key.as_str() {
+            "moviesFolder" if has_movies => mv.movies_folder.trim().to_string(),
+            "moviesFolder" => "Movies folder is not set in Settings yet.".to_string(),
+            "tvFolder" if has_tv => mv.tv_folder.trim().to_string(),
+            "tvFolder" => "TV Show folder is not set in Settings yet.".to_string(),
+            _ => String::new(),
+        };
+        card = card.child(
+            text(preview)
+                .key("move-folder-preview")
+                .font(t::SMALL)
+                .color(pal.muted)
+                .wrap_anywhere(),
+        );
+    }
+
+    if !mv.error.is_empty() {
+        card = card.child(
+            text(mv.error.clone())
+                .key("move-error")
+                .role("alert")
+                .font(t::SMALL)
+                .color(pal.error_text)
+                .wrap(),
+        );
+    }
+
+    let can_submit = s.downloads.move_enabled
+        && match mv.folder_key.as_str() {
+            "moviesFolder" => has_movies,
+            "tvFolder" => has_tv,
+            _ => !mv.custom_path.text.trim().is_empty(),
+        };
+    let submit_label = if mv.busy {
+        "Requesting…"
+    } else if mv.is_finished {
+        "Move download"
+    } else {
+        "Move when finished"
+    };
+
+    card.child(
+        row()
+            .key("move-actions")
+            .gap(8.0)
+            .items_center()
+            .child(primary_button(
+                "move-submit",
+                submit_label,
+                locked || !can_submit,
+                pal,
+                |s, _| s.submit_move_download(),
+            ))
+            .child(secondary_button(
+                "move-cancel",
+                "Cancel",
+                mv.busy,
+                pal,
+                |s, _| s.close_move_dialog(),
+            )),
+    )
+}
+
+fn torrent_card(
+    s: &AppState,
+    t: &TorrentItem,
+    narrow: bool,
+    pal: &'static Colors,
+    overlays: &mut Vec<El>,
+) -> El {
+    let tid = t.torrent_id.clone();
+    let d = &s.downloads;
+    let progress = t.progress.clamp(0.0, 100.0);
+    let frac = (progress / 100.0) as f32;
+
+    let display_name = if t.name.is_empty() {
+        "Waiting for metadata…".to_string()
+    } else {
+        t.name.clone()
+    };
+    let a11y_name = display_name.clone();
+    let state_label = if t.state.is_empty() {
+        "Unknown"
+    } else {
+        t.state.as_str()
+    };
+
+    let is_error = state_label == "Error" || state_label == "Deleting";
+    let is_paused = state_label == "Paused" || state_label == "Queued";
+    let (badge_bg, badge_fg) = if is_error {
+        (pal.error_bg, pal.error_text)
+    } else if is_paused {
+        (pal.badge_muted_bg, pal.badge_muted_text)
+    } else {
+        (pal.badge_bg, pal.badge_text)
+    };
+
+    let title_row = row()
+        .w_full()
+        .items_start()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            text(display_name)
+                .font(t::CARD_TITLE)
+                .color(pal.green)
+                .wrap_anywhere()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            el().px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(badge_bg)
+                .child(text(state_label).font(t::BADGE).color(badge_fg)),
+        );
+
+    let progress_labels = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            text(format!(
+                "{} of {}",
+                api::format_bytes(t.total_done),
+                api::format_bytes(t.total_wanted)
+            ))
+            .font(t::SMALL)
+            .color(pal.muted),
+        )
+        .child(
+            text(format!("{progress:.1}%"))
+                .font(t::LABEL)
+                .color(pal.green),
+        );
+
+    let bar_color = if is_error {
+        pal.error_text
+    } else {
+        pal.progress_fill
+    };
+    let mut progress_track = el()
+        .w_full()
+        .h(6.0)
+        .radius(3.0)
+        .fill(pal.progress_track);
+    if frac > 0.0 {
+        progress_track = progress_track.child(
+            el().h_full()
+                .w_frac(frac)
+                .radius(3.0)
+                .fill(bar_color),
+        );
+    }
+
+    let metric = |label: &'static str, value: String| {
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text(label).font(t::SMALL).color(pal.muted))
+            .child(text(value).font(t::BODY_STRONG).color(pal.green))
+    };
+
+    let m_down = metric(
+        "Download",
+        format!("↓ {}/s", api::format_bytes(t.download_payload_rate)),
+    );
+    let m_up = metric(
+        "Upload",
+        format!("↑ {}/s", api::format_bytes(t.upload_payload_rate)),
+    );
+    let m_eta = metric(
+        "Time left",
+        if t.state == "Downloading" {
+            api::format_eta(t.eta)
+        } else {
+            "—".to_string()
+        },
+    );
+    let m_peers = metric(
+        "Seeds / Peers",
+        format!("{} / {}", t.num_seeds, t.num_peers),
+    );
+    let m_ratio = metric(
+        "Ratio",
+        if t.ratio.is_finite() {
+            format!("{:.2}", t.ratio)
+        } else {
+            "—".to_string()
+        },
+    );
+
+    let metrics_el = if narrow {
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(row().w_full().gap(10.0).child(m_down).child(m_up).child(m_eta))
+            .child(row().w_full().gap(10.0).child(m_peers).child(m_ratio))
+    } else {
+        row()
+            .w_full()
+            .gap(10.0)
+            .child(m_down)
+            .child(m_up)
+            .child(m_eta)
+            .child(m_peers)
+            .child(m_ratio)
+    };
+
+    let mut card = col()
+        .key(format!("torrent-card-{}", t.torrent_id))
+        .w_full()
+        .padding(16.0)
+        .gap(10.0)
+        .radius(10.0)
+        .fill(pal.card)
+        .border(1.0, pal.border_card)
+        .child(title_row.key("title"))
+        .child(
+            col()
+                .key("progress")
+                .w_full()
+                .gap(5.0)
+                .child(progress_labels)
+                .child(progress_track),
+        )
+        .child(metrics_el.key("metrics"));
+
+    if !t.error.is_empty() {
+        card = card.child(
+            text(t.error.clone())
+                .key("error")
+                .role("alert")
+                .font(t::SMALL)
+                .color(pal.error_text)
+                .wrap(),
+        );
+    }
+
+    if let Some(reason_text) = api::format_pause_reason(&t.pause_reason) {
+        card = card.child(
+            text(reason_text)
+                .key("pause-reason")
+                .font(t::SMALL)
+                .color(pal.muted)
+                .wrap(),
+        );
+    }
+
+    let location_line = if t.moving {
+        let dest = if t.moving_to.is_empty() {
+            "selected folder"
+        } else {
+            t.moving_to.as_str()
+        };
+        format!("Moving to {dest}…")
+    } else {
+        let mut line = t.download_location.clone();
+        if t.move_completed && !t.is_finished && !t.move_completed_path.is_empty() {
+            if !line.is_empty() {
+                line.push_str(" · ");
+            }
+            line.push_str(&format!("Moves when finished to {}", t.move_completed_path));
+        }
+        line
+    };
+    if !location_line.is_empty() {
+        card = card.child(
+            text(location_line)
+                .key("location")
+                .font(t::SMALL)
+                .color(pal.muted)
+                .wrap_anywhere(),
+        );
+    }
+
+    let any_busy = d.any_action_busy();
+    let this_busy = d.busy_torrent_id.as_deref() == Some(t.torrent_id.as_str());
+    let has_recovery = t.recovery_paths.len() == 2;
+
+    if has_recovery {
+        let mut rec = col()
+            .key(format!("torrent-recovery-{}", t.torrent_id))
+            .w_full()
+            .padding(12.0)
+            .gap(8.0)
+            .radius(8.0)
+            .fill(pal.surface)
+            .border(1.0, pal.border_card)
+            .child(
+                text("Reconcile the files in both folders first, then choose the folder to use. Both folders will be kept and the chosen files rechecked.")
+                    .font(t::SMALL)
+                    .color(pal.green)
+                    .wrap(),
+            );
+        if t.recovery_metadata_fetching {
+            rec = rec.child(
+                text("Fetching torrent metadata. Choose the folder again when it is ready.")
+                    .role("status")
+                    .font(t::SMALL)
+                    .color(pal.muted)
+                    .wrap(),
+            );
+        }
+        if !t.recovery_metadata_error.is_empty() {
+            rec = rec.child(
+                text(t.recovery_metadata_error.clone())
+                    .role("alert")
+                    .font(t::SMALL)
+                    .color(pal.error_text)
+                    .wrap(),
+            );
+        }
+        for (idx, path) in t.recovery_paths.iter().enumerate() {
+            let choice = if idx == 0 { "source" } else { "destination" };
+            let tid_c = tid.clone();
+            let path_c = path.clone();
+            rec = rec.child(
+                row()
+                    .key(format!("recovery-row-{choice}"))
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(
+                        text(path.clone())
+                            .font(t::SMALL)
+                            .color(pal.muted)
+                            .wrap_anywhere()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(compact_button(
+                        format!("torrent-recover-{}-{}", t.torrent_id, choice),
+                        "Use this folder",
+                        format!("Use {choice} folder {path} for {a11y_name}"),
+                        any_busy || t.deletion_pending || t.recovery_metadata_fetching,
+                        false,
+                        pal,
+                        move |s, _| s.request_recover_storage(tid_c.clone(), choice, path_c.clone()),
+                    )),
+            );
+        }
+        card = card.child(rec);
+    }
+
+    if d.moving.as_ref().is_some_and(|mv| mv.torrent_id == t.torrent_id) {
+        card = card.child(move_download_card(s, false, pal, overlays));
+    }
+
+    if let Some(confirm) = &d.confirm {
+        match confirm {
+            ConfirmDownloadAction::DeleteData { torrent_id, name }
+                if torrent_id == &t.torrent_id =>
+            {
+                card = card.child(
+                    col()
+                        .key("confirm-delete-banner")
+                        .role("alert")
+                        .w_full()
+                        .padding(12.0)
+                        .gap(8.0)
+                        .radius(8.0)
+                        .fill(pal.error_bg)
+                        .border(1.0, pal.error_border)
+                        .child(
+                            text(format!(
+                                "Permanently delete downloaded files for {name} and remove the torrent? This cannot be undone."
+                            ))
+                            .font(t::SMALL)
+                            .color(pal.error_text)
+                            .wrap(),
+                        )
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .child(compact_button(
+                                    "confirm-delete-proceed",
+                                    "Delete files",
+                                    format!("Confirm delete files for {name}"),
+                                    any_busy,
+                                    true,
+                                    pal,
+                                    |s, _| s.confirm_pending_action(),
+                                ))
+                                .child(compact_button(
+                                    "confirm-delete-cancel",
+                                    "Cancel",
+                                    format!("Cancel deleting {name}"),
+                                    any_busy,
+                                    false,
+                                    pal,
+                                    |s, _| s.cancel_confirm_action(),
+                                )),
+                        ),
+                );
+            }
+            ConfirmDownloadAction::RecoverStorage {
+                torrent_id,
+                name,
+                path,
+                ..
+            } if torrent_id == &t.torrent_id => {
+                card = card.child(
+                    col()
+                        .key("confirm-recover-banner")
+                        .role("alert")
+                        .w_full()
+                        .padding(12.0)
+                        .gap(8.0)
+                        .radius(8.0)
+                        .fill(pal.surface)
+                        .border(1.0, pal.border_input)
+                        .child(
+                            text(format!(
+                                "Have you reconciled files for {name} in both folders? Use {path} and recheck its files? Both folders will be kept."
+                            ))
+                            .font(t::SMALL)
+                            .color(pal.green)
+                            .wrap(),
+                        )
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .child(compact_button(
+                                    "confirm-recover-proceed",
+                                    "Use this folder",
+                                    format!("Confirm using folder {path} for {name}"),
+                                    any_busy,
+                                    false,
+                                    pal,
+                                    |s, _| s.confirm_pending_action(),
+                                ))
+                                .child(compact_button(
+                                    "confirm-recover-cancel",
+                                    "Cancel",
+                                    format!("Cancel folder recovery for {name}"),
+                                    any_busy,
+                                    false,
+                                    pal,
+                                    |s, _| s.cancel_confirm_action(),
+                                )),
+                        ),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mut actions = row().key("actions").w_full().gap(8.0).flex_wrap();
+    if let Some(action) = &t.action {
+        let label = if this_busy && matches!(d.busy_action, Some("pause" | "resume")) {
+            "Updating…"
+        } else if action == "retry" {
+            "Retry"
+        } else if action == "resume" || t.state == "Paused" {
+            "Resume"
+        } else {
+            "Pause"
+        };
+        let tid_c = tid.clone();
+        actions = actions.child(compact_button(
+            format!("torrent-toggle-{}", t.torrent_id),
+            label,
+            format!("{label} {a11y_name}"),
+            t.moving || t.deletion_pending || has_recovery || any_busy,
+            false,
+            pal,
+            move |s, _| s.pause_or_resume_download(tid_c.clone()),
+        ));
+    }
+
+    if !t.download_location.is_empty() {
+        let loc_c = t.download_location.clone();
+        actions = actions.child(compact_button(
+            format!("torrent-open-{}", t.torrent_id),
+            "Open folder",
+            format!("Open folder for {a11y_name}"),
+            t.deletion_pending,
+            false,
+            pal,
+            move |s, tx| s.open_local_folder(&loc_c, tx),
+        ));
+    }
+
+    if d.move_enabled {
+        let tid_c = tid.clone();
+        actions = actions.child(compact_button(
+            format!("torrent-move-{}", t.torrent_id),
+            if t.moving { "Moving…" } else { "Move" },
+            format!("Move {a11y_name}"),
+            t.moving || t.deletion_pending || has_recovery || any_busy,
+            false,
+            pal,
+            move |s, _| s.open_move_dialog(tid_c.clone()),
+        ));
+    }
+
+    {
+        let tid_c = tid.clone();
+        actions = actions.child(compact_button(
+            format!("torrent-remove-{}", t.torrent_id),
+            if this_busy && d.busy_action == Some("remove") {
+                "Removing…"
+            } else {
+                "Remove (keep files)"
+            },
+            format!("Remove {a11y_name} and keep files"),
+            t.moving || t.deletion_pending || any_busy,
+            false,
+            pal,
+            move |s, _| s.request_remove_download(tid_c.clone(), false),
+        ));
+    }
+
+    {
+        let tid_c = tid;
+        actions = actions.child(compact_button(
+            format!("torrent-delete-{}", t.torrent_id),
+            "Remove & delete data",
+            format!("Remove {a11y_name} and delete data"),
+            t.moving || t.deletion_pending || any_busy,
+            true,
+            pal,
+            move |s, _| s.request_remove_download(tid_c.clone(), true),
+        ));
+    }
+
+    card.child(actions)
 }
 
 fn settings_panel(
@@ -1666,6 +2746,53 @@ fn secondary_button(
         .child(text(label).font(t::BUTTON).color(pal.green).a11y_hidden());
     if !disabled {
         btn = btn.hover(pal.secondary_hover).on_press(on_press);
+    }
+    btn
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_button(
+    key: impl Into<String>,
+    label: &'static str,
+    a11y_label: impl Into<String>,
+    disabled: bool,
+    danger: bool,
+    pal: &'static Colors,
+    on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
+) -> El {
+    let fg = if danger { pal.error_text } else { pal.green };
+    let border = if danger {
+        pal.error_border
+    } else {
+        pal.border_input
+    };
+    let hover = if danger {
+        pal.danger_hover
+    } else {
+        pal.secondary_hover
+    };
+    let mut btn = row()
+        .key(key.into())
+        .role("button")
+        .label(a11y_label.into())
+        .h(32.0)
+        .px(11.0)
+        .center()
+        .radius(6.0)
+        .fill(Color::TRANSPARENT)
+        .border(1.0, border)
+        .disabled(disabled)
+        .opacity(if disabled { 0.5 } else { 1.0 })
+        .focusable(!disabled)
+        .cursor(if disabled {
+            Cursor::Default
+        } else {
+            Cursor::Pointer
+        })
+        .focus_ring(2.0, 2.0, pal.focus_ring)
+        .child(text(label).font(t::BUTTON_COMPACT).color(fg).a11y_hidden());
+    if !disabled {
+        btn = btn.hover(hover).on_press(on_press);
     }
     btn
 }
