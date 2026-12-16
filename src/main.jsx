@@ -15,6 +15,8 @@ const paths = {
   film: 'M3 3h18v18H3zM7 3v18M17 3v18M3 8h4m-4 8h4M17 8h4m-4 8h4',
   tv: 'M3 7h18v14H3zM8 2l4 5 4-5',
   download: 'M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5',
+  folder: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  more: 'M5 12h.01M12 12h.01M19 12h.01',
   github: 'M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22',
   sun: 'M12 3v2m0 14v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M3 12h2m14 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0',
   moon: 'M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z',
@@ -164,19 +166,168 @@ const remaining = seconds => {
   return minutes < 60 ? `${minutes} min` : minutes < 1440 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${Math.floor(minutes / 1440)}d ${Math.floor(minutes % 1440 / 60)}h`;
 };
 
-const TorrentCard = React.memo(function TorrentCard({ t, canManageFolders, removingId, actionId, onPauseResume, onMove, onRemove, onRecover }) {
+const RELEASE_TAG_RE = /^(?:2160p|1080p|1080i|720p|576p|480p|4k|uhd|bluray|blu-ray|bdrip|brrip|web-dl|webdl|webrip|web|hdtv|dvdrip|remux|hdr10\+?|hdr|dv|dovi|sdr|x264|x265|h264|h265|hevc|avc|av1|xvid|aac\d*(?:\.\d)?|ac3|eac3|ddp\d*(?:\.\d)?|dd\d*(?:\.\d)?|dts(?:-hd)?|truehd|atmos|flac|mp3|10bit|8bit|proper|repack|internal|extended|unrated|directors|theatrical|imax|complete|nf|amzn|atvp|dsnp|hmax|pcok|hulu|yify|yts|rarbg|eztv|ettv|tgx|qxr|sparks|ntb|flux|rovers)$/i;
+
+function parseReleaseName(rawName, kind) {
+  const raw = String(rawName || '').trim();
+  const explicitKind = kind === 'movie' || kind === 'tv' ? kind : '';
+  if (!raw) {
+    return { title: 'Waiting for metadata…', raw: '', hasRawRelease: false, mediaKind: explicitKind || 'media', quality: '' };
+  }
+  let quality = '';
+  if (/(?:^|[\s._\-\[(])(2160p|4k|uhd)(?:$|[\s._\-\])])/i.test(raw)) quality = '4K';
+  else if (/(?:^|[\s._\-\[(])1080[pi](?:$|[\s._\-\])])/i.test(raw)) quality = '1080p';
+  else if (/(?:^|[\s._\-\[(])720p(?:$|[\s._\-\])])/i.test(raw)) quality = '720p';
+  else if (/(?:^|[\s._\-\[(])(480p|576p)(?:$|[\s._\-\])])/i.test(raw)) quality = 'SD';
+
+  const hasDelimiters = /[._]/.test(raw);
+  const tokens = raw.split(/[\s._]+/).filter(Boolean);
+  const cleanTok = tok => tok.replace(/^[\[(]+|[\])]+$/g, '');
+  const isYear = tok => /^(?:19\d{2}|20\d{2})$/.test(tok);
+  const isTagAt = idx => {
+    if (idx >= tokens.length) return false;
+    const t = cleanTok(tokens[idx]);
+    if (RELEASE_TAG_RE.test(t)) return true;
+    if (/^h$/i.test(t) && idx + 1 < tokens.length && /^(?:264|265)$/.test(cleanTok(tokens[idx + 1]))) return true;
+    return false;
+  };
+  const seasonAt = idx => {
+    if (idx >= tokens.length) return null;
+    const t = cleanTok(tokens[idx]);
+    const se = t.match(/^s(\d{1,2})e(\d{1,2})(?:-?e(\d{1,2}))?$/i);
+    if (se) return t.toUpperCase();
+    const s = t.match(/^s(\d{1,2})$/i);
+    if (s) return `Season ${Number(s[1])}`;
+    if (/^season$/i.test(t) && idx + 1 < tokens.length && /^\d{1,2}$/.test(cleanTok(tokens[idx + 1]))) {
+      return `Season ${Number(cleanTok(tokens[idx + 1]))}`;
+    }
+    return null;
+  };
+
+  let cut = tokens.length;
+  let seasonLabel = '';
+  let year = '';
+  for (let i = 0; i < tokens.length; i++) {
+    const s = seasonAt(i);
+    if (s) {
+      seasonLabel = s;
+      cut = i;
+      break;
+    }
+    if (i > 0 && isTagAt(i)) {
+      cut = i;
+      break;
+    }
+    const t = cleanTok(tokens[i]);
+    if (i > 0 && isYear(t)) {
+      const nextIsSignal = i === tokens.length - 1 ? hasDelimiters : (isTagAt(i + 1) || Boolean(seasonAt(i + 1)) || /^[\[(]/.test(tokens[i]));
+      if (nextIsSignal) {
+        year = t;
+        cut = i;
+        break;
+      }
+    }
+  }
+
+  let prefix = tokens.slice(0, cut).join(' ').replace(/[\s\-–:(\[]+$/, '').trim();
+  let title = raw;
+  if (seasonLabel) title = prefix ? `${prefix} — ${seasonLabel}` : seasonLabel;
+  else if (year) title = prefix ? `${prefix} (${year})` : year;
+  else if (cut < tokens.length && prefix) title = prefix;
+  else if (hasDelimiters) title = tokens.join(' ').trim() || raw;
+
+  const mediaKind = explicitKind || (seasonLabel ? 'tv' : (year || quality) ? 'movie' : 'media');
+  return { title, raw, hasRawRelease: title !== raw, mediaKind, quality };
+}
+
+function transferDestination(t) {
+  if (t.moving) {
+    return { primary: `Moving to ${t.moving_to || 'selected folder'}…`, staging: '' };
+  }
+  const hasMoveTarget = Boolean(t.move_completed && t.move_completed_path);
+  if (!t.is_finished && hasMoveTarget) {
+    const staging = t.download_location && t.download_location !== t.move_completed_path ? t.download_location : '';
+    return { primary: `Transfers to ${t.move_completed_path}`, staging };
+  }
+  if (!t.is_finished && t.download_location) {
+    return { primary: `Transfers to ${t.download_location}`, staging: '' };
+  }
+  if (t.is_finished && t.download_location) {
+    return { primary: `Saved in ${t.download_location}`, staging: '' };
+  }
+  if (t.download_location) {
+    return { primary: `Transfers to ${t.download_location}`, staging: '' };
+  }
+  return { primary: '', staging: '' };
+}
+
+const TorrentCard = React.memo(function TorrentCard({ t, showAdvanced, menuOpen, onToggleMenu, canManageFolders, removingId, actionId, onPauseResume, onMove, onRemove, onRecover }) {
   const progress = Math.min(100, Math.max(0, Number(t.progress) || 0));
-  const stateClass = t.state === 'Error' || t.state === 'Deleting' ? 'torrent-state-error' : (t.state === 'Paused' || t.state === 'Queued') ? 'torrent-state-muted' : '';
-  return <article className="torrent-card">
-    <div className="torrent-title"><h2>{t.name || 'Waiting for metadata…'}</h2><span className={`torrent-state ${stateClass}`}>{t.state || 'Unknown'}</span></div>
-    <div className="torrent-progress-label"><span>{bytes(t.total_done)} of {bytes(t.total_wanted)}</span><strong>{progress.toFixed(1)}%</strong></div>
-    <progress max="100" value={progress} aria-label={`${t.name || 'Torrent'} progress`}/>
-    <dl><div><dt>Download</dt><dd>↓ {bytes(t.download_payload_rate)}/s</dd></div><div><dt>Upload</dt><dd>↑ {bytes(t.upload_payload_rate)}/s</dd></div><div><dt>Time left</dt><dd>{t.state === 'Downloading' ? remaining(t.eta) : '—'}</dd></div><div><dt>Seeds / Peers</dt><dd>{t.num_seeds ?? '—'} / {t.num_peers ?? '—'}</dd></div><div><dt>Share ratio</dt><dd>{Number.isFinite(Number(t.ratio)) ? Number(t.ratio).toFixed(2) : '—'}</dd></div></dl>
-    {t.error && <p className="error-text" role="alert">{t.error}</p>}
-    {t.pause_reason && <p className="torrent-pause-reason">{{ manual: 'Paused by you.', ratio: 'Target share ratio reached.', ratio_reached: 'Target share ratio reached.', seeding_stopped: 'Sharing stopped by your preference.' }[t.pause_reason] || String(t.pause_reason).replaceAll('_', ' ')}{String(t.pause_reason).toLowerCase().includes('ratio') && ' · Resume to continue sharing beyond the target ratio.'}</p>}
-    <p className="folder-current">{t.moving ? `Moving to ${t.moving_to || 'selected folder'}…` : t.download_location || ''}{!t.moving && t.move_completed && !t.is_finished && <> · Moves when finished to {t.move_completed_path}</>}</p>
-    {t.recovery_paths?.length === 2 && canManageFolders && <div><p>Reconcile the files in both folders first, then choose the folder to use. Both folders will be kept and the chosen files rechecked.</p>{t.recovery_metadata_fetching && <p role="status">Fetching torrent metadata. Choose the folder again when it is ready.</p>}{t.recovery_metadata_error && <p className="error-text" role="alert">{t.recovery_metadata_error}</p>}{t.recovery_paths.map((path, i) => <p key={i}>{path} <button className="secondary" disabled={actionId !== null || t.deletion_pending || t.recovery_metadata_fetching} onClick={() => onRecover(t, i === 0 ? 'source' : 'destination')}>Use this folder</button></p>)}</div>}
-    <div className="torrent-actions">{t.action !== null && <button className="secondary" disabled={Boolean(t.moving || t.deletion_pending || t.recovery_paths?.length) || removingId !== null || actionId !== null} onClick={() => onPauseResume(t)}>{actionId === t.torrent_id ? 'Updating…' : t.action === 'retry' ? 'Retry' : (t.action === 'resume' || (!t.action && t.state === 'Paused')) ? 'Resume' : 'Pause'}</button>}{canManageFolders && <button className="secondary" disabled={Boolean(t.moving || t.deletion_pending || t.recovery_paths?.length) || removingId !== null || actionId !== null} onClick={() => onMove(t)}>{t.moving ? 'Moving…' : 'Move download'}</button>}<button className="secondary" disabled={Boolean(t.moving || t.deletion_pending) || removingId !== null || actionId !== null} onClick={() => onRemove(t)}>{removingId === t.torrent_id ? 'Removing…' : 'Remove torrent (keep files)'}</button><button className="secondary danger" disabled={Boolean(t.moving || t.deletion_pending) || removingId !== null || actionId !== null} onClick={() => onRemove(t, true)}>Remove torrent and data</button></div>
+  const parsed = useMemo(() => parseReleaseName(t.name, t.kind), [t.name, t.kind]);
+  const dest = useMemo(() => transferDestination(t), [t.moving, t.moving_to, t.is_finished, t.move_completed, t.move_completed_path, t.download_location]);
+  const isError = t.state === 'Error' || t.state === 'Deleting';
+  const isPaused = t.state === 'Paused' || t.state === 'Queued';
+  const isDownloading = t.state === 'Downloading';
+  const isSeeding = t.state === 'Seeding';
+  const stateClass = isError ? 'torrent-state-error' : isPaused ? 'torrent-state-muted' : '';
+  const sleeveClass = isError ? 'torrent-sleeve-error' : parsed.mediaKind === 'tv' ? 'torrent-sleeve-tv' : 'torrent-sleeve-movie';
+  const sleeveKindLabel = parsed.mediaKind === 'tv' ? 'TV' : parsed.mediaKind === 'movie' ? 'FILM' : 'MEDIA';
+  const sleeveIcon = parsed.mediaKind === 'tv' ? 'tv' : parsed.mediaKind === 'movie' ? 'film' : 'download';
+  const ratioNum = Number(t.ratio);
+  const hasRatio = Number.isFinite(ratioNum);
+  const downRate = Number(t.download_payload_rate) || 0;
+  const upRate = Number(t.upload_payload_rate) || 0;
+  const hasPeers = t.num_seeds != null || t.num_peers != null;
+  const isRemoving = removingId === t.torrent_id;
+  const removeDisabled = Boolean(t.moving || t.deletion_pending) || removingId !== null || actionId !== null;
+  const controlsDisabled = Boolean(t.moving || t.deletion_pending || t.recovery_paths?.length) || removingId !== null || actionId !== null;
+
+  return <article className={`torrent-card ${isError ? 'is-error' : isPaused ? 'is-paused' : ''}`}>
+    <div className={`torrent-sleeve ${sleeveClass}`} aria-hidden="true">
+      <span className="torrent-sleeve-kind">{sleeveKindLabel}</span>
+      <Icon name={sleeveIcon} size={20}/>
+      {parsed.quality ? <span className="torrent-sleeve-res">{parsed.quality}</span> : <span className="torrent-sleeve-spacer"/>}
+    </div>
+    <div className="torrent-body">
+      <div className="torrent-title">
+        <div className="torrent-title-text">
+          <h2>{parsed.title}</h2>
+          {dest.primary && <p className="torrent-destination"><Icon name="folder" size={13}/><span>{dest.primary}</span></p>}
+          {showAdvanced && parsed.raw && (parsed.hasRawRelease || dest.staging) && <div className="torrent-advanced-meta">
+            {parsed.hasRawRelease && <p className="torrent-raw-name">{parsed.raw}</p>}
+            {dest.staging && <p className="torrent-staging">Downloading in {dest.staging}</p>}
+          </div>}
+        </div>
+        <span className={`torrent-state ${stateClass}`}><span className="torrent-state-dot" aria-hidden="true"/>{t.state || 'Unknown'}</span>
+      </div>
+      <div className="torrent-progress-row">
+        <progress max="100" value={progress} aria-label={`${parsed.title} progress`}/>
+        <span className="torrent-progress-label"><span>{bytes(t.total_done)} of {bytes(t.total_wanted)}</span><strong>{progress.toFixed(1)}%</strong></span>
+      </div>
+      {t.error && <p className="error-text torrent-alert" role="alert">{t.error}</p>}
+      {t.pause_reason && <p className="torrent-pause-reason">{{ manual: 'Paused by you.', ratio: 'Target share ratio reached.', ratio_reached: 'Target share ratio reached.', seeding_stopped: 'Sharing stopped by your preference.' }[t.pause_reason] || String(t.pause_reason).replaceAll('_', ' ')}{String(t.pause_reason).toLowerCase().includes('ratio') && ' · Resume to continue sharing beyond the target ratio.'}</p>}
+      {t.recovery_paths?.length === 2 && canManageFolders && <div className="torrent-recovery"><p>Reconcile the files in both folders first, then choose the folder to use. Both folders will be kept and the chosen files rechecked.</p>{t.recovery_metadata_fetching && <p role="status">Fetching torrent metadata. Choose the folder again when it is ready.</p>}{t.recovery_metadata_error && <p className="error-text" role="alert">{t.recovery_metadata_error}</p>}{t.recovery_paths.map((path, i) => <p key={i}>{path} <button className="secondary" disabled={actionId !== null || t.deletion_pending || t.recovery_metadata_fetching} onClick={() => onRecover(t, i === 0 ? 'source' : 'destination')}>Use this folder</button></p>)}</div>}
+      <div className="torrent-bottom">
+        <div className="torrent-stats">
+          {(isDownloading || downRate > 0 || showAdvanced) && <span><strong>↓ {bytes(downRate)}/s</strong></span>}
+          {(isDownloading || isSeeding || upRate > 0 || showAdvanced) && <span>{isSeeding ? <strong>↑ {bytes(upRate)}/s</strong> : <>↑ {bytes(upRate)}/s</>}</span>}
+          {isDownloading && <span><strong>{remaining(t.eta)}</strong>{t.eta > 0 ? ' left' : ''}</span>}
+          {hasPeers && (isDownloading || isSeeding || showAdvanced) && <span>{showAdvanced ? `${t.num_seeds ?? '—'} seeds / ${t.num_peers ?? '—'} peers` : `${t.num_seeds ?? 0} seeds`}</span>}
+          {hasRatio && (isSeeding || isPaused || t.is_finished || ratioNum > 0 || showAdvanced) && <span>Ratio <strong>{ratioNum.toFixed(2)}</strong></span>}
+        </div>
+        <div className="torrent-actions">
+          {t.action !== null && <button className="secondary" disabled={controlsDisabled} onClick={() => onPauseResume(t)}>{actionId === t.torrent_id ? 'Updating…' : t.action === 'retry' ? 'Retry' : (t.action === 'resume' || (!t.action && t.state === 'Paused')) ? 'Resume' : 'Pause'}</button>}
+          {canManageFolders && <button className="secondary" aria-label={t.moving ? 'Moving…' : 'Move download'} disabled={controlsDisabled} onClick={() => onMove(t)}>{t.moving ? 'Moving…' : 'Move'}</button>}
+          <div className={`torrent-menu-wrap ${menuOpen || isRemoving ? 'open' : ''}`}>
+            <button type="button" className="secondary torrent-menu-trigger" aria-label={`More actions for ${parsed.title}`} aria-haspopup="menu" aria-expanded={menuOpen || isRemoving} disabled={removeDisabled && !isRemoving} onClick={e => { e.stopPropagation(); onToggleMenu(t.torrent_id); }}><Icon name="more" size={16}/></button>
+            {(menuOpen || isRemoving) && <div className="torrent-menu" role="menu">
+              <button type="button" disabled={removeDisabled} onClick={() => onRemove(t)}>{isRemoving ? 'Removing…' : 'Remove torrent (keep files)'}</button>
+              <button type="button" className="danger" disabled={removeDisabled} onClick={() => onRemove(t, true)}>Remove torrent and data</button>
+            </div>}
+          </div>
+        </div>
+      </div>
+    </div>
   </article>;
 });
 
@@ -194,6 +345,27 @@ function DownloadsPage({ api, code, configured, engineError, canManageFolders })
   const [updated, setUpdated] = useState(null);
   const [refresh, setRefresh] = useState(0);
   const [filter, setFilter] = useState('all');
+  const [openMenuId, setOpenMenuId] = useState(null);
+  const [showAdvanced, setShowAdvanced] = useState(() => {
+    try { return localStorage.getItem('couch-downloads-advanced') === '1'; } catch { return false; }
+  });
+  const toggleAdvanced = useCallback(checked => {
+    setShowAdvanced(checked);
+    try { localStorage.setItem('couch-downloads-advanced', checked ? '1' : '0'); } catch {}
+  }, []);
+  const toggleMenu = useCallback(id => {
+    setOpenMenuId(cur => cur === id ? null : id);
+  }, []);
+  useEffect(() => {
+    if (!openMenuId) return;
+    const onDocClick = e => {
+      if (!e.target.closest?.('.torrent-menu-wrap')) setOpenMenuId(null);
+    };
+    const onKey = e => { if (e.key === 'Escape') setOpenMenuId(null); };
+    document.addEventListener('click', onDocClick);
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('click', onDocClick); document.removeEventListener('keydown', onKey); };
+  }, [openMenuId]);
   useEffect(() => {
     if (!configured) { setLoading(false); return; }
     const controller = new AbortController();
@@ -239,6 +411,7 @@ function DownloadsPage({ api, code, configured, engineError, canManageFolders })
     try {
       const result = await api('/downloads/remove', { method: 'POST', body: JSON.stringify({ torrentId: torrent.torrent_id, ...(deleteFiles ? { deleteFiles: true } : {}) }) });
       setItems(current => current.filter(t => t.torrent_id !== torrent.torrent_id));
+      setOpenMenuId(cur => cur === torrent.torrent_id ? null : cur);
       setMoveMessage(result.message);
     } catch (err) { setRemoveError(err.message); }
     finally { removalBusy.current = false; setRemovingId(null); setRefresh(r => r + 1); }
@@ -283,11 +456,11 @@ function DownloadsPage({ api, code, configured, engineError, canManageFolders })
   return <section className="torrents-page">
     {!configured ? <div className="empty"><Icon name="download" size={32}/><h3>Downloads are unavailable.</h3><p role="alert">{engineError}</p></div> : <>
       <div className="torrent-summary"><div><span>Downloads</span><strong>{items.length}</strong></div><div><span>Transferring</span><strong>{transferring}</strong></div><div><span>Download speed</span><strong>{bytes(totalDown)}/s</strong></div><div><span>Upload speed</span><strong>{bytes(totalUp)}/s</strong></div></div>
-      <div className="torrent-toolbar"><label className="sort">Show <select aria-label="Filter torrents" value={filter} onChange={e => setFilter(e.target.value)}>{[['all','All torrents'],['active','Actively transferring'],['Downloading','Downloading'],['Seeding','Seeding'],['Paused','Paused'],['Queued','Queued'],['Error','Error']].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label><button className="secondary" disabled={loading} onClick={() => setRefresh(r => r + 1)}>{loading ? 'Updating…' : 'Refresh'}<Icon name="arrow" size={16}/></button></div>
+      <div className="torrent-toolbar"><div className="torrent-toolbar-left"><label className="sort">Show <select aria-label="Filter torrents" value={filter} onChange={e => setFilter(e.target.value)}>{[['all','All torrents'],['active','Actively transferring'],['Downloading','Downloading'],['Seeding','Seeding'],['Paused','Paused'],['Queued','Queued'],['Error','Error']].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label><label className="torrent-advanced-toggle"><input type="checkbox" checked={showAdvanced} onChange={e => toggleAdvanced(e.target.checked)}/><span>Advanced download options</span></label></div><button className="secondary" disabled={loading} onClick={() => setRefresh(r => r + 1)}>{loading ? 'Updating…' : 'Refresh'}<Icon name="arrow" size={16}/></button></div>
       <p className="torrent-updated" role="status">{error ? 'Updates unavailable. Displayed values may be out of date.' : updated ? `Updated ${updated.toLocaleTimeString()} · Refreshes every 10 seconds` : 'Connecting to downloads…'}</p>
       {error && <div className="notice error" role="alert">{error} <button onClick={() => setRefresh(r => r + 1)}>Try again</button></div>}
       {removeError && <div className="notice error" role="alert">{removeError}</div>}
-      <p role="status">{moveMessage}</p><div className="torrent-list" aria-busy={loading}>{visible.map(t => <TorrentCard key={t.torrent_id} t={t} canManageFolders={canManageFolders} removingId={removingId} actionId={actionId} onPauseResume={changePaused} onMove={startMove} onRemove={removeTorrent} onRecover={recoverStorage}/>)}</div>
+      <p role="status">{moveMessage}</p><div className="torrent-list" aria-busy={loading}>{visible.map(t => <TorrentCard key={t.torrent_id} t={t} showAdvanced={showAdvanced} menuOpen={openMenuId === t.torrent_id} onToggleMenu={toggleMenu} canManageFolders={canManageFolders} removingId={removingId} actionId={actionId} onPauseResume={changePaused} onMove={startMove} onRemove={removeTorrent} onRecover={recoverStorage}/>)}</div>
       {!loading && !error && visible.length === 0 && <div className="empty"><Icon name="download" size={32}/><h3>{items.length ? 'No torrents match this filter.' : 'Your download queue is empty.'}</h3><p>{items.length ? 'Choose another filter to see more torrents.' : 'Start a download from Discover to see it here.'}</p></div>}
     </>}
     {canManageFolders && movingTorrent && <MoveTorrent api={api} torrent={movingTorrent} Dialog={Dialog} onClose={() => setMovingTorrent(null)} onMoved={message => { setMoveMessage(message); setMovingTorrent(null); setRefresh(r => r + 1); }}/>}

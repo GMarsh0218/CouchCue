@@ -234,6 +234,8 @@ pub struct DownloadsState {
     pub engine_error: String,
     pub move_enabled: bool,
     pub filter: String,
+    pub show_advanced: bool,
+    pub open_menu_id: Option<String>,
     pub busy_torrent_id: Option<String>,
     pub busy_action: Option<&'static str>,
     pub error: String,
@@ -258,6 +260,8 @@ impl Default for DownloadsState {
             engine_error: String::new(),
             move_enabled: true,
             filter: "all".to_string(),
+            show_advanced: false,
+            open_menu_id: None,
             busy_torrent_id: None,
             busy_action: None,
             error: String::new(),
@@ -608,6 +612,7 @@ impl AppState {
     }
 
     pub fn toggle_dropdown(&mut self, id: DropdownId) {
+        self.downloads.open_menu_id = None;
         if self.open_dropdown == Some(id) {
             self.open_dropdown = None;
         } else {
@@ -1038,7 +1043,26 @@ impl AppState {
 
     pub fn set_downloads_filter(&mut self, filter: &str) {
         self.downloads.filter = filter.to_string();
+        self.downloads.open_menu_id = None;
         self.open_dropdown = None;
+    }
+
+    pub fn toggle_downloads_advanced(&mut self) {
+        self.downloads.show_advanced = !self.downloads.show_advanced;
+        self.downloads.open_menu_id = None;
+    }
+
+    pub fn toggle_torrent_menu(&mut self, torrent_id: String) {
+        self.open_dropdown = None;
+        if self.downloads.open_menu_id.as_deref() == Some(torrent_id.as_str()) {
+            self.downloads.open_menu_id = None;
+        } else {
+            self.downloads.open_menu_id = Some(torrent_id);
+        }
+    }
+
+    pub fn close_torrent_menu(&mut self) {
+        self.downloads.open_menu_id = None;
     }
 
     pub fn pause_or_resume_download(&mut self, torrent_id: String) {
@@ -1130,6 +1154,7 @@ impl AppState {
             return;
         }
         self.open_dropdown = None;
+        self.downloads.open_menu_id = None;
         self.downloads.action_error.clear();
         self.downloads.message.clear();
         if delete_files {
@@ -1162,6 +1187,7 @@ impl AppState {
             return;
         }
         self.open_dropdown = None;
+        self.downloads.open_menu_id = None;
         self.downloads.action_error.clear();
         self.downloads.message.clear();
         let name = self
@@ -1354,6 +1380,7 @@ impl AppState {
             return;
         };
         self.open_dropdown = None;
+        self.downloads.open_menu_id = None;
         self.downloads.confirm = None;
         self.downloads.action_error.clear();
         self.downloads.message.clear();

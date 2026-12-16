@@ -162,6 +162,20 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     assert!(rt.find(&format!("torrent-card-{id_a}")).is_some());
     assert!(rt.find(&format!("torrent-card-{id_b}")).is_some());
     assert!(rt.find(&format!("torrent-card-{id_c}")).is_some());
+    assert!(rt.find(&format!("torrent-sleeve-{id_a}")).is_some());
+    assert!(rt.find(&format!("torrent-destination-{id_a}")).is_some());
+
+    // Raw release filename and staging folder are hidden until Advanced download options is checked.
+    assert!(!rt.state.downloads.show_advanced);
+    assert!(rt.find(&format!("torrent-raw-{id_a}")).is_none());
+    assert!(rt.find(&format!("torrent-staging-{id_a}")).is_none());
+    tap(&mut rt, "downloads-advanced-toggle", 0.15);
+    assert!(rt.state.downloads.show_advanced);
+    assert!(rt.find(&format!("torrent-raw-{id_a}")).is_some());
+    assert!(rt.find(&format!("torrent-staging-{id_a}")).is_some());
+    tap(&mut rt, "downloads-advanced-toggle", 0.18);
+    assert!(!rt.state.downloads.show_advanced);
+    assert!(rt.find(&format!("torrent-raw-{id_a}")).is_none());
 
     // Filter to Seeding only.
     tap(&mut rt, "downloads-filter", 0.2);
@@ -200,7 +214,8 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     assert!(rt.state.downloads.moving.is_none());
     assert!(rt.state.downloads.message.contains(r"D:\Media\Movies"));
 
-    // Remove & delete data requires inline confirmation; cancel preserves item, proceed removes it.
+    // Remove & delete data lives under the overflow menu and requires inline confirmation.
+    tap(&mut rt, &format!("torrent-more-{id_a}"), 1.15);
     tap(&mut rt, &format!("torrent-delete-{id_a}"), 1.2);
     assert!(rt.find("confirm-delete-banner").is_some());
     assert_eq!(rt.state.downloads.items.len(), 3);
@@ -208,12 +223,14 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     assert!(rt.find("confirm-delete-banner").is_none());
     assert_eq!(rt.state.downloads.items.len(), 3);
 
+    tap(&mut rt, &format!("torrent-more-{id_a}"), 1.35);
     tap(&mut rt, &format!("torrent-delete-{id_a}"), 1.4);
     tap(&mut rt, "confirm-delete-proceed", 1.5);
     assert_eq!(rt.state.downloads.items.len(), 2);
     assert!(rt.find(&format!("torrent-card-{id_a}")).is_none());
 
-    // Remove (keep files) removes immediately.
+    // Remove (keep files) removes immediately from the overflow menu.
+    tap(&mut rt, &format!("torrent-more-{id_b}"), 1.55);
     tap(&mut rt, &format!("torrent-remove-{id_b}"), 1.6);
     assert_eq!(rt.state.downloads.items.len(), 1);
     assert!(rt.find(&format!("torrent-card-{id_b}")).is_none());

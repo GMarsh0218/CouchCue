@@ -689,6 +689,354 @@ pub fn validate_options_form(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Movie,
+    Tv,
+    Media,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedRelease {
+    pub title: String,
+    pub raw: String,
+    pub has_raw_release: bool,
+    pub media_kind: MediaKind,
+    pub quality: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferDestination {
+    pub primary: String,
+    pub staging: String,
+}
+
+fn clean_release_token(tok: &str) -> &str {
+    tok.trim_start_matches(['[', '('])
+        .trim_end_matches([']', ')'])
+}
+
+fn is_year_token(tok: &str) -> bool {
+    tok.len() == 4
+        && tok.bytes().all(|b| b.is_ascii_digit())
+        && (tok.starts_with("19") || tok.starts_with("20"))
+}
+
+fn is_release_tag(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "2160p"
+            | "1080p"
+            | "1080i"
+            | "720p"
+            | "576p"
+            | "480p"
+            | "4k"
+            | "uhd"
+            | "bluray"
+            | "blu-ray"
+            | "bdrip"
+            | "brrip"
+            | "web-dl"
+            | "webdl"
+            | "webrip"
+            | "web"
+            | "hdtv"
+            | "dvdrip"
+            | "remux"
+            | "hdr10"
+            | "hdr10+"
+            | "hdr"
+            | "dv"
+            | "dovi"
+            | "sdr"
+            | "x264"
+            | "x265"
+            | "h264"
+            | "h265"
+            | "hevc"
+            | "avc"
+            | "av1"
+            | "xvid"
+            | "ac3"
+            | "eac3"
+            | "dts"
+            | "dts-hd"
+            | "truehd"
+            | "atmos"
+            | "flac"
+            | "mp3"
+            | "10bit"
+            | "8bit"
+            | "proper"
+            | "repack"
+            | "internal"
+            | "extended"
+            | "unrated"
+            | "directors"
+            | "theatrical"
+            | "imax"
+            | "complete"
+            | "nf"
+            | "amzn"
+            | "atvp"
+            | "dsnp"
+            | "hmax"
+            | "pcok"
+            | "hulu"
+            | "yify"
+            | "yts"
+            | "rarbg"
+            | "eztv"
+            | "ettv"
+            | "tgx"
+            | "qxr"
+            | "sparks"
+            | "ntb"
+            | "flux"
+            | "rovers"
+    ) {
+        return true;
+    }
+    for prefix in ["aac", "ddp", "dd"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest.is_empty()
+                || rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    && rest.bytes().any(|b| b.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_season_at(tokens: &[&str], idx: usize) -> Option<String> {
+    let tok = clean_release_token(*tokens.get(idx)?);
+    let lower = tok.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix('s') {
+        if let Some((s_part, e_part)) = rest.split_once('e') {
+            if (1..=2).contains(&s_part.len())
+                && s_part.bytes().all(|b| b.is_ascii_digit())
+                && !e_part.is_empty()
+                && e_part
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'-' || b == b'e')
+            {
+                return Some(tok.to_ascii_uppercase());
+            }
+        } else if (1..=2).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = rest.parse::<u32>() {
+                return Some(format!("Season {n}"));
+            }
+        }
+    }
+    if lower == "season" {
+        if let Some(next) = tokens.get(idx + 1).map(|t| clean_release_token(t)) {
+            if (1..=2).contains(&next.len()) && next.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = next.parse::<u32>() {
+                    return Some(format!("Season {n}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_tag_at(tokens: &[&str], idx: usize) -> bool {
+    let Some(raw) = tokens.get(idx) else {
+        return false;
+    };
+    let tok = clean_release_token(raw);
+    if is_release_tag(tok) {
+        return true;
+    }
+    if tok.eq_ignore_ascii_case("h") {
+        if let Some(next) = tokens.get(idx + 1).map(|t| clean_release_token(t)) {
+            if next == "264" || next == "265" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_quality(tokens: &[&str]) -> Option<&'static str> {
+    for raw in tokens {
+        for part in clean_release_token(raw).split('-') {
+            let p = clean_release_token(part).to_ascii_lowercase();
+            match p.as_str() {
+                "2160p" | "4k" | "uhd" => return Some("4K"),
+                "1080p" | "1080i" => return Some("1080p"),
+                "720p" => return Some("720p"),
+                "480p" | "576p" => return Some("SD"),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_release_name(raw_name: &str, kind: &str) -> ParsedRelease {
+    let raw = raw_name.trim();
+    let explicit_kind = match kind {
+        "movie" => Some(MediaKind::Movie),
+        "tv" => Some(MediaKind::Tv),
+        _ => None,
+    };
+    if raw.is_empty() {
+        return ParsedRelease {
+            title: "Waiting for metadata…".to_string(),
+            raw: String::new(),
+            has_raw_release: false,
+            media_kind: explicit_kind.unwrap_or(MediaKind::Media),
+            quality: None,
+        };
+    }
+
+    let has_delimiters = raw.contains('.') || raw.contains('_');
+    let tokens: Vec<&str> = raw
+        .split(|c: char| c.is_whitespace() || c == '.' || c == '_')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let quality = detect_quality(&tokens);
+
+    let mut cut = tokens.len();
+    let mut season_label: Option<String> = None;
+    let mut year: Option<String> = None;
+
+    for i in 0..tokens.len() {
+        if let Some(season) = parse_season_at(&tokens, i) {
+            season_label = Some(season);
+            cut = i;
+            break;
+        }
+        if i > 0 && is_tag_at(&tokens, i) {
+            cut = i;
+            break;
+        }
+        let tok = clean_release_token(tokens[i]);
+        if i > 0 && is_year_token(tok) {
+            let next_is_signal = if i == tokens.len() - 1 {
+                has_delimiters
+            } else {
+                is_tag_at(&tokens, i + 1)
+                    || parse_season_at(&tokens, i + 1).is_some()
+                    || tokens[i].starts_with('(')
+                    || tokens[i].starts_with('[')
+            };
+            if next_is_signal {
+                year = Some(tok.to_string());
+                cut = i;
+                break;
+            }
+        }
+    }
+
+    let prefix = tokens[..cut]
+        .join(" ")
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '-' | '–' | ':' | '(' | '[')
+        })
+        .trim()
+        .to_string();
+
+    let title = if let Some(season) = &season_label {
+        if prefix.is_empty() {
+            season.clone()
+        } else {
+            format!("{prefix} — {season}")
+        }
+    } else if let Some(yr) = &year {
+        if prefix.is_empty() {
+            yr.clone()
+        } else {
+            format!("{prefix} ({yr})")
+        }
+    } else if cut < tokens.len() && !prefix.is_empty() {
+        prefix
+    } else if has_delimiters {
+        let joined = tokens.join(" ");
+        if joined.is_empty() {
+            raw.to_string()
+        } else {
+            joined
+        }
+    } else {
+        raw.to_string()
+    };
+
+    let media_kind = explicit_kind.unwrap_or_else(|| {
+        if season_label.is_some() {
+            MediaKind::Tv
+        } else if year.is_some() || quality.is_some() {
+            MediaKind::Movie
+        } else {
+            MediaKind::Media
+        }
+    });
+    let has_raw_release = title != raw;
+
+    ParsedRelease {
+        title,
+        raw: raw.to_string(),
+        has_raw_release,
+        media_kind,
+        quality,
+    }
+}
+
+pub fn transfer_destination(t: &TorrentItem) -> TransferDestination {
+    if t.moving {
+        let dest = if t.moving_to.is_empty() {
+            "selected folder"
+        } else {
+            t.moving_to.as_str()
+        };
+        return TransferDestination {
+            primary: format!("Moving to {dest}…"),
+            staging: String::new(),
+        };
+    }
+    let has_move_target = t.move_completed && !t.move_completed_path.is_empty();
+    if !t.is_finished && has_move_target {
+        let staging = if !t.download_location.is_empty()
+            && t.download_location != t.move_completed_path
+        {
+            t.download_location.clone()
+        } else {
+            String::new()
+        };
+        return TransferDestination {
+            primary: format!("Transfers to {}", t.move_completed_path),
+            staging,
+        };
+    }
+    if !t.is_finished && !t.download_location.is_empty() {
+        return TransferDestination {
+            primary: format!("Transfers to {}", t.download_location),
+            staging: String::new(),
+        };
+    }
+    if t.is_finished && !t.download_location.is_empty() {
+        return TransferDestination {
+            primary: format!("Saved in {}", t.download_location),
+            staging: String::new(),
+        };
+    }
+    if !t.download_location.is_empty() {
+        return TransferDestination {
+            primary: format!("Transfers to {}", t.download_location),
+            staging: String::new(),
+        };
+    }
+    TransferDestination {
+        primary: String::new(),
+        staging: String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -903,5 +1251,59 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(tab, OptionsErrorTab::Downloads);
+    }
+
+    #[test]
+    fn parses_release_names_and_transfer_destinations() {
+        let movie = parse_release_name(
+            "Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.H.265",
+            "movie",
+        );
+        assert_eq!(movie.title, "Dune Part Two (2024)");
+        assert_eq!(movie.quality, Some("4K"));
+        assert_eq!(movie.media_kind, MediaKind::Movie);
+        assert!(movie.has_raw_release);
+
+        let tv = parse_release_name("Severance.S02.1080p.WEB-DL.DDP5.1", "tv");
+        assert_eq!(tv.title, "Severance — Season 2");
+        assert_eq!(tv.quality, Some("1080p"));
+        assert_eq!(tv.media_kind, MediaKind::Tv);
+        assert!(tv.has_raw_release);
+
+        let ep = parse_release_name("The.Bear.S03E04.720p.WEB-DL", "");
+        assert_eq!(ep.title, "The Bear — S03E04");
+        assert_eq!(ep.quality, Some("720p"));
+        assert_eq!(ep.media_kind, MediaKind::Tv);
+
+        let clean = parse_release_name("Keep this movie", "");
+        assert_eq!(clean.title, "Keep this movie");
+        assert_eq!(clean.quality, None);
+        assert!(!clean.has_raw_release);
+
+        let odyssey = parse_release_name("2001.A.Space.Odyssey.1968.2160p.BluRay", "movie");
+        assert_eq!(odyssey.title, "2001 A Space Odyssey (1968)");
+        assert_eq!(odyssey.quality, Some("4K"));
+
+        let active = TorrentItem {
+            is_finished: false,
+            download_location: r"C:\Staging\aaaa".to_string(),
+            move_completed: true,
+            move_completed_path: r"D:\Media\Movies".to_string(),
+            ..Default::default()
+        };
+        let dest = transfer_destination(&active);
+        assert_eq!(dest.primary, r"Transfers to D:\Media\Movies");
+        assert_eq!(dest.staging, r"C:\Staging\aaaa");
+
+        let finished = TorrentItem {
+            is_finished: true,
+            download_location: r"D:\Media\Movies".to_string(),
+            move_completed: true,
+            move_completed_path: r"D:\Media\Movies".to_string(),
+            ..Default::default()
+        };
+        let dest_done = transfer_destination(&finished);
+        assert_eq!(dest_done.primary, r"Saved in D:\Media\Movies");
+        assert!(dest_done.staging.is_empty());
     }
 }
