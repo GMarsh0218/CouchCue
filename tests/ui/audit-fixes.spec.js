@@ -364,7 +364,7 @@ test('failed torrent removal leaves the torrent listed and allows retry', async 
   await expect(page.getByRole('button', { name: 'Remove torrent (keep files)', exact: true })).toBeEnabled();
 });
 
-test('download cards hide raw release names until advanced download options is checked and show transfer destination', async ({ page }) => {
+test('download cards hide raw release names until detailed torrent info is enabled and show transfer destination', async ({ page }) => {
   await start(page, url => {
     if (url.pathname === '/api/downloads') return reply({
       items: [{
@@ -394,9 +394,14 @@ test('download cards hide raw release names until advanced download options is c
   await expect(page.getByText('Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.H.265')).toHaveCount(0);
   await expect(page.getByText('Downloading in C:\\Users\\test\\Downloads\\.couchcue-staging\\cd')).toHaveCount(0);
 
-  const toggle = page.getByLabel('Advanced download options', { exact: true });
+  const nav = page.getByRole('navigation', { name: 'Main navigation' });
+  await nav.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Downloads', exact: true }).click();
+  const toggle = page.getByLabel('Show detailed torrent info', { exact: true });
   await expect(toggle).not.toBeChecked();
   await toggle.check();
+  await nav.getByRole('button', { name: 'Downloads', exact: true }).click();
+  await expect(toggle).toHaveCount(0);
   await expect(page.getByText('Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.H.265', { exact: true })).toBeVisible();
   await expect(page.getByText('Downloading in C:\\Users\\test\\Downloads\\.couchcue-staging\\cd', { exact: true })).toBeVisible();
   await expect(page.getByText('42 seeds / 8 peers', { exact: true })).toBeVisible();

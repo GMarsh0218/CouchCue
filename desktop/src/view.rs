@@ -624,58 +624,11 @@ fn downloads_panel(
                     )),
                 );
 
-            let advanced_toggle = row()
-                .key("downloads-advanced-toggle")
-                .role("checkbox")
-                .label("Advanced download options")
-                .a11y_selected(d.show_advanced)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .items_center()
-                .gap(7.0)
-                .px(6.0)
-                .py(6.0)
-                .radius(6.0)
-                .hover(pal.surface)
-                .focus_ring(2.0, 2.0, pal.focus_ring)
-                .on_press(|s: &mut AppState| s.toggle_downloads_advanced())
-                .child(
-                    el().size(15.0, 15.0)
-                        .radius(4.0)
-                        .center()
-                        .fill(if d.show_advanced {
-                            pal.primary_fill
-                        } else {
-                            pal.card
-                        })
-                        .border(
-                            1.0,
-                            if d.show_advanced {
-                                pal.primary_fill
-                            } else {
-                                pal.border_input
-                            },
-                        )
-                        .a11y_hidden()
-                        .child(
-                            text(if d.show_advanced { "✓" } else { "" })
-                                .font(t::BADGE)
-                                .color(pal.on_primary),
-                        ),
-                )
-                .child(
-                    text("Advanced download options")
-                        .font(t::SMALL)
-                        .color(if d.show_advanced { pal.green } else { pal.muted })
-                        .a11y_hidden(),
-                );
-
             let toolbar_controls = row()
                 .items_center()
                 .flex_wrap()
                 .gap(12.0)
-                .child(filter_control)
-                .child(advanced_toggle);
+                .child(filter_control);
 
             let toolbar = if narrow {
                 col()
@@ -2330,7 +2283,54 @@ fn downloads_tab(
 ) -> El {
     let o = &s.options;
     let locked = o.locked();
-    let mut panel = col().key("settings-panel-downloads").w_full().gap(14.0);
+    let d = &s.downloads;
+    let advanced_toggle = row()
+        .key("downloads-advanced-toggle")
+        .role("checkbox")
+        .label("Show detailed torrent info")
+        .a11y_selected(d.show_advanced)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .items_center()
+        .gap(7.0)
+        .px(6.0)
+        .py(6.0)
+        .radius(6.0)
+        .hover(pal.surface)
+        .focus_ring(2.0, 2.0, pal.focus_ring)
+        .on_press(|s: &mut AppState| s.toggle_downloads_advanced())
+        .child(
+            el().size(15.0, 15.0)
+                .radius(4.0)
+                .center()
+                .fill(if d.show_advanced {
+                    pal.primary_fill
+                } else {
+                    pal.card
+                })
+                .border(
+                    1.0,
+                    if d.show_advanced {
+                        pal.primary_fill
+                    } else {
+                        pal.border_input
+                    },
+                )
+                .a11y_hidden()
+                .child(
+                    text(if d.show_advanced { "✓" } else { "" })
+                        .font(t::BADGE)
+                        .color(pal.on_primary),
+                ),
+        )
+        .child(
+            text("Show detailed torrent info")
+                .font(t::SMALL)
+                .color(if d.show_advanced { pal.green } else { pal.muted })
+                .a11y_hidden(),
+        );
+
+    let mut panel = col().key("settings-panel-downloads").w_full().gap(14.0).child(advanced_toggle);
 
     if !o.error.is_empty() {
         let mut err_row = row().items_center().gap(8.0).flex_wrap().child(
