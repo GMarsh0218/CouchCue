@@ -12,6 +12,15 @@ debug = "line-tables-only"
 debug = false
 opt-level = 2
 
+[profile.ci]
+inherits = "dev"
+debug = false
+incremental = false
+
+[profile.ci.package."*"]
+debug = false
+opt-level = 0
+
 [profile.release]
 lto = "thin"
 
