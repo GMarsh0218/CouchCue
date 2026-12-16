@@ -5,8 +5,15 @@ on:
   push:
     branches: [master]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   rust-and-build:
@@ -16,19 +23,30 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Exclude build directories from Windows Defender
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:RUNNER_TEMP" -ErrorAction SilentlyContinue
+          } catch {}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - name: Install Rust toolchain
         run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: "true"
       - run: npm ci
       - run: npm run build
-      - name: Run Rust core tests
-        run: cargo test -p couch-core
-      - name: Run Rust desktop tests (Windows)
+      - name: Run Rust core tests (Linux)
+        if: matrix.os != 'windows-latest'
+        run: cargo test -p couch-core --profile ci
+      - name: Run Rust workspace tests (Windows)
         if: matrix.os == 'windows-latest'
-        run: npm run test:tray
+        run: cargo test --workspace --profile ci
 
   browser:
     runs-on: ubuntu-latest
