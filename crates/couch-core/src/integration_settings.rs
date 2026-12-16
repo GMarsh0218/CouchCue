@@ -113,27 +113,28 @@ type StatKey = (Option<SystemTime>, u64);
 struct CachedDb {
     stat: Option<StatKey>,
     rows: HashMap<String, Value>,
+    config: Mutex<Option<IntegrationConfig>>,
 }
 
 pub struct IntegrationSettings {
     path: PathBuf,
-    guard: tokio::sync::Mutex<()>,
-    db_cache: Mutex<Option<CachedDb>>,
+    guard: tokio::sync::RwLock<()>,
+    db_cache: Mutex<Option<Arc<CachedDb>>>,
     probe_state: Mutex<ProbeState>,
-    probe_fn: ProbeFn,
+    probe_fn: Option<ProbeFn>,
     env_fn: EnvFn,
 }
 
 impl IntegrationSettings {
     pub fn new(data_dir: &Path) -> Result<Self, String> {
-        Self::with_hooks(
-            data_dir,
-            Arc::new(default_tcp_probe),
-            Arc::new(|name| std::env::var(name).ok()),
-        )
+        Self::open(data_dir, None, Arc::new(|name| std::env::var(name).ok()))
     }
 
     pub fn with_hooks(data_dir: &Path, probe_fn: ProbeFn, env_fn: EnvFn) -> Result<Self, String> {
+        Self::open(data_dir, Some(probe_fn), env_fn)
+    }
+
+    fn open(data_dir: &Path, probe_fn: Option<ProbeFn>, env_fn: EnvFn) -> Result<Self, String> {
         std::fs::create_dir_all(data_dir)
             .map_err(|e| format!("Could not create data directory: {e}"))?;
         let path = data_dir.join("integrations.sqlite3");
@@ -153,7 +154,7 @@ impl IntegrationSettings {
         }
         Ok(Self {
             path,
-            guard: tokio::sync::Mutex::new(()),
+            guard: tokio::sync::RwLock::new(()),
             db_cache: Mutex::new(None),
             probe_state: Mutex::new(ProbeState {
                 cached: None,
@@ -169,22 +170,20 @@ impl IntegrationSettings {
         Some((meta.modified().ok(), meta.len()))
     }
 
-    fn saved_rows(&self) -> HashMap<String, Value> {
+    fn saved_rows(&self) -> Arc<CachedDb> {
         let stat = self.stat_key();
-        {
-            let cache = self.db_cache.lock();
-            if let Some(c) = cache.as_ref() {
-                if stat.is_some() && c.stat == stat {
-                    return c.rows.clone();
-                }
+        let mut cache = self.db_cache.lock();
+        if let Some(c) = cache.as_ref() {
+            if stat.is_some() && c.stat == stat {
+                return Arc::clone(c);
             }
         }
         let mut rows = HashMap::new();
         if let Ok(conn) = Connection::open(&self.path) {
             if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM integrations") {
-                if let Ok(iter) = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                }) {
+                if let Ok(iter) =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                {
                     for pair in iter.flatten() {
                         if let Ok(val) = serde_json::from_str::<Value>(&pair.1) {
                             rows.insert(pair.0, val);
@@ -193,11 +192,13 @@ impl IntegrationSettings {
                 }
             }
         }
-        *self.db_cache.lock() = Some(CachedDb {
-            stat: self.stat_key(),
-            rows: rows.clone(),
+        let db = Arc::new(CachedDb {
+            stat,
+            rows,
+            config: Mutex::new(None),
         });
-        rows
+        *cache = Some(Arc::clone(&db));
+        db
     }
 
     fn env_var(&self, name: &str) -> Option<String> {
@@ -205,7 +206,10 @@ impl IntegrationSettings {
     }
 
     pub fn clear_probe_cache(&self) {
-        self.probe_state.lock().cached = None;
+        let mut state = self.probe_state.lock();
+        state.cached = None;
+        // New readers must not join a probe started before the reset.
+        state.inflight.clear();
     }
 
     async fn effective_provider(&self, release_provider: &str, url: &str, api_key: &str) -> String {
@@ -224,7 +228,10 @@ impl IntegrationSettings {
         let Some(host) = parsed.host_str() else {
             return "yts".to_string();
         };
-        let host_bare = host.trim_start_matches('[').trim_end_matches(']').to_string();
+        let host_bare = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
         let port = parsed
             .port()
             .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
@@ -274,21 +281,28 @@ impl IntegrationSettings {
             }
         });
 
-        let probe_fn = Arc::clone(&self.probe_fn);
-        let h = host_bare.clone();
-        let reachable = tokio::task::spawn_blocking(move || (probe_fn)(&h, port))
-            .await
-            .unwrap_or(false);
+        let reachable = if let Some(probe_fn) = &self.probe_fn {
+            let probe_fn = Arc::clone(probe_fn);
+            tokio::task::spawn_blocking(move || probe_fn(&host_bare, port))
+                .await
+                .unwrap_or(false)
+        } else {
+            default_tcp_probe(&host_bare, port).await
+        };
         let provider = if reachable { "prowlarr" } else { "yts" }.to_string();
 
         {
             let mut st = self.probe_state.lock();
-            st.cached = Some((
-                addr_key.clone(),
-                Instant::now() + Duration::from_secs(10),
-                provider.clone(),
-            ));
-            if st.inflight.get(&addr_key).is_some_and(|(id, _)| *id == token) {
+            if st
+                .inflight
+                .get(&addr_key)
+                .is_some_and(|(id, _)| *id == token)
+            {
+                st.cached = Some((
+                    addr_key.clone(),
+                    Instant::now() + Duration::from_secs(10),
+                    provider.clone(),
+                ));
                 st.inflight.remove(&addr_key);
             }
         }
@@ -298,18 +312,41 @@ impl IntegrationSettings {
     }
 
     async fn build_config_unlocked(&self) -> IntegrationConfig {
-        let saved = self.saved_rows();
-        let get_str = |k: &str, default: &str| -> String {
-            saved
-                .get(k)
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| default.to_string())
-        };
-        let mut prowlarr_url = get_str("prowlarrUrl", "");
-        let mut prowlarr_api_key = get_str("prowlarrApiKey", "");
-        let mut tmdb_read_access_token = get_str("tmdbReadAccessToken", "");
-        let release_provider = get_str("releaseProvider", "auto");
+        let db = self.saved_rows();
+        let saved = &db.rows;
+        let get_str = |k: &str| saved.get(k).and_then(Value::as_str);
+        let [url, key, token] = ENV_KEYS.map(|(_, name)| self.env_var(name));
+        let url = url
+            .as_deref()
+            .or_else(|| get_str("prowlarrUrl"))
+            .unwrap_or_default();
+        let key = key
+            .as_deref()
+            .or_else(|| get_str("prowlarrApiKey"))
+            .unwrap_or_default();
+        let token = token
+            .as_deref()
+            .or_else(|| get_str("tmdbReadAccessToken"))
+            .unwrap_or_default();
+        let provider = get_str("releaseProvider").unwrap_or("auto");
+        let effective = self.effective_provider(provider, url, key).await;
+
+        // The DB snapshot fixes all other fields. Check after probing so followers
+        // reuse the first reader's generation even on a cold cache.
+        let mut cache = db.config.lock();
+        if let Some(cfg) = cache.as_ref() {
+            if cfg.prowlarr_url == url
+                && cfg.prowlarr_api_key == key
+                && cfg.tmdb_read_access_token == token
+                && cfg.effective_release_provider == effective
+            {
+                return cfg.clone();
+            }
+        }
+        let prowlarr_url = url.to_owned();
+        let prowlarr_api_key = key.to_owned();
+        let tmdb_read_access_token = token.to_owned();
+        let release_provider = provider.to_owned();
         let prowlarr_indexer_ids: Vec<i64> = saved
             .get("prowlarrIndexerIds")
             .and_then(Value::as_array)
@@ -325,20 +362,6 @@ impl IntegrationSettings {
                     .collect()
             })
             .unwrap_or_default();
-
-        if let Some(v) = self.env_var("PROWLARR_URL") {
-            prowlarr_url = v;
-        }
-        if let Some(v) = self.env_var("PROWLARR_API_KEY") {
-            prowlarr_api_key = v;
-        }
-        if let Some(v) = self.env_var("TMDB_READ_ACCESS_TOKEN") {
-            tmdb_read_access_token = v;
-        }
-
-        let effective = self
-            .effective_provider(&release_provider, &prowlarr_url, &prowlarr_api_key)
-            .await;
 
         let mut canonical: BTreeMap<&str, Value> = BTreeMap::new();
         canonical.insert("effectiveReleaseProvider", Value::String(effective.clone()));
@@ -360,7 +383,7 @@ impl IntegrationSettings {
         let canonical_json = serde_json::to_string(&canonical).unwrap_or_default();
         let generation = hex::encode(Sha256::digest(canonical_json.as_bytes()));
 
-        IntegrationConfig {
+        let config = IntegrationConfig {
             prowlarr_url,
             prowlarr_api_key,
             prowlarr_indexer_ids,
@@ -369,11 +392,13 @@ impl IntegrationSettings {
             release_provider,
             effective_release_provider: effective,
             generation,
-        }
+        };
+        *cache = Some(config.clone());
+        config
     }
 
     pub async fn config(&self) -> IntegrationConfig {
-        let _lock = self.guard.lock().await;
+        let _lock = self.guard.read().await;
         self.build_config_unlocked().await
     }
 
@@ -459,7 +484,9 @@ impl IntegrationSettings {
                             updates.push((key.clone(), Value::String(secret.to_string())));
                         }
                         _ => {
-                            return Err("Choose keep, replace, or clear for credentials.".to_string());
+                            return Err(
+                                "Choose keep, replace, or clear for credentials.".to_string()
+                            );
                         }
                     }
                 }
@@ -509,7 +536,7 @@ impl IntegrationSettings {
             }
         }
 
-        let _lock = self.guard.lock().await;
+        let writer = self.guard.write().await;
         {
             let mut conn = Connection::open(&self.path)
                 .map_err(|e| format!("Could not open integrations database: {e}"))?;
@@ -528,6 +555,7 @@ impl IntegrationSettings {
                 .map_err(|e| format!("Could not commit integration settings: {e}"))?;
             *self.db_cache.lock() = None;
         }
+        let _reader = writer.downgrade();
         let cfg = self.build_config_unlocked().await;
         Ok(self.snapshot_from_config(&cfg, true))
     }
@@ -536,8 +564,8 @@ impl IntegrationSettings {
     pub async fn lock_generation(
         &self,
         expected_generation: &str,
-    ) -> Result<tokio::sync::MutexGuard<'_, ()>, IntegrationError> {
-        let guard = self.guard.lock().await;
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>, IntegrationError> {
+        let guard = self.guard.read().await;
         let current = self.build_config_unlocked().await;
         if current.generation != expected_generation {
             return Err(IntegrationError::new(
@@ -550,15 +578,128 @@ impl IntegrationSettings {
     }
 }
 
-fn default_tcp_probe(host: &str, port: u16) -> bool {
-    use std::net::{TcpStream, ToSocketAddrs};
-    let Ok(addrs) = (host, port).to_socket_addrs() else {
-        return false;
-    };
-    for addr in addrs {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok() {
-            return true;
+async fn default_tcp_probe(host: &str, port: u16) -> bool {
+    tokio::time::timeout(Duration::from_millis(500), async {
+        let Ok(addrs) = tokio::net::lookup_host((host, port)).await else {
+            return false;
+        };
+        let mut attempts = tokio::task::JoinSet::new();
+        for addr in addrs {
+            attempts.spawn(tokio::net::TcpStream::connect(addr));
         }
+        while let Some(result) = attempts.join_next().await {
+            if matches!(result, Ok(Ok(_))) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Context, Waker};
+
+    fn assert_pending<F: Future>(future: std::pin::Pin<&mut F>) {
+        assert!(
+            future
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
     }
-    false
+
+    #[tokio::test]
+    async fn concurrent_readers_join_one_probe_and_reuse_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let settings = IntegrationSettings::with_hooks(
+            tmp.path(),
+            Arc::new(move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                wait.lock().recv_timeout(Duration::from_secs(10)).is_ok()
+            }),
+            Arc::new(|name| match name {
+                "PROWLARR_URL" => Some("http://localhost:9696".into()),
+                "PROWLARR_API_KEY" => Some("key".into()),
+                _ => None,
+            }),
+        )
+        .unwrap();
+
+        let mut first = std::pin::pin!(settings.config());
+        let mut second = std::pin::pin!(settings.config());
+        assert_pending(first.as_mut());
+        assert_pending(second.as_mut());
+        {
+            let state = settings.probe_state.lock();
+            let (_, sender) = &state.inflight[&("localhost".into(), 9696)];
+            assert_eq!(sender.receiver_count(), 1);
+        }
+        release.send(()).unwrap();
+        let (a, b) = tokio::join!(first, second);
+        assert_eq!(a.effective_release_provider, "prowlarr");
+        assert_eq!(a, b);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A cache hit must reuse the stored digest, not just produce an equal one.
+        let db = settings.saved_rows();
+        db.config.lock().as_mut().unwrap().generation = "cached".into();
+        assert_eq!(settings.config().await.generation, "cached");
+    }
+
+    #[tokio::test]
+    async fn generation_guard_blocks_save_and_cache_tracks_env_and_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let online = Arc::new(AtomicBool::new(false));
+        let reachable = online.clone();
+        let token = Arc::new(Mutex::new(None::<String>));
+        let env_token = token.clone();
+        let settings = IntegrationSettings::with_hooks(
+            tmp.path(),
+            Arc::new(move |_, _| reachable.load(Ordering::SeqCst)),
+            Arc::new(move |name| match name {
+                "PROWLARR_URL" => Some("http://localhost:9696".into()),
+                "PROWLARR_API_KEY" => Some("key".into()),
+                "TMDB_READ_ACCESS_TOKEN" => env_token.lock().clone(),
+                _ => None,
+            }),
+        )
+        .unwrap();
+        let initial = settings.config().await;
+        *token.lock() = Some("override".into());
+        let overridden = settings.config().await;
+        assert_ne!(initial.generation, overridden.generation);
+        assert_eq!(overridden.tmdb_read_access_token, "override");
+        *token.lock() = None;
+        assert_eq!(initial, settings.config().await);
+
+        online.store(true, Ordering::SeqCst);
+        assert_eq!(initial, settings.config().await);
+        settings.clear_probe_cache();
+        let current = settings.config().await;
+        assert_eq!(current.effective_release_provider, "prowlarr");
+        assert!(settings.lock_generation(&initial.generation).await.is_err());
+
+        let guard = settings.lock_generation(&current.generation).await.unwrap();
+        assert_eq!(settings.config().await, current);
+        let payload = Map::from_iter([("releaseProvider".into(), Value::from("yts"))]);
+        let mut save = std::pin::pin!(settings.save(&payload));
+        assert_pending(save.as_mut());
+        drop(guard);
+        assert_eq!(save.await.unwrap().release_provider, "yts");
+        assert!(settings.lock_generation(&current.generation).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn localhost_probe_reaches_ipv4_listener() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert!(default_tcp_probe("localhost", listener.local_addr().unwrap().port()).await);
+    }
 }

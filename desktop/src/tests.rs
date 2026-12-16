@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 use couch_core::ServerOptions;
 use rune::{Env, Runtime};
 
-use crate::api::{self, SecretAction};
+use crate::api::{self, SecretAction, ServerStatusData, TorrentItem};
 use crate::backend::BackendProcess;
-use crate::state::{AppState, DropdownId, SettingsTab, ViewTab};
+use crate::state::{
+    AppState, ConfirmDownloadAction, DropdownId, SettingsTab, ViewTab, validate_open_directory,
+};
 use crate::view::{TITLEBAR_HEIGHT, TITLEBAR_HEIGHT_COMPACT, view};
 
 fn tap(rt: &mut Runtime<AppState>, key: &str, t: f64) {
@@ -61,7 +63,7 @@ fn connect_and_settings_navigation_and_dropdowns_work_headlessly() {
 
     // Click phone link to copy -> status message updates.
     tap(&mut rt, "phone-link", 0.1);
-    assert_eq!(rt.state.toast, "Phone link copied.");
+    assert_eq!(rt.state.toast, "Link copied.");
 
     // Switch to Settings -> Connections tab.
     tap(&mut rt, "nav-settings", 0.2);
@@ -107,6 +109,326 @@ fn connect_and_settings_navigation_and_dropdowns_work_headlessly() {
     assert_eq!(rt.state.settings_tab, SettingsTab::Credits);
     assert!(rt.find("link-tmdb").is_some());
     assert!(rt.find("link-tvmaze").is_some());
+}
+
+#[test]
+fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
+    // Verify both standard (660x820) and compact/narrow (520x600) light/dark viewports
+    // fit header/main/footer cleanly without overflow.
+    for dark in [false, true] {
+        for (w, h, expected_header_h) in [
+            (660.0f32, 820.0f32, TITLEBAR_HEIGHT),
+            (520.0f32, 600.0f32, TITLEBAR_HEIGHT_COMPACT),
+        ] {
+            let mut state = AppState::default_scene();
+            state.scene_downloads(false);
+            let mut rt = Runtime::new(state, view, (w, h), Env::new(dark, 1.0));
+            rt.frame(0.0);
+
+            let header = rt.presented("header").expect("header rect").0;
+            let main = rt.presented("main-downloads").expect("main-downloads rect").0;
+            let footer = rt.presented("footer").expect("footer rect").0;
+            assert!(
+                (header[3] - expected_header_h).abs() <= 1.0,
+                "downloads header height mismatch for {w}x{h} (dark={dark})"
+            );
+            assert!(
+                main[1] >= header[1] + header[3] - 1.0
+                    && main[1] + main[3] <= footer[1] + 1.0,
+                "downloads main bounds invalid for {w}x{h} (dark={dark}): main={main:?} footer={footer:?}"
+            );
+            assert!(
+                footer[1] + footer[3] <= h + 1.0,
+                "downloads footer overflows {w}x{h} (dark={dark}): footer={footer:?}"
+            );
+            assert!(rt.find("downloads-summary").is_some());
+            assert!(rt.find("downloads-filter").is_some());
+            assert!(rt.find("downloads-list").is_some());
+        }
+    }
+
+    let mut rt = Runtime::new(AppState::default_scene(), view, (660.0, 960.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    // Nav tab badge is visible on Connect screen when downloads exist.
+    assert!(rt.find("nav-downloads-badge").is_some());
+
+    // Switch to Downloads tab.
+    tap(&mut rt, "nav-downloads", 0.1);
+    assert_eq!(rt.state.view, ViewTab::Downloads);
+    let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let id_c = "cccccccccccccccccccccccccccccccccccccccc";
+    assert!(rt.find(&format!("torrent-card-{id_a}")).is_some());
+    assert!(rt.find(&format!("torrent-card-{id_b}")).is_some());
+    assert!(rt.find(&format!("torrent-card-{id_c}")).is_some());
+
+    // Filter to Seeding only.
+    tap(&mut rt, "downloads-filter", 0.2);
+    assert_eq!(rt.state.open_dropdown, Some(DropdownId::DownloadFilter));
+    tap(&mut rt, "downloads-filter-opt-Seeding", 0.3);
+    assert_eq!(rt.state.downloads.filter, "Seeding");
+    assert!(rt.find(&format!("torrent-card-{id_a}")).is_none());
+    assert!(rt.find(&format!("torrent-card-{id_b}")).is_some());
+
+    // Filter to Queued (none) -> empty state + clear filter button.
+    tap(&mut rt, "downloads-filter", 0.4);
+    tap(&mut rt, "downloads-filter-opt-Queued", 0.5);
+    assert!(rt.find("downloads-empty").is_some());
+    tap(&mut rt, "downloads-clear-filter", 0.6);
+    assert_eq!(rt.state.downloads.filter, "all");
+    assert!(rt.find(&format!("torrent-card-{id_a}")).is_some());
+
+    // Pause then resume active download.
+    tap(&mut rt, &format!("torrent-toggle-{id_a}"), 0.7);
+    assert_eq!(rt.state.downloads.items[0].state, "Paused");
+    assert_eq!(rt.state.downloads.message, "Download paused.");
+    tap(&mut rt, &format!("torrent-toggle-{id_a}"), 0.8);
+    assert_eq!(rt.state.downloads.items[0].state, "Downloading");
+    assert_eq!(rt.state.downloads.message, "Download resumed.");
+
+    // Open folder emits a local path request via Rune Tx.
+    tap(&mut rt, &format!("torrent-open-{id_a}"), 0.9);
+    let path_reqs = rt.take_path_requests();
+    assert_eq!(path_reqs.len(), 1);
+    assert_eq!(path_reqs[0].action, rune::PathAction::Open);
+
+    // Move flow: open move panel and submit.
+    tap(&mut rt, &format!("torrent-move-{id_a}"), 1.0);
+    assert!(rt.find("move-download-panel").is_some());
+    tap(&mut rt, "move-submit", 1.1);
+    assert!(rt.state.downloads.moving.is_none());
+    assert!(rt.state.downloads.message.contains(r"D:\Media\Movies"));
+
+    // Remove & delete data requires inline confirmation; cancel preserves item, proceed removes it.
+    tap(&mut rt, &format!("torrent-delete-{id_a}"), 1.2);
+    assert!(rt.find("confirm-delete-banner").is_some());
+    assert_eq!(rt.state.downloads.items.len(), 3);
+    tap(&mut rt, "confirm-delete-cancel", 1.3);
+    assert!(rt.find("confirm-delete-banner").is_none());
+    assert_eq!(rt.state.downloads.items.len(), 3);
+
+    tap(&mut rt, &format!("torrent-delete-{id_a}"), 1.4);
+    tap(&mut rt, "confirm-delete-proceed", 1.5);
+    assert_eq!(rt.state.downloads.items.len(), 2);
+    assert!(rt.find(&format!("torrent-card-{id_a}")).is_none());
+
+    // Remove (keep files) removes immediately.
+    tap(&mut rt, &format!("torrent-remove-{id_b}"), 1.6);
+    assert_eq!(rt.state.downloads.items.len(), 1);
+    assert!(rt.find(&format!("torrent-card-{id_b}")).is_none());
+}
+
+#[test]
+fn stale_poll_does_not_overwrite_mutation_and_queues_fresh_fetch() {
+    let mut state = AppState::default_scene();
+    state.scene_downloads(false);
+    let removed_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    // Simulate a poll starting before a removal mutation.
+    let stale_gen = state.downloads.data_gen;
+    state.downloads.loading = true;
+    let stale_items = state.downloads.items.clone();
+
+    // Mutation starts & removes item A locally, incrementing data_gen.
+    state.downloads.invalidate_inflight_polls();
+    state.downloads.items.retain(|t| t.torrent_id != removed_id);
+    assert_eq!(state.downloads.items.len(), 2);
+
+    // Stale poll completes later with the old 3 items.
+    let needs_refetch = state.downloads.apply_fetch_result(
+        stale_gen,
+        Ok(ServerStatusData {
+            online: true,
+            torrent_engine_ready: true,
+            torrent_move_enabled: true,
+            ..Default::default()
+        }),
+        Some(Ok(stale_items)),
+        "02:20:00".to_string(),
+    );
+
+    // Stale data must be discarded and a fresh fetch requested.
+    assert!(needs_refetch);
+    assert_eq!(state.downloads.items.len(), 2);
+    assert!(!state.downloads.items.iter().any(|t| t.torrent_id == removed_id));
+
+    // A fresh poll at the current generation applies cleanly and does not loop.
+    let current_gen = state.downloads.data_gen;
+    let fresh_items = state.downloads.items.clone();
+    let needs_refetch_again = state.downloads.apply_fetch_result(
+        current_gen,
+        Ok(ServerStatusData {
+            online: true,
+            torrent_engine_ready: true,
+            torrent_move_enabled: true,
+            ..Default::default()
+        }),
+        Some(Ok(fresh_items)),
+        "02:20:01".to_string(),
+    );
+    assert!(!needs_refetch_again);
+    assert_eq!(state.downloads.updated_label, "02:20:01");
+}
+
+#[test]
+fn open_folder_validation_rejects_files_and_relative_paths() {
+    let unique = format!(
+        "couch-cue-open-dir-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let temp_dir = std::env::temp_dir().join(unique);
+    let temp_file = temp_dir.join("not-a-folder.cmd");
+    fs::create_dir_all(&temp_dir).unwrap();
+    fs::write(&temp_file, "echo nope").unwrap();
+
+    assert!(validate_open_directory(&temp_dir.to_string_lossy(), true).is_ok());
+    assert!(validate_open_directory(&temp_file.to_string_lossy(), true).is_err());
+    assert!(validate_open_directory(&temp_file.to_string_lossy(), false).is_err());
+    assert!(validate_open_directory("relative/path", false).is_err());
+    assert!(validate_open_directory("   ", true).is_err());
+    assert!(
+        validate_open_directory(
+            &temp_dir.join("missing-folder").to_string_lossy(),
+            true
+        )
+        .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn move_uses_persisted_options_respects_shared_lock_and_revalidates() {
+    let mut state = AppState::default_scene();
+    state.scene_downloads(false);
+    let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+
+    // Mutate the editable Settings draft without saving.
+    state.options.movies_folder = rune::TextEdit::new(r"Z:\Unsaved\Draft\Movies");
+
+    // Opening Move must reflect persisted saved_options, not the unsaved draft.
+    state.open_move_dialog(id_a.clone());
+    let mv = state.downloads.moving.as_ref().expect("move open");
+    assert_eq!(mv.movies_folder, r"D:\Media\Movies");
+
+    // While another action holds busy_torrent_id, submit_move_download must be blocked.
+    state.downloads.busy_torrent_id = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string());
+    state.submit_move_download();
+    assert!(state.downloads.moving.is_some());
+    state.downloads.busy_torrent_id = None;
+
+    // If the target torrent becomes ineligible before submit, submit rejects & closes Move.
+    state.downloads.items[0].deletion_pending = true;
+    state.submit_move_download();
+    assert!(state.downloads.moving.is_none());
+    assert!(state.downloads.action_error.contains("cannot be moved"));
+}
+
+#[test]
+fn recovery_confirmation_invalidates_when_paths_change_and_escape_is_scoped() {
+    let mut state = AppState::default_scene();
+    state.scene_downloads(false);
+    let rec_id = "dddddddddddddddddddddddddddddddddddddddd".to_string();
+    state.downloads.items.push(TorrentItem {
+        torrent_id: rec_id.clone(),
+        name: "Interrupted.Move.2024".to_string(),
+        action: None,
+        state: "Error".to_string(),
+        error: "Move was interrupted.".to_string(),
+        recovery_paths: vec![
+            r"C:\Downloads\staging\item".to_string(),
+            r"D:\Media\Movies\item".to_string(),
+        ],
+        ..Default::default()
+    });
+
+    // Request recovery confirmation for source folder.
+    state.request_recover_storage(
+        rec_id.clone(),
+        "source",
+        r"C:\Downloads\staging\item".to_string(),
+    );
+    assert!(matches!(
+        state.downloads.confirm,
+        Some(ConfirmDownloadAction::RecoverStorage { .. })
+    ));
+
+    // Pressing Escape while on Settings must NOT dismiss hidden Downloads confirmation.
+    state.switch_view(ViewTab::Settings);
+    let mut rt = Runtime::new(state, view, (660.0, 820.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let esc = rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    };
+    let mut handled_on_settings = false;
+    rt.update(|s, tx| {
+        handled_on_settings = crate::on_key(s, &esc, tx);
+    });
+    assert!(!handled_on_settings);
+    assert!(rt.state.downloads.confirm.is_some());
+
+    // Switching back to Downloads and pressing Escape DOES dismiss it.
+    rt.update(|s, tx| {
+        s.switch_view(ViewTab::Downloads);
+        assert!(crate::on_key(s, &esc, tx));
+    });
+    assert!(rt.state.downloads.confirm.is_none());
+
+    // Re-open recovery confirmation, then simulate a poll where recovery_paths changed.
+    rt.update(|s, _| {
+        s.request_recover_storage(
+            rec_id.clone(),
+            "source",
+            r"C:\Downloads\staging\item".to_string(),
+        );
+        let mut updated_items = s.downloads.items.clone();
+        updated_items
+            .iter_mut()
+            .find(|t| t.torrent_id == rec_id)
+            .unwrap()
+            .recovery_paths = vec![
+            r"C:\Downloads\staging\different".to_string(),
+            r"D:\Media\Movies\item".to_string(),
+        ];
+        let fetch_gen = s.downloads.data_gen;
+        s.downloads.apply_fetch_result(
+            fetch_gen,
+            Ok(ServerStatusData {
+                online: true,
+                torrent_engine_ready: true,
+                torrent_move_enabled: true,
+                ..Default::default()
+            }),
+            Some(Ok(updated_items)),
+            "02:25:00".to_string(),
+        );
+    });
+    assert!(rt.state.downloads.confirm.is_none());
+
+    // Valid recovery confirmation completes cleanly.
+    rt.update(|s, _| {
+        s.request_recover_storage(
+            rec_id.clone(),
+            "destination",
+            r"D:\Media\Movies\item".to_string(),
+        );
+        s.confirm_pending_action();
+    });
+    let item = rt
+        .state
+        .downloads
+        .items
+        .iter()
+        .find(|t| t.torrent_id == rec_id)
+        .unwrap();
+    assert!(item.recovery_paths.is_empty());
+    assert_eq!(item.state, "Checking files");
 }
 
 #[test]
@@ -199,6 +521,14 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
 
     // Media libraries endpoint returns cleanly.
     let _libs = api::fetch_media_libraries(&state.desktop_origin, &state.code).unwrap();
+
+    // Status and downloads endpoints work through the allowlisted desktop API.
+    let status = api::fetch_status(&state.desktop_origin, &state.code).unwrap();
+    assert!(status.online);
+    assert!(status.torrent_engine_ready);
+    assert!(status.torrent_move_enabled);
+    let downloads = api::fetch_all_downloads(&state.desktop_origin, &state.code).unwrap();
+    assert!(downloads.is_empty());
 
     // Graceful shutdown releases the port and torrent engine cleanly.
     backend.shutdown_graceful(Duration::from_secs(10));

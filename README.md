@@ -35,8 +35,10 @@ Run `npm test` to run the full Rust workspace test suite (`couch-core` + `deskto
 and `npm run test:tray` to run the Rune desktop & headless UI tests.
 
 For a terminal launch without the tray UI, double-click `Start.cmd` or run
-`.\Start.cmd` in PowerShell (runs the standalone `couch-server` Rust binary until
-Ctrl+C). Server arguments work, for example `.\Start.cmd --pairing-code MyCode123`.
+`.\Start.cmd` in PowerShell. Both `Start.cmd` and `npm start` build and run
+`couch-server` in release mode. The first build can take several minutes.
+Press Ctrl+C to stop the server. To pass a pairing code, run
+`.\Start.cmd --pairing-code MyCode123`.
 
 For manual setup:
 

@@ -1,15 +1,17 @@
 //! Application state, background API requests, and headless preview scenes.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rune::{
-    AppHandle, FileDialogOptions, Pixels, SecretInput, TextEdit, Tray, Tx,
+    AppHandle, FileDialogOptions, LocalTime, Pixels, SecretInput, TextEdit, Tray, Tx,
 };
 
 use crate::api::{
     self, IntegrationsData, MediaLibrariesData, OptionsData, OptionsErrorTab, ProwlarrIndexer,
-    SecretAction,
+    SecretAction, ServerStatusData, TorrentItem,
 };
 use crate::backend::{BackendEvent, BackendProcess};
 use crate::qr::render_qr_pixels;
@@ -21,6 +23,7 @@ pub type FrameMetricsSlot = Arc<Mutex<Option<WindowFrameMetrics>>>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewTab {
     Connect,
+    Downloads,
     Settings,
 }
 
@@ -47,6 +50,8 @@ pub enum DropdownId {
     ProwlarrKeyAction,
     TmdbTokenAction,
     SeedingMode,
+    DownloadFilter,
+    MoveDestination,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +198,249 @@ impl OptionsForm {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmDownloadAction {
+    DeleteData {
+        torrent_id: String,
+        name: String,
+    },
+    RecoverStorage {
+        torrent_id: String,
+        name: String,
+        choice: &'static str,
+        path: String,
+    },
+}
+
+pub struct MoveDownloadForm {
+    pub torrent_id: String,
+    pub torrent_name: String,
+    pub is_finished: bool,
+    pub folder_key: String,
+    pub movies_folder: String,
+    pub tv_folder: String,
+    pub custom_path: TextEdit,
+    pub loading_options: bool,
+    pub busy: bool,
+    pub picking: bool,
+    pub error: String,
+}
+
+pub struct DownloadsState {
+    pub items: Vec<TorrentItem>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub engine_ready: bool,
+    pub engine_error: String,
+    pub move_enabled: bool,
+    pub filter: String,
+    pub busy_torrent_id: Option<String>,
+    pub busy_action: Option<&'static str>,
+    pub error: String,
+    pub action_error: String,
+    pub message: String,
+    pub updated_label: String,
+    pub confirm: Option<ConfirmDownloadAction>,
+    pub moving: Option<MoveDownloadForm>,
+    pub data_gen: u64,
+    pub pending_refresh: bool,
+    pub poller_started: bool,
+    pub poller_stop: Arc<AtomicBool>,
+}
+
+impl Default for DownloadsState {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            loaded: false,
+            loading: false,
+            engine_ready: true,
+            engine_error: String::new(),
+            move_enabled: true,
+            filter: "all".to_string(),
+            busy_torrent_id: None,
+            busy_action: None,
+            error: String::new(),
+            action_error: String::new(),
+            message: String::new(),
+            updated_label: String::new(),
+            confirm: None,
+            moving: None,
+            data_gen: 0,
+            pending_refresh: false,
+            poller_started: false,
+            poller_stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl DownloadsState {
+    pub fn summary(&self) -> (usize, usize, u64, u64) {
+        let mut transferring = 0usize;
+        let mut total_down = 0u64;
+        let mut total_up = 0u64;
+        for item in &self.items {
+            if item.is_transferring() {
+                transferring += 1;
+            }
+            total_down = total_down.saturating_add(item.download_payload_rate);
+            total_up = total_up.saturating_add(item.upload_payload_rate);
+        }
+        (self.items.len(), transferring, total_down, total_up)
+    }
+
+    pub fn filtered_items(&self) -> Vec<&TorrentItem> {
+        self.items
+            .iter()
+            .filter(|t| match self.filter.as_str() {
+                "all" => true,
+                "active" => t.is_transferring(),
+                other => t.state == other,
+            })
+            .collect()
+    }
+
+    pub fn any_action_busy(&self) -> bool {
+        self.busy_torrent_id.is_some()
+            || self
+                .moving
+                .as_ref()
+                .is_some_and(|m| m.busy || m.picking || m.loading_options)
+    }
+
+    /// Invalidates any in-flight poll started before a mutation.
+    pub fn invalidate_inflight_polls(&mut self) {
+        self.data_gen = self.data_gen.wrapping_add(1);
+    }
+
+    /// Applies a completed fetch result if its generation is still current.
+    /// Returns `true` when the caller should immediately kick off a fresh fetch
+    /// (because a mutation occurred while this fetch was in flight or another refresh was queued).
+    pub fn apply_fetch_result(
+        &mut self,
+        fetch_gen: u64,
+        status_res: Result<ServerStatusData, String>,
+        downloads_res: Option<Result<Vec<TorrentItem>, String>>,
+        stamp: String,
+    ) -> bool {
+        self.loading = false;
+        if fetch_gen != self.data_gen {
+            self.pending_refresh = false;
+            return true;
+        }
+
+        if let Ok(st) = status_res {
+            self.engine_ready = st.torrent_engine_ready;
+            self.engine_error = if st.torrent_engine_error.is_empty() {
+                "Downloads are unavailable. Restart Couch Cue and try again.".to_string()
+            } else {
+                st.torrent_engine_error
+            };
+            self.move_enabled = st.torrent_move_enabled;
+        }
+
+        match downloads_res {
+            Some(Ok(items)) => {
+                self.reconcile_ephemeral_ui(&items);
+                self.items = items;
+                self.loaded = true;
+                self.error.clear();
+                self.updated_label = stamp;
+            }
+            Some(Err(err)) => {
+                self.error = err;
+                self.loaded = true;
+            }
+            None => {
+                self.loaded = true;
+                self.error.clear();
+                self.updated_label = stamp;
+            }
+        }
+
+        std::mem::take(&mut self.pending_refresh)
+    }
+
+    /// Drops stale confirmations or move forms when the underlying torrent disappeared
+    /// or its recovery/move eligibility changed.
+    pub fn reconcile_ephemeral_ui(&mut self, items: &[TorrentItem]) {
+        if let Some(ref confirm) = self.confirm {
+            let still_valid = match confirm {
+                ConfirmDownloadAction::DeleteData { torrent_id, .. } => items
+                    .iter()
+                    .find(|t| &t.torrent_id == torrent_id)
+                    .is_some_and(|t| !t.moving && !t.deletion_pending),
+                ConfirmDownloadAction::RecoverStorage {
+                    torrent_id,
+                    choice,
+                    path,
+                    ..
+                } => {
+                    let idx = if *choice == "source" { 0 } else { 1 };
+                    items.iter().find(|t| &t.torrent_id == torrent_id).is_some_and(|t| {
+                        !t.deletion_pending
+                            && !t.recovery_metadata_fetching
+                            && t.recovery_paths.len() == 2
+                            && t.recovery_paths.get(idx).is_some_and(|p| p == path)
+                    })
+                }
+            };
+            if !still_valid {
+                self.confirm = None;
+            }
+        }
+
+        if let Some(ref mv) = self.moving {
+            let still_valid = !self.move_enabled
+                || items
+                    .iter()
+                    .find(|t| t.torrent_id == mv.torrent_id)
+                    .is_some_and(|t| {
+                        !t.moving && !t.deletion_pending && t.recovery_paths.is_empty()
+                    });
+            if !self.move_enabled || !still_valid {
+                if !mv.busy && !mv.picking {
+                    self.moving = None;
+                }
+            }
+        }
+    }
+}
+
+/// Validates that `raw` is a safe absolute directory path before dispatching to the OS shell.
+/// Never permits files or relative paths. When `require_existing` is true, the directory must
+/// also exist on disk.
+pub fn validate_open_directory(raw: &str, require_existing: bool) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Folder path is empty or invalid.".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err("Only absolute folder paths can be opened.".to_string());
+    }
+    match std::fs::metadata(&path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                Ok(path)
+            } else {
+                Err("Only folders can be opened, not files.".to_string())
+            }
+        }
+        Err(_) if !require_existing => Ok(path),
+        Err(_) => Err("Folder does not exist on this computer.".to_string()),
+    }
+}
+
+pub fn current_local_time_label() -> String {
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let lt = LocalTime::at(epoch_ms);
+    format!("{:02}:{:02}:{:02}", lt.hour, lt.minute, lt.second)
+}
+
 pub struct AppState {
     pub app_handle: Option<AppHandle<AppState>>,
     pub backend: BackendProcess,
@@ -217,6 +465,10 @@ pub struct AppState {
 
     pub connections: ConnectionsForm,
     pub options: OptionsForm,
+    /// Last persisted options snapshot returned by the server (kept separate from the editable
+    /// Settings form draft so Downloads open-folder and Move previews always reflect saved paths).
+    pub saved_options: Option<OptionsData>,
+    pub downloads: DownloadsState,
 }
 
 impl AppState {
@@ -246,6 +498,8 @@ impl AppState {
             window_focused: true,
             connections: ConnectionsForm::default(),
             options: OptionsForm::default(),
+            saved_options: None,
+            downloads: DownloadsState::default(),
         }
     }
 
@@ -313,8 +567,18 @@ impl AppState {
             self.ready = true;
             self.error.clear();
             self.set_tray_tooltip("Couch Cue - running");
-            if self.view == ViewTab::Settings {
-                self.ensure_settings_loaded();
+            match self.view {
+                ViewTab::Settings => self.ensure_settings_loaded(),
+                ViewTab::Downloads => {
+                    self.ensure_downloads_loaded();
+                    if !self.options.loaded && !self.options.loading {
+                        self.load_options();
+                    }
+                    self.start_downloads_poller();
+                }
+                ViewTab::Connect => {
+                    self.refresh_downloads(true);
+                }
             }
         }
     }
@@ -323,8 +587,18 @@ impl AppState {
         self.view = view;
         self.toast.clear();
         self.open_dropdown = None;
-        if view == ViewTab::Settings && self.ready {
-            self.ensure_settings_loaded();
+        if self.ready {
+            match view {
+                ViewTab::Settings => self.ensure_settings_loaded(),
+                ViewTab::Downloads => {
+                    self.refresh_downloads(self.downloads.loaded);
+                    if !self.options.loaded && !self.options.loading {
+                        self.load_options();
+                    }
+                    self.start_downloads_poller();
+                }
+                ViewTab::Connect => {}
+            }
         }
     }
 
@@ -392,7 +666,10 @@ impl AppState {
             handle.update(move |s, _| {
                 s.options.loading = false;
                 match result {
-                    Ok(data) => s.options.apply_options(data),
+                    Ok(data) => {
+                        s.saved_options = Some(data.clone());
+                        s.options.apply_options(data);
+                    }
                     Err(err) => s.options.error = err,
                 }
             });
@@ -535,6 +812,7 @@ impl AppState {
         };
 
         let Some(handle) = self.app_handle.clone() else {
+            self.saved_options = Some(payload.clone());
             self.options.apply_options(payload);
             self.options.message =
                 "Settings saved on your computer. Available to every paired device.".to_string();
@@ -550,6 +828,7 @@ impl AppState {
                 s.options.saving = false;
                 match result {
                     Ok(data) => {
+                        s.saved_options = Some(data.clone());
                         s.options.apply_options(data);
                         s.options.message =
                             "Settings saved on your computer. Available to every paired device."
@@ -663,6 +942,670 @@ impl AppState {
         }
     }
 
+    // --- Downloads tab actions & auto-refresh ---
+
+    pub fn ensure_downloads_loaded(&mut self) {
+        if !self.ready || self.shutting_down {
+            return;
+        }
+        if !self.downloads.loading {
+            self.refresh_downloads(self.downloads.loaded);
+        }
+    }
+
+    pub fn start_downloads_poller(&mut self) {
+        if self.downloads.poller_started {
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        self.downloads.poller_started = true;
+        let stop = Arc::clone(&self.downloads.poller_stop);
+        let _ = std::thread::Builder::new()
+            .name("couch-downloads-poll".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_secs(3));
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !handle.is_visible() {
+                        continue;
+                    }
+                    handle.update(|s, _| {
+                        if s.shutting_down {
+                            s.downloads.poller_stop.store(true, Ordering::Release);
+                            return;
+                        }
+                        if s.ready
+                            && s.view == ViewTab::Downloads
+                            && !s.downloads.loading
+                        {
+                            s.refresh_downloads(true);
+                        }
+                    });
+                }
+            });
+    }
+
+    pub fn stop_downloads_poller(&self) {
+        self.downloads.poller_stop.store(true, Ordering::Release);
+    }
+
+    pub fn refresh_downloads(&mut self, silent: bool) {
+        if !self.ready || self.shutting_down {
+            return;
+        }
+        if self.downloads.loading {
+            self.downloads.pending_refresh = true;
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            // Headless demo mode without a live server.
+            self.downloads.loaded = true;
+            self.downloads.error.clear();
+            self.downloads.updated_label = current_local_time_label();
+            return;
+        };
+
+        let fetch_gen = self.downloads.data_gen;
+        self.downloads.loading = true;
+        self.downloads.pending_refresh = false;
+        if !silent {
+            self.downloads.error.clear();
+        }
+        let origin = self.desktop_origin.clone();
+        let code = self.code.clone();
+        let _ = rune::task::spawn("load downloads", move || {
+            let status_res = api::fetch_status(&origin, &code);
+            let downloads_res = match &status_res {
+                Ok(st) if st.torrent_engine_ready => Some(api::fetch_all_downloads(&origin, &code)),
+                Ok(_) => None,
+                Err(_) => Some(api::fetch_all_downloads(&origin, &code)),
+            };
+            let stamp = current_local_time_label();
+            handle.update(move |s, _| {
+                let needs_refetch =
+                    s.downloads
+                        .apply_fetch_result(fetch_gen, status_res, downloads_res, stamp);
+                if needs_refetch && s.ready && !s.shutting_down {
+                    s.refresh_downloads(true);
+                }
+            });
+        });
+    }
+
+    pub fn set_downloads_filter(&mut self, filter: &str) {
+        self.downloads.filter = filter.to_string();
+        self.open_dropdown = None;
+    }
+
+    pub fn pause_or_resume_download(&mut self, torrent_id: String) {
+        if self.downloads.any_action_busy() || !self.ready || self.shutting_down {
+            return;
+        }
+        let Some(item) = self
+            .downloads
+            .items
+            .iter()
+            .find(|t| t.torrent_id == torrent_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        let resume = match item.action.as_deref() {
+            Some("retry" | "resume") => true,
+            Some("pause") => false,
+            _ => item.state == "Paused",
+        };
+
+        self.downloads.action_error.clear();
+        self.downloads.message.clear();
+        self.downloads.confirm = None;
+
+        let Some(handle) = self.app_handle.clone() else {
+            // Headless demo mode.
+            if let Some(t) = self
+                .downloads
+                .items
+                .iter_mut()
+                .find(|t| t.torrent_id == torrent_id)
+            {
+                if resume {
+                    t.pause_reason.clear();
+                    t.error.clear();
+                    t.state = if t.is_finished {
+                        "Seeding".to_string()
+                    } else {
+                        "Downloading".to_string()
+                    };
+                    t.action = Some("pause".to_string());
+                    self.downloads.message = "Download resumed.".to_string();
+                } else {
+                    t.pause_reason = "manual".to_string();
+                    t.state = "Paused".to_string();
+                    t.download_payload_rate = 0;
+                    t.upload_payload_rate = 0;
+                    t.action = Some("resume".to_string());
+                    self.downloads.message = "Download paused.".to_string();
+                }
+            }
+            return;
+        };
+
+        self.downloads.busy_torrent_id = Some(torrent_id.clone());
+        self.downloads.busy_action = Some(if resume { "resume" } else { "pause" });
+        self.downloads.invalidate_inflight_polls();
+        let origin = self.desktop_origin.clone();
+        let code = self.code.clone();
+        let _ = rune::task::spawn("pause/resume download", move || {
+            let res = api::pause_or_resume_download(&origin, &code, &torrent_id, resume);
+            handle.update(move |s, _| {
+                s.downloads.busy_torrent_id = None;
+                s.downloads.busy_action = None;
+                s.downloads.invalidate_inflight_polls();
+                match res {
+                    Ok(msg) => {
+                        s.downloads.message = if msg.message.is_empty() {
+                            if resume {
+                                "Download resumed.".to_string()
+                            } else {
+                                "Download paused.".to_string()
+                            }
+                        } else {
+                            msg.message
+                        };
+                        s.refresh_downloads(true);
+                    }
+                    Err(err) => s.downloads.action_error = err,
+                }
+            });
+        });
+    }
+
+    pub fn request_remove_download(&mut self, torrent_id: String, delete_files: bool) {
+        if self.downloads.any_action_busy() || !self.ready || self.shutting_down {
+            return;
+        }
+        self.open_dropdown = None;
+        self.downloads.action_error.clear();
+        self.downloads.message.clear();
+        if delete_files {
+            let name = self
+                .downloads
+                .items
+                .iter()
+                .find(|t| t.torrent_id == torrent_id)
+                .map(|t| {
+                    if t.name.is_empty() {
+                        "this torrent".to_string()
+                    } else {
+                        t.name.clone()
+                    }
+                })
+                .unwrap_or_else(|| "this torrent".to_string());
+            self.downloads.confirm = Some(ConfirmDownloadAction::DeleteData { torrent_id, name });
+            return;
+        }
+        self.execute_remove_download(torrent_id, false);
+    }
+
+    pub fn request_recover_storage(
+        &mut self,
+        torrent_id: String,
+        choice: &'static str,
+        path: String,
+    ) {
+        if self.downloads.any_action_busy() || !self.ready || self.shutting_down {
+            return;
+        }
+        self.open_dropdown = None;
+        self.downloads.action_error.clear();
+        self.downloads.message.clear();
+        let name = self
+            .downloads
+            .items
+            .iter()
+            .find(|t| t.torrent_id == torrent_id)
+            .map(|t| {
+                if t.name.is_empty() {
+                    "this torrent".to_string()
+                } else {
+                    t.name.clone()
+                }
+            })
+            .unwrap_or_else(|| "this torrent".to_string());
+        self.downloads.confirm = Some(ConfirmDownloadAction::RecoverStorage {
+            torrent_id,
+            name,
+            choice,
+            path,
+        });
+    }
+
+    pub fn cancel_confirm_action(&mut self) {
+        self.downloads.confirm = None;
+    }
+
+    pub fn confirm_pending_action(&mut self) {
+        if self.downloads.any_action_busy() || !self.ready || self.shutting_down {
+            return;
+        }
+        let Some(pending) = self.downloads.confirm.take() else {
+            return;
+        };
+        match pending {
+            ConfirmDownloadAction::DeleteData { torrent_id, .. } => {
+                let eligible = self
+                    .downloads
+                    .items
+                    .iter()
+                    .find(|t| t.torrent_id == torrent_id)
+                    .is_some_and(|t| !t.moving && !t.deletion_pending);
+                if !eligible {
+                    self.downloads.action_error =
+                        "This download changed and can no longer be removed right now.".to_string();
+                    return;
+                }
+                self.execute_remove_download(torrent_id, true);
+            }
+            ConfirmDownloadAction::RecoverStorage {
+                torrent_id,
+                choice,
+                path,
+                ..
+            } => {
+                let idx = if choice == "source" { 0 } else { 1 };
+                let eligible = self
+                    .downloads
+                    .items
+                    .iter()
+                    .find(|t| t.torrent_id == torrent_id)
+                    .is_some_and(|t| {
+                        !t.deletion_pending
+                            && !t.recovery_metadata_fetching
+                            && t.recovery_paths.len() == 2
+                            && t.recovery_paths.get(idx).is_some_and(|p| p == &path)
+                    });
+                if !eligible {
+                    self.downloads.action_error =
+                        "Recovery folders changed. Review the updated folders before confirming."
+                            .to_string();
+                    return;
+                }
+                self.execute_recover_storage(torrent_id, choice);
+            }
+        }
+    }
+
+    fn execute_remove_download(&mut self, torrent_id: String, delete_files: bool) {
+        if self
+            .downloads
+            .moving
+            .as_ref()
+            .is_some_and(|m| m.torrent_id == torrent_id)
+        {
+            self.downloads.moving = None;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            self.downloads
+                .items
+                .retain(|t| t.torrent_id != torrent_id);
+            self.downloads.message = if delete_files {
+                "Torrent and downloaded files removed.".to_string()
+            } else {
+                "Torrent removed. Downloaded files were kept.".to_string()
+            };
+            return;
+        };
+
+        self.downloads.busy_torrent_id = Some(torrent_id.clone());
+        self.downloads.busy_action = Some("remove");
+        self.downloads.invalidate_inflight_polls();
+        let origin = self.desktop_origin.clone();
+        let code = self.code.clone();
+        let _ = rune::task::spawn("remove download", move || {
+            let res = api::remove_download(&origin, &code, &torrent_id, delete_files);
+            handle.update(move |s, _| {
+                s.downloads.busy_torrent_id = None;
+                s.downloads.busy_action = None;
+                s.downloads.invalidate_inflight_polls();
+                match res {
+                    Ok(msg) => {
+                        s.downloads
+                            .items
+                            .retain(|t| t.torrent_id != torrent_id);
+                        s.downloads.message = if msg.message.is_empty() {
+                            "Torrent removed.".to_string()
+                        } else {
+                            msg.message
+                        };
+                        s.refresh_downloads(true);
+                    }
+                    Err(err) => {
+                        s.downloads.action_error = err;
+                        s.refresh_downloads(true);
+                    }
+                }
+            });
+        });
+    }
+
+    fn execute_recover_storage(&mut self, torrent_id: String, choice: &'static str) {
+        let Some(handle) = self.app_handle.clone() else {
+            if let Some(t) = self
+                .downloads
+                .items
+                .iter_mut()
+                .find(|t| t.torrent_id == torrent_id)
+            {
+                t.recovery_paths.clear();
+                t.error.clear();
+                t.state = "Checking files".to_string();
+            }
+            self.downloads.message = "Rechecking files in the selected folder.".to_string();
+            return;
+        };
+
+        self.downloads.busy_torrent_id = Some(torrent_id.clone());
+        self.downloads.busy_action = Some("recover");
+        self.downloads.invalidate_inflight_polls();
+        let origin = self.desktop_origin.clone();
+        let code = self.code.clone();
+        let _ = rune::task::spawn("recover storage", move || {
+            let res = api::recover_storage(&origin, &code, &torrent_id, choice);
+            handle.update(move |s, _| {
+                s.downloads.busy_torrent_id = None;
+                s.downloads.busy_action = None;
+                s.downloads.invalidate_inflight_polls();
+                match res {
+                    Ok(msg) => {
+                        s.downloads.message = msg.message;
+                        s.refresh_downloads(true);
+                    }
+                    Err(err) => s.downloads.action_error = err,
+                }
+            });
+        });
+    }
+
+    pub fn open_move_dialog(&mut self, torrent_id: String) {
+        if self.downloads.any_action_busy()
+            || !self.downloads.move_enabled
+            || !self.ready
+            || self.shutting_down
+        {
+            return;
+        }
+        let Some(item) = self
+            .downloads
+            .items
+            .iter()
+            .find(|t| {
+                t.torrent_id == torrent_id
+                    && !t.moving
+                    && !t.deletion_pending
+                    && t.recovery_paths.is_empty()
+            })
+            .cloned()
+        else {
+            return;
+        };
+        self.open_dropdown = None;
+        self.downloads.confirm = None;
+        self.downloads.action_error.clear();
+        self.downloads.message.clear();
+
+        let (movies_folder, tv_folder) = self
+            .saved_options
+            .as_ref()
+            .map(|o| (o.movies_folder.trim().to_string(), o.tv_folder.trim().to_string()))
+            .unwrap_or_default();
+        let default_key = if !movies_folder.is_empty() {
+            "moviesFolder"
+        } else if !tv_folder.is_empty() {
+            "tvFolder"
+        } else {
+            "custom"
+        };
+
+        let is_live = self.app_handle.is_some();
+        self.downloads.moving = Some(MoveDownloadForm {
+            torrent_id: item.torrent_id.clone(),
+            torrent_name: if item.name.is_empty() {
+                "Torrent".to_string()
+            } else {
+                item.name
+            },
+            is_finished: item.is_finished,
+            folder_key: default_key.to_string(),
+            movies_folder,
+            tv_folder,
+            custom_path: TextEdit::new(""),
+            loading_options: is_live,
+            busy: false,
+            picking: false,
+            error: String::new(),
+        });
+
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        let target_id = item.torrent_id;
+        let origin = self.desktop_origin.clone();
+        let code = self.code.clone();
+        let _ = rune::task::spawn("load move options", move || {
+            let opts_res = api::fetch_options(&origin, &code);
+            let status_res = api::fetch_status(&origin, &code);
+            handle.update(move |s, _| {
+                if let Ok(st) = status_res {
+                    s.downloads.move_enabled = st.torrent_move_enabled;
+                }
+                let Some(mv) = s.downloads.moving.as_mut() else {
+                    return;
+                };
+                if mv.torrent_id != target_id {
+                    return;
+                }
+                mv.loading_options = false;
+                match opts_res {
+                    Ok(opts) => {
+                        let movies = opts.movies_folder.trim().to_string();
+                        let tv = opts.tv_folder.trim().to_string();
+                        s.saved_options = Some(opts);
+                        mv.movies_folder = movies;
+                        mv.tv_folder = tv;
+                        mv.folder_key = if !mv.movies_folder.is_empty() {
+                            "moviesFolder".to_string()
+                        } else if !mv.tv_folder.is_empty() {
+                            "tvFolder".to_string()
+                        } else {
+                            "custom".to_string()
+                        };
+                        mv.error.clear();
+                    }
+                    Err(err) => {
+                        mv.error = err;
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn close_move_dialog(&mut self) {
+        if self.downloads.moving.as_ref().is_some_and(|m| m.busy) {
+            return;
+        }
+        self.open_dropdown = None;
+        self.downloads.moving = None;
+    }
+
+    pub fn browse_move_folder(&mut self, tx: &mut Tx) {
+        if self.downloads.any_action_busy() {
+            return;
+        }
+        let Some(mv) = self.downloads.moving.as_mut() else {
+            return;
+        };
+        self.open_dropdown = None;
+        mv.error.clear();
+        mv.picking = true;
+
+        let current = mv.custom_path.text.trim();
+        let directory = if current.is_empty() {
+            None
+        } else {
+            let pb = PathBuf::from(current);
+            pb.is_dir().then_some(pb)
+        };
+        let opts = FileDialogOptions {
+            title: "Choose destination folder on this computer".to_string(),
+            directory,
+            ..Default::default()
+        };
+        tx.open_folder(opts, move |s: &mut AppState, result, _| {
+            let Some(mv) = s.downloads.moving.as_mut() else {
+                return;
+            };
+            mv.picking = false;
+            match result {
+                Ok(Some(path)) => {
+                    mv.custom_path = TextEdit::new(path.to_string_lossy().into_owned());
+                    mv.error.clear();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    mv.error = err.to_string();
+                }
+            }
+        });
+    }
+
+    pub fn submit_move_download(&mut self) {
+        if self.downloads.any_action_busy() || !self.ready || self.shutting_down {
+            return;
+        }
+        if !self.downloads.move_enabled {
+            if let Some(mv) = self.downloads.moving.as_mut() {
+                mv.error =
+                    "Folder moves are unavailable. Restart Couch Cue and try again.".to_string();
+            }
+            return;
+        }
+
+        let Some((torrent_id, folder_key, custom, resolved_preview)) =
+            self.downloads.moving.as_ref().map(|mv| {
+                let custom = mv.custom_path.text.trim().to_string();
+                let preview = match mv.folder_key.as_str() {
+                    "moviesFolder" => mv.movies_folder.trim().to_string(),
+                    "tvFolder" => mv.tv_folder.trim().to_string(),
+                    _ => custom.clone(),
+                };
+                (mv.torrent_id.clone(), mv.folder_key.clone(), custom, preview)
+            })
+        else {
+            return;
+        };
+
+        self.open_dropdown = None;
+
+        // Revalidate torrent existence and eligibility before submitting.
+        let eligible = self
+            .downloads
+            .items
+            .iter()
+            .find(|t| t.torrent_id == torrent_id)
+            .is_some_and(|t| !t.moving && !t.deletion_pending && t.recovery_paths.is_empty());
+        if !eligible {
+            self.downloads.moving = None;
+            self.downloads.action_error =
+                "This download changed and cannot be moved right now.".to_string();
+            return;
+        }
+
+        if resolved_preview.is_empty() {
+            if let Some(mv) = self.downloads.moving.as_mut() {
+                mv.error = "Choose a destination folder.".to_string();
+            }
+            return;
+        }
+
+        let Some(handle) = self.app_handle.clone() else {
+            // Headless demo mode.
+            if let Some(t) = self
+                .downloads
+                .items
+                .iter_mut()
+                .find(|t| t.torrent_id == torrent_id)
+            {
+                if t.is_finished {
+                    t.download_location = resolved_preview.clone();
+                } else {
+                    t.move_completed = true;
+                    t.move_completed_path = resolved_preview.clone();
+                }
+            }
+            self.downloads.moving = None;
+            self.downloads.message = format!("Destination updated to {resolved_preview}.");
+            return;
+        };
+
+        if let Some(mv) = self.downloads.moving.as_mut() {
+            mv.busy = true;
+            mv.error.clear();
+        }
+        self.downloads.invalidate_inflight_polls();
+        let origin = self.desktop_origin.clone();
+        let code = self.code.clone();
+        let _ = rune::task::spawn("move download", move || {
+            let custom_ref = if folder_key == "custom" {
+                Some(custom.as_str())
+            } else {
+                None
+            };
+            let res = api::move_download(&origin, &code, &torrent_id, &folder_key, custom_ref);
+            handle.update(move |s, _| {
+                s.downloads.invalidate_inflight_polls();
+                match res {
+                    Ok(msg) => {
+                        s.downloads.moving = None;
+                        s.downloads.message = if msg.message.is_empty() {
+                            "Move requested.".to_string()
+                        } else {
+                            msg.message
+                        };
+                        s.refresh_downloads(true);
+                    }
+                    Err(err) => {
+                        if let Some(mv) = s.downloads.moving.as_mut() {
+                            mv.busy = false;
+                            mv.error = err;
+                        } else {
+                            s.downloads.action_error = err;
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn open_local_folder(&mut self, path: &str, tx: &mut Tx) {
+        self.downloads.action_error.clear();
+        let require_existing = self.app_handle.is_some();
+        match validate_open_directory(path, require_existing) {
+            Ok(valid) => {
+                if let Err(err) = tx.open_path(&valid) {
+                    self.downloads.action_error = format!("Could not open folder: {err}");
+                }
+            }
+            Err(err) => {
+                self.downloads.action_error = err;
+            }
+        }
+    }
+
     // --- Headless preview & test scenes ---
 
     pub fn populate_sample_ready(&mut self) {
@@ -686,7 +1629,7 @@ impl AppState {
             prowlarr_api_key_set: false,
             tmdb_read_access_token_set: true,
         });
-        self.options.apply_options(OptionsData {
+        let sample_opts = OptionsData {
             download_folder: r"C:\Users\gmars\Downloads\CouchCue".to_string(),
             movies_folder: r"D:\Media\Movies".to_string(),
             tv_folder: r"D:\Media\TV Shows".to_string(),
@@ -695,7 +1638,98 @@ impl AppState {
             max_downloads: 3,
             seeding_mode: "ratio".to_string(),
             seed_ratio: 1.0,
-        });
+        };
+        self.saved_options = Some(sample_opts.clone());
+        self.options.apply_options(sample_opts);
+        self.populate_sample_downloads();
+    }
+
+    pub fn populate_sample_downloads(&mut self) {
+        self.downloads = DownloadsState {
+            items: vec![
+                TorrentItem {
+                    torrent_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                    name: "Dune.Part.Two.2024.1080p.BluRay.x264".to_string(),
+                    action: Some("pause".to_string()),
+                    state: "Downloading".to_string(),
+                    progress: 64.2,
+                    download_payload_rate: 8_540_000,
+                    upload_payload_rate: 420_000,
+                    eta: Some(215),
+                    total_wanted: 2_684_354_560,
+                    total_done: 1_723_355_627,
+                    num_peers: 18,
+                    num_seeds: 42,
+                    is_finished: false,
+                    download_location: r"C:\Users\gmars\Downloads\CouchCue\.couchcue-staging\aaaa"
+                        .to_string(),
+                    move_completed: true,
+                    move_completed_path: r"D:\Media\Movies".to_string(),
+                    ratio: 0.14,
+                    kind: "movie".to_string(),
+                    ..Default::default()
+                },
+                TorrentItem {
+                    torrent_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                    name: "Severance.S02.1080p.WEB-DL.DDP5.1".to_string(),
+                    action: Some("pause".to_string()),
+                    state: "Seeding".to_string(),
+                    progress: 100.0,
+                    download_payload_rate: 0,
+                    upload_payload_rate: 1_250_000,
+                    eta: None,
+                    total_wanted: 8_912_896_000,
+                    total_done: 8_912_896_000,
+                    num_peers: 5,
+                    num_seeds: 19,
+                    is_finished: true,
+                    download_location: r"D:\Media\TV Shows".to_string(),
+                    move_completed: true,
+                    move_completed_path: r"D:\Media\TV Shows".to_string(),
+                    ratio: 0.72,
+                    kind: "tv".to_string(),
+                    ..Default::default()
+                },
+                TorrentItem {
+                    torrent_id: "cccccccccccccccccccccccccccccccccccccccc".to_string(),
+                    name: "The.Holdovers.2023.1080p.WEBRip".to_string(),
+                    action: Some("resume".to_string()),
+                    state: "Paused".to_string(),
+                    progress: 100.0,
+                    download_payload_rate: 0,
+                    upload_payload_rate: 0,
+                    eta: None,
+                    total_wanted: 2_147_483_648,
+                    total_done: 2_147_483_648,
+                    num_peers: 0,
+                    num_seeds: 0,
+                    is_finished: true,
+                    download_location: r"D:\Media\Movies".to_string(),
+                    move_completed: true,
+                    move_completed_path: r"D:\Media\Movies".to_string(),
+                    pause_reason: "ratio".to_string(),
+                    ratio: 1.02,
+                    kind: "movie".to_string(),
+                    ..Default::default()
+                },
+            ],
+            loaded: true,
+            loading: false,
+            engine_ready: true,
+            engine_error: String::new(),
+            move_enabled: true,
+            filter: "all".to_string(),
+            updated_label: "02:15:00".to_string(),
+            ..Default::default()
+        };
+    }
+
+    pub fn scene_downloads(&mut self, empty: bool) {
+        self.populate_sample_ready();
+        self.view = ViewTab::Downloads;
+        if empty {
+            self.downloads.items.clear();
+        }
     }
 
     pub fn scene_starting(&mut self) {

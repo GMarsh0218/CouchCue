@@ -115,6 +115,107 @@ pub struct IntegrationTestResult {
     pub warnings: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerStatusData {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub torrent_engine_ready: bool,
+    #[serde(default)]
+    pub torrent_engine_error: String,
+    #[serde(default)]
+    pub can_manage_folders: bool,
+    #[serde(default)]
+    pub torrent_move_enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct TorrentItem {
+    #[serde(default)]
+    pub torrent_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub progress: f64,
+    #[serde(default)]
+    pub download_payload_rate: u64,
+    #[serde(default)]
+    pub upload_payload_rate: u64,
+    #[serde(default)]
+    pub eta: Option<u64>,
+    #[serde(default)]
+    pub total_wanted: u64,
+    #[serde(default)]
+    pub total_done: u64,
+    #[serde(default)]
+    pub num_peers: u32,
+    #[serde(default)]
+    pub num_seeds: u32,
+    #[serde(default)]
+    pub is_finished: bool,
+    #[serde(default)]
+    pub deletion_pending: bool,
+    #[serde(default)]
+    pub moving: bool,
+    #[serde(default)]
+    pub moving_to: String,
+    #[serde(default)]
+    pub download_location: String,
+    #[serde(default)]
+    pub move_completed: bool,
+    #[serde(default)]
+    pub move_completed_path: String,
+    #[serde(default)]
+    pub pause_reason: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub recovery_paths: Vec<String>,
+    #[serde(default)]
+    pub recovery_metadata_fetching: bool,
+    #[serde(default)]
+    pub recovery_metadata_error: String,
+    #[serde(default)]
+    pub ratio: f64,
+    #[serde(default)]
+    pub total_payload_download: u64,
+    #[serde(default)]
+    pub total_payload_upload: u64,
+    #[serde(default)]
+    pub kind: String,
+}
+
+impl TorrentItem {
+    pub fn is_transferring(&self) -> bool {
+        self.download_payload_rate > 0 || self.upload_payload_rate > 0
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct TorrentListData {
+    #[serde(default)]
+    pub items: Vec<TorrentItem>,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct ActionMessageData {
+    #[serde(default)]
+    pub message: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecretAction {
     Keep,
@@ -146,11 +247,23 @@ pub fn validate_desktop_origin(raw: &str) -> Option<String> {
     Some(format!("http://127.0.0.1:{port}"))
 }
 
-/// Checks whether `(method, path)` is permitted by the desktop settings allowlist.
+/// Checks whether `(method, path)` is permitted by the desktop API allowlist.
 pub fn is_allowed_request(method: &str, path: &str) -> bool {
+    if method == "GET" {
+        if let Some(offset) = path.strip_prefix("/downloads?offset=") {
+            return !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit());
+        }
+    }
     matches!(
         (method, path),
-        ("GET" | "POST", "/options")
+        ("GET", "/status")
+            | ("GET", "/downloads")
+            | ("POST", "/downloads/pause")
+            | ("POST", "/downloads/resume")
+            | ("POST", "/downloads/move")
+            | ("POST", "/downloads/remove")
+            | ("POST", "/downloads/recover-storage")
+            | ("GET" | "POST", "/options")
             | ("GET", "/media-libraries")
             | ("GET" | "POST", "/integrations")
             | ("POST", "/integrations/test")
@@ -261,6 +374,179 @@ pub fn test_integration(
     let body = serde_json::to_string(&json!({ "provider": provider })).map_err(|e| e.to_string())?;
     let val = request_json(origin, code, "POST", "/integrations/test", Some(&body))?;
     serde_json::from_value(val).map_err(|e| format!("Invalid test payload: {e}"))
+}
+
+pub fn fetch_status(origin: &str, code: &str) -> Result<ServerStatusData, String> {
+    let val = request_json(origin, code, "GET", "/status", None)?;
+    serde_json::from_value(val).map_err(|e| format!("Invalid status payload: {e}"))
+}
+
+pub fn fetch_all_downloads(origin: &str, code: &str) -> Result<Vec<TorrentItem>, String> {
+    collect_downloads_pages(|offset| {
+        let path = format!("/downloads?offset={offset}");
+        let val = request_json(origin, code, "GET", &path, None)?;
+        serde_json::from_value(val).map_err(|e| format!("Invalid downloads payload: {e}"))
+    })
+}
+
+/// Collects paginated `/downloads` pages until the server's advertised `total` is reached.
+/// Deduplicates by `torrent_id` keeping the latest record (matching the web UI), and returns
+/// an explicit error if the server stops making progress before `total` is reached.
+pub fn collect_downloads_pages(
+    mut fetch_page: impl FnMut(usize) -> Result<TorrentListData, String>,
+) -> Result<Vec<TorrentItem>, String> {
+    const MAX_PAGES: usize = 10_000;
+    let mut offset = 0usize;
+    let mut all: Vec<TorrentItem> = Vec::new();
+    let mut index_by_id: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+
+    for _ in 0..MAX_PAGES {
+        let page = fetch_page(offset)?;
+        let count = page.items.len();
+        for item in page.items {
+            if let Some(&idx) = index_by_id.get(&item.torrent_id) {
+                all[idx] = item;
+            } else {
+                let idx = all.len();
+                index_by_id.insert(item.torrent_id.clone(), idx);
+                all.push(item);
+            }
+        }
+        offset = offset.saturating_add(count);
+        if offset >= page.total {
+            return Ok(all);
+        }
+        if count == 0 {
+            return Err("Incomplete downloads list received from server.".to_string());
+        }
+    }
+
+    Err("Too many download pages returned by server.".to_string())
+}
+
+pub fn pause_or_resume_download(
+    origin: &str,
+    code: &str,
+    torrent_id: &str,
+    resume: bool,
+) -> Result<ActionMessageData, String> {
+    let path = if resume {
+        "/downloads/resume"
+    } else {
+        "/downloads/pause"
+    };
+    let body =
+        serde_json::to_string(&json!({ "torrentId": torrent_id })).map_err(|e| e.to_string())?;
+    let val = request_json(origin, code, "POST", path, Some(&body))?;
+    serde_json::from_value(val).map_err(|e| format!("Invalid download action response: {e}"))
+}
+
+pub fn remove_download(
+    origin: &str,
+    code: &str,
+    torrent_id: &str,
+    delete_files: bool,
+) -> Result<ActionMessageData, String> {
+    let payload = if delete_files {
+        json!({ "torrentId": torrent_id, "deleteFiles": true })
+    } else {
+        json!({ "torrentId": torrent_id })
+    };
+    let body = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let val = request_json(origin, code, "POST", "/downloads/remove", Some(&body))?;
+    serde_json::from_value(val).map_err(|e| format!("Invalid remove response: {e}"))
+}
+
+pub fn move_download(
+    origin: &str,
+    code: &str,
+    torrent_id: &str,
+    folder: &str,
+    custom_destination: Option<&str>,
+) -> Result<ActionMessageData, String> {
+    let payload = if folder == "custom" {
+        json!({
+            "torrentId": torrent_id,
+            "folder": "custom",
+            "destination": custom_destination.unwrap_or(""),
+        })
+    } else {
+        json!({
+            "torrentId": torrent_id,
+            "folder": folder,
+        })
+    };
+    let body = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let val = request_json(origin, code, "POST", "/downloads/move", Some(&body))?;
+    serde_json::from_value(val).map_err(|e| format!("Invalid move response: {e}"))
+}
+
+pub fn recover_storage(
+    origin: &str,
+    code: &str,
+    torrent_id: &str,
+    choice: &str,
+) -> Result<ActionMessageData, String> {
+    let body = serde_json::to_string(&json!({
+        "torrentId": torrent_id,
+        "choice": choice,
+    }))
+    .map_err(|e| e.to_string())?;
+    let val = request_json(origin, code, "POST", "/downloads/recover-storage", Some(&body))?;
+    serde_json::from_value(val).map_err(|e| format!("Invalid recovery response: {e}"))
+}
+
+/// Formats a byte count into a compact human-readable label (`0 B`, `1.2 KB`, `45.3 MB`, `2.4 GB`).
+pub fn format_bytes(value: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut n = value as f64;
+    let mut unit = 0usize;
+    while n >= 1024.0 && unit + 1 < UNITS.len() {
+        n /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value} B")
+    } else {
+        format!("{n:.1} {}", UNITS[unit])
+    }
+}
+
+/// Formats remaining download seconds into a compact ETA string (`12 min`, `1h 24m`, `2d 3h`).
+pub fn format_eta(seconds: Option<u64>) -> String {
+    let Some(sec) = seconds.filter(|&s| s > 0) else {
+        return "—".to_string();
+    };
+    let minutes = sec.div_ceil(60);
+    if minutes < 60 {
+        format!("{minutes} min")
+    } else if minutes < 1440 {
+        format!("{}h {}m", minutes / 60, minutes % 60)
+    } else {
+        format!("{}d {}h", minutes / 1440, (minutes % 1440) / 60)
+    }
+}
+
+/// Formats a torrent `pause_reason` code into a user-facing description.
+pub fn format_pause_reason(reason: &str) -> Option<String> {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = match trimmed {
+        "manual" => "Paused by you.".to_string(),
+        "ratio" | "ratio_reached" => "Target share ratio reached.".to_string(),
+        "seeding_stopped" => "Sharing stopped by your preference.".to_string(),
+        other => other.replace('_', " "),
+    };
+    if trimmed.to_ascii_lowercase().contains("ratio") {
+        Some(format!(
+            "{base} · Resume to continue sharing beyond the target ratio."
+        ))
+    } else {
+        Some(base)
+    }
 }
 
 /// Validates and constructs the `/api/integrations` POST payload matching `IntegrationSettings.jsx`.
@@ -409,6 +695,15 @@ mod tests {
 
     #[test]
     fn allowlist_rejects_disallowed_endpoints_and_methods() {
+        assert!(is_allowed_request("GET", "/status"));
+        assert!(is_allowed_request("GET", "/downloads"));
+        assert!(is_allowed_request("GET", "/downloads?offset=0"));
+        assert!(is_allowed_request("GET", "/downloads?offset=100"));
+        assert!(is_allowed_request("POST", "/downloads/pause"));
+        assert!(is_allowed_request("POST", "/downloads/resume"));
+        assert!(is_allowed_request("POST", "/downloads/move"));
+        assert!(is_allowed_request("POST", "/downloads/remove"));
+        assert!(is_allowed_request("POST", "/downloads/recover-storage"));
         assert!(is_allowed_request("GET", "/options"));
         assert!(is_allowed_request("POST", "/options"));
         assert!(is_allowed_request("GET", "/media-libraries"));
@@ -417,7 +712,12 @@ mod tests {
         assert!(is_allowed_request("POST", "/integrations/test"));
 
         for (path, method) in [
-            ("/downloads/remove", "POST"),
+            ("/downloads", "POST"),
+            ("/downloads/remove", "GET"),
+            ("/downloads?offset=", "GET"),
+            ("/downloads?offset=abc", "GET"),
+            ("/downloads?other=1", "GET"),
+            ("/selections", "POST"),
             ("/media-libraries", "POST"),
             ("/integrations/test", "GET"),
             ("/integrations", "DELETE"),
@@ -429,6 +729,96 @@ mod tests {
             );
             assert!(request_json("http://127.0.0.1:8765", "123456", method, path, None).is_err());
         }
+    }
+
+    #[test]
+    fn formats_bytes_eta_and_pause_reasons() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_bytes(2_684_354_560), "2.5 GB");
+
+        assert_eq!(format_eta(None), "—");
+        assert_eq!(format_eta(Some(0)), "—");
+        assert_eq!(format_eta(Some(30)), "1 min");
+        assert_eq!(format_eta(Some(750)), "13 min");
+        assert_eq!(format_eta(Some(5400)), "1h 30m");
+        assert_eq!(format_eta(Some(90_000)), "1d 1h");
+
+        assert_eq!(format_pause_reason(""), None);
+        assert_eq!(
+            format_pause_reason("manual").as_deref(),
+            Some("Paused by you.")
+        );
+        assert_eq!(
+            format_pause_reason("ratio").as_deref(),
+            Some("Target share ratio reached. · Resume to continue sharing beyond the target ratio.")
+        );
+        assert_eq!(
+            format_pause_reason("seeding_stopped").as_deref(),
+            Some("Sharing stopped by your preference.")
+        );
+    }
+
+    #[test]
+    fn pagination_prefers_latest_duplicate_and_rejects_truncation() {
+        let mut calls = 0usize;
+        let items = collect_downloads_pages(|offset| {
+            calls += 1;
+            match offset {
+                0 => Ok(TorrentListData {
+                    items: vec![
+                        TorrentItem {
+                            torrent_id: "aaa".to_string(),
+                            name: "Old".to_string(),
+                            progress: 10.0,
+                            ..Default::default()
+                        },
+                        TorrentItem {
+                            torrent_id: "bbb".to_string(),
+                            name: "Second".to_string(),
+                            progress: 50.0,
+                            ..Default::default()
+                        },
+                    ],
+                    total: 3,
+                    limit: 2,
+                    offset: 0,
+                }),
+                2 => Ok(TorrentListData {
+                    items: vec![TorrentItem {
+                        torrent_id: "aaa".to_string(),
+                        name: "Updated".to_string(),
+                        progress: 25.0,
+                        ..Default::default()
+                    }],
+                    total: 3,
+                    limit: 2,
+                    offset: 2,
+                }),
+                other => panic!("unexpected offset {other}"),
+            }
+        })
+        .expect("complete pagination");
+        assert_eq!(calls, 2);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].torrent_id, "aaa");
+        assert_eq!(items[0].name, "Updated");
+        assert!((items[0].progress - 25.0).abs() < 1e-6);
+        assert_eq!(items[1].torrent_id, "bbb");
+
+        // Server advertising total > 0 but returning empty page must error instead of truncating.
+        let err = collect_downloads_pages(|_| {
+            Ok(TorrentListData {
+                items: vec![],
+                total: 5,
+                limit: 100,
+                offset: 0,
+            })
+        })
+        .unwrap_err();
+        assert!(err.contains("Incomplete"));
     }
 
     #[test]

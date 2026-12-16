@@ -57,6 +57,8 @@ fn main() {
                 s.populate_sample_ready();
                 s.view = ViewTab::Connect;
             }),
+            ("downloads", |s: &mut AppState| s.scene_downloads(false)),
+            ("downloads-empty", |s: &mut AppState| s.scene_downloads(true)),
             ("starting", |s: &mut AppState| s.scene_starting()),
             ("error", |s: &mut AppState| s.scene_error()),
             ("settings-connections", |s: &mut AppState| {
@@ -141,10 +143,18 @@ fn main() {
     drop(tray_slot.lock().unwrap_or_else(|e| e.into_inner()).take());
 }
 
-fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+pub(crate) fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         Key::Escape if s.open_dropdown.is_some() => {
             s.open_dropdown = None;
+            true
+        }
+        Key::Escape if s.view == ViewTab::Downloads && s.downloads.confirm.is_some() => {
+            s.cancel_confirm_action();
+            true
+        }
+        Key::Escape if s.view == ViewTab::Downloads && s.downloads.moving.is_some() => {
+            s.close_move_dialog();
             true
         }
         Key::Command('w') => {
@@ -174,6 +184,7 @@ fn on_reopen(s: &mut AppState, has_visible_windows: bool, _tx: &mut Tx) -> bool 
 fn on_quit_cleanup(s: &mut AppState, cleanup: QuitCleanup, _tx: &mut Tx) {
     s.shutting_down = true;
     s.ready = false;
+    s.stop_downloads_poller();
     s.set_tray_tooltip("Couch Cue - stopping");
 
     if s.backend.is_stopped() {
@@ -201,6 +212,7 @@ fn install_tray(
 ) {
     let menu = vec![
         TrayItem::action("connect", "Show connect code"),
+        TrayItem::action("downloads", "Downloads"),
         TrayItem::action("settings", "Settings"),
         TrayItem::Separator,
         TrayItem::action("quit", "Quit Couch Cue"),
@@ -219,6 +231,7 @@ fn install_tray(
         }
         TrayEvent::Menu(id) => match id.as_str() {
             "connect" => show_view(&cb_handle, &cb_tray, &cb_frame, ViewTab::Connect, None),
+            "downloads" => show_view(&cb_handle, &cb_tray, &cb_frame, ViewTab::Downloads, None),
             "settings" => show_view(&cb_handle, &cb_tray, &cb_frame, ViewTab::Settings, None),
             "quit" => cb_handle.request_quit(),
             _ => {}
