@@ -559,6 +559,11 @@ impl TorrentEngine {
         &self.session
     }
 
+    #[cfg(test)]
+    pub(crate) fn session_dir(&self) -> &Path {
+        self.session_dir.path()
+    }
+
     fn ensure_running(&self) -> Result<(), TorrentError> {
         if !self.is_ready() {
             let msg = self.error.lock().clone();

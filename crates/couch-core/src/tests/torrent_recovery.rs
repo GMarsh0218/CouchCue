@@ -125,6 +125,19 @@ async fn restart_uses_verified_pieces_but_recovery_and_readd_recheck() {
     assert_eq!(Path::new(&cached), dest);
     recovered.remove(&id, false).await.unwrap();
     assert_eq!(recovered.session().with_torrents(|it| it.count()), 0);
+    // Tamper with the kept payload (same length) and leave a stale complete bitmap
+    // to prove re-adding invalidates session bitmaps and rechecks disk.
+    fs::write(&file, b"xxxx").unwrap();
+    let bitv = recovered.session_dir().join(format!("{id}.bitv"));
+    fs::write(&bitv, [0x80]).unwrap();
+    recovered.add(source(b"done.bin"), "movie").await.unwrap();
+    assert!(!initialized(&recovered).await);
+
+    // Restoring valid bytes with a stale empty bitmap must also recheck disk.
+    recovered.remove(&id, false).await.unwrap();
+    assert_eq!(recovered.session().with_torrents(|it| it.count()), 0);
+    fs::write(&file, b"data").unwrap();
+    fs::write(&bitv, [0x00]).unwrap();
     recovered.add(source(b"done.bin"), "movie").await.unwrap();
     assert!(initialized(&recovered).await);
     recovered.remove(&id, true).await.unwrap();
