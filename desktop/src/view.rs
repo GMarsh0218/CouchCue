@@ -609,12 +609,65 @@ fn downloads_panel(
                     )),
                 );
 
+            let advanced_toggle = row()
+                .key("downloads-advanced-toggle")
+                .role("checkbox")
+                .label("Advanced download options")
+                .a11y_selected(d.show_advanced)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .items_center()
+                .gap(7.0)
+                .px(6.0)
+                .py(6.0)
+                .radius(6.0)
+                .hover(pal.surface)
+                .focus_ring(2.0, 2.0, pal.focus_ring)
+                .on_press(|s: &mut AppState| s.toggle_downloads_advanced())
+                .child(
+                    el().size(15.0, 15.0)
+                        .radius(4.0)
+                        .center()
+                        .fill(if d.show_advanced {
+                            pal.primary_fill
+                        } else {
+                            pal.card
+                        })
+                        .border(
+                            1.0,
+                            if d.show_advanced {
+                                pal.primary_fill
+                            } else {
+                                pal.border_input
+                            },
+                        )
+                        .a11y_hidden()
+                        .child(
+                            text(if d.show_advanced { "✓" } else { "" })
+                                .font(t::BADGE)
+                                .color(pal.on_primary),
+                        ),
+                )
+                .child(
+                    text("Advanced download options")
+                        .font(t::SMALL)
+                        .color(if d.show_advanced { pal.green } else { pal.muted })
+                        .a11y_hidden(),
+                );
+
+            let toolbar_controls = row()
+                .items_center()
+                .flex_wrap()
+                .gap(12.0)
+                .child(filter_control)
+                .child(advanced_toggle);
+
             let toolbar = if narrow {
                 col()
                     .key("downloads-toolbar")
                     .w_full()
                     .gap(8.0)
-                    .child(filter_control)
+                    .child(toolbar_controls)
                     .child(
                         text(updated_text)
                             .key("downloads-updated")
@@ -629,8 +682,9 @@ fn downloads_panel(
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap(12.0)
-                    .child(filter_control)
+                    .flex_wrap()
+                    .gap(10.0)
+                    .child(toolbar_controls)
                     .child(
                         text(updated_text)
                             .key("downloads-updated")
@@ -1028,6 +1082,32 @@ fn move_download_card(
     )
 }
 
+fn media_sleeve_icon(kind: api::MediaKind, fg: Color) -> El {
+    match kind {
+        api::MediaKind::Movie => row()
+            .size(20.0, 15.0)
+            .radius(2.5)
+            .border(1.4, fg.alpha(0.9))
+            .items_stretch()
+            .justify_between()
+            .px(3.5)
+            .child(el().w(1.2).h_full().fill(fg.alpha(0.75)))
+            .child(el().w(1.2).h_full().fill(fg.alpha(0.75))),
+        api::MediaKind::Tv => col()
+            .items_center()
+            .gap(2.0)
+            .child(
+                el().size(20.0, 13.0)
+                    .radius(2.5)
+                    .border(1.4, fg.alpha(0.9)),
+            )
+            .child(el().size(10.0, 1.5).radius(1.0).fill(fg.alpha(0.8))),
+        api::MediaKind::Media => text("↓")
+            .font(t::SLEEVE_ICON)
+            .color(fg.alpha(0.9)),
+    }
+}
+
 fn torrent_card(
     s: &AppState,
     t: &TorrentItem,
@@ -1040,12 +1120,9 @@ fn torrent_card(
     let progress = t.progress.clamp(0.0, 100.0);
     let frac = (progress / 100.0) as f32;
 
-    let display_name = if t.name.is_empty() {
-        "Waiting for metadata…".to_string()
-    } else {
-        t.name.clone()
-    };
-    let a11y_name = display_name.clone();
+    let parsed = api::parse_release_name(&t.name, &t.kind);
+    let dest = api::transfer_destination(t);
+    let a11y_name = parsed.title.clone();
     let state_label = if t.state.is_empty() {
         "Unknown"
     } else {
@@ -1054,150 +1131,393 @@ fn torrent_card(
 
     let is_error = state_label == "Error" || state_label == "Deleting";
     let is_paused = state_label == "Paused" || state_label == "Queued";
-    let (badge_bg, badge_fg) = if is_error {
-        (pal.error_bg, pal.error_text)
+    let is_downloading = state_label == "Downloading";
+    let is_seeding = state_label == "Seeding";
+
+    let (badge_bg, badge_fg, dot_color) = if is_error {
+        (pal.error_bg, pal.error_text, pal.error_text)
     } else if is_paused {
-        (pal.badge_muted_bg, pal.badge_muted_text)
+        (pal.badge_muted_bg, pal.badge_muted_text, pal.muted)
     } else {
-        (pal.badge_bg, pal.badge_text)
+        (pal.badge_bg, pal.badge_text, pal.progress_fill)
     };
+
+    let sleeve_bg = if is_error {
+        pal.sleeve_error
+    } else if parsed.media_kind == api::MediaKind::Tv {
+        pal.sleeve_tv
+    } else {
+        pal.sleeve_movie
+    };
+    let sleeve_kind_label = match parsed.media_kind {
+        api::MediaKind::Movie => "FILM",
+        api::MediaKind::Tv => "TV",
+        api::MediaKind::Media => "MEDIA",
+    };
+
+    let mut sleeve = col()
+        .key(format!("torrent-sleeve-{}", t.torrent_id))
+        .w(if narrow { 46.0 } else { 54.0 })
+        .min_h(76.0)
+        .py(8.0)
+        .px(5.0)
+        .radius(7.0)
+        .fill(sleeve_bg)
+        .items_center()
+        .justify_between()
+        .a11y_hidden()
+        .child(
+            text(sleeve_kind_label)
+                .font(t::SLEEVE_KIND)
+                .color(pal.sleeve_fg.alpha(0.78)),
+        )
+        .child(media_sleeve_icon(parsed.media_kind, pal.sleeve_fg));
+
+    if let Some(q) = parsed.quality {
+        sleeve = sleeve.child(
+            el().px(5.0)
+                .py(2.0)
+                .radius(3.0)
+                .fill(pal.sleeve_pill_bg)
+                .child(text(q).font(t::SLEEVE_RES).color(pal.sleeve_fg)),
+        );
+    } else {
+        sleeve = sleeve.child(el().h(14.0));
+    }
+
+    let mut title_meta = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(parsed.title.clone())
+                .key(format!("torrent-title-{}", t.torrent_id))
+                .font(t::CARD_TITLE)
+                .color(pal.green)
+                .wrap_anywhere(),
+        );
+
+    if !dest.primary.is_empty() {
+        title_meta = title_meta.child(
+            text(dest.primary.clone())
+                .key(format!("torrent-destination-{}", t.torrent_id))
+                .font(t::SMALL)
+                .color(pal.muted)
+                .wrap_anywhere(),
+        );
+    }
+
+    if d.show_advanced && parsed.has_raw_release {
+        title_meta = title_meta.child(
+            text(parsed.raw.clone())
+                .key(format!("torrent-raw-{}", t.torrent_id))
+                .font(t::SMALL)
+                .color(pal.muted.alpha(0.85))
+                .wrap_anywhere(),
+        );
+    }
+    if d.show_advanced && !dest.staging.is_empty() {
+        title_meta = title_meta.child(
+            text(format!("Downloading in {}", dest.staging))
+                .key(format!("torrent-staging-{}", t.torrent_id))
+                .font(t::SMALL)
+                .color(pal.muted.alpha(0.85))
+                .wrap_anywhere(),
+        );
+    }
+
+    let state_pill = row()
+        .items_center()
+        .gap(5.0)
+        .px(8.0)
+        .py(3.5)
+        .radius(5.0)
+        .fill(badge_bg)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color).a11y_hidden())
+        .child(text(state_label).font(t::BADGE).color(badge_fg));
 
     let title_row = row()
         .w_full()
         .items_start()
         .justify_between()
         .gap(10.0)
-        .child(
-            text(display_name)
-                .font(t::CARD_TITLE)
-                .color(pal.green)
-                .wrap_anywhere()
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(
-            el().px(8.0)
-                .py(3.0)
-                .radius(5.0)
-                .fill(badge_bg)
-                .child(text(state_label).font(t::BADGE).color(badge_fg)),
-        );
-
-    let progress_labels = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap(8.0)
-        .child(
-            text(format!(
-                "{} of {}",
-                api::format_bytes(t.total_done),
-                api::format_bytes(t.total_wanted)
-            ))
-            .font(t::SMALL)
-            .color(pal.muted),
-        )
-        .child(
-            text(format!("{progress:.1}%"))
-                .font(t::LABEL)
-                .color(pal.green),
-        );
+        .child(title_meta)
+        .child(state_pill);
 
     let bar_color = if is_error {
         pal.error_text
+    } else if is_paused {
+        pal.muted
     } else {
         pal.progress_fill
     };
     let mut progress_track = el()
         .w_full()
-        .h(6.0)
-        .radius(3.0)
+        .h(7.0)
+        .radius(3.5)
         .fill(pal.progress_track);
     if frac > 0.0 {
         progress_track = progress_track.child(
             el().h_full()
                 .w_frac(frac)
-                .radius(3.0)
+                .radius(3.5)
                 .fill(bar_color),
         );
     }
 
-    let metric = |label: &'static str, value: String| {
+    let size_text = format!(
+        "{} of {}",
+        api::format_bytes(t.total_done),
+        api::format_bytes(t.total_wanted)
+    );
+    let pct_text = format!("{progress:.1}%");
+    let progress_el = if narrow {
         col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(2.0)
-            .child(text(label).font(t::SMALL).color(pal.muted))
-            .child(text(value).font(t::BODY_STRONG).color(pal.green))
-    };
-
-    let m_down = metric(
-        "Download",
-        format!("↓ {}/s", api::format_bytes(t.download_payload_rate)),
-    );
-    let m_up = metric(
-        "Upload",
-        format!("↑ {}/s", api::format_bytes(t.upload_payload_rate)),
-    );
-    let m_eta = metric(
-        "Time left",
-        if t.state == "Downloading" {
-            api::format_eta(t.eta)
-        } else {
-            "—".to_string()
-        },
-    );
-    let m_peers = metric(
-        "Seeds / Peers",
-        format!("{} / {}", t.num_seeds, t.num_peers),
-    );
-    let m_ratio = metric(
-        "Ratio",
-        if t.ratio.is_finite() {
-            format!("{:.2}", t.ratio)
-        } else {
-            "—".to_string()
-        },
-    );
-
-    let metrics_el = if narrow {
-        col()
+            .key("progress")
             .w_full()
-            .gap(8.0)
-            .child(row().w_full().gap(10.0).child(m_down).child(m_up).child(m_eta))
-            .child(row().w_full().gap(10.0).child(m_peers).child(m_ratio))
+            .gap(4.0)
+            .child(progress_track)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(text(size_text).font(t::SMALL).color(pal.muted))
+                    .child(text(pct_text).font(t::LABEL).color(pal.green)),
+            )
     } else {
         row()
+            .key("progress")
             .w_full()
+            .items_center()
             .gap(10.0)
-            .child(m_down)
-            .child(m_up)
-            .child(m_eta)
-            .child(m_peers)
-            .child(m_ratio)
+            .child(progress_track.grow(1.0).min_w(0.0))
+            .child(
+                row()
+                    .items_center()
+                    .gap(6.0)
+                    .child(text(size_text).font(t::SMALL).color(pal.muted))
+                    .child(text(pct_text).font(t::LABEL).color(pal.green)),
+            )
     };
 
-    let mut card = col()
-        .key(format!("torrent-card-{}", t.torrent_id))
-        .w_full()
-        .padding(16.0)
-        .gap(10.0)
-        .radius(10.0)
-        .fill(pal.card)
-        .border(1.0, pal.border_card)
-        .child(title_row.key("title"))
-        .child(
-            col()
-                .key("progress")
+    let mut stats = row().key("metrics").items_center().flex_wrap().gap(10.0);
+    if is_downloading || t.download_payload_rate > 0 || d.show_advanced {
+        stats = stats.child(
+            text(format!("↓ {}/s", api::format_bytes(t.download_payload_rate)))
+                .font(t::LABEL)
+                .color(pal.green),
+        );
+    }
+    if is_downloading || is_seeding || t.upload_payload_rate > 0 || d.show_advanced {
+        stats = stats.child(
+            text(format!("↑ {}/s", api::format_bytes(t.upload_payload_rate)))
+                .font(if is_seeding { t::LABEL } else { t::SMALL })
+                .color(if is_seeding { pal.green } else { pal.muted }),
+        );
+    }
+    if is_downloading {
+        let eta = api::format_eta(t.eta);
+        let eta_label = if t.eta.is_some_and(|s| s > 0) {
+            format!("{eta} left")
+        } else {
+            eta
+        };
+        stats = stats.child(text(eta_label).font(t::LABEL).color(pal.green));
+    }
+    if is_downloading || is_seeding || d.show_advanced {
+        let peers_label = if d.show_advanced {
+            format!("{} seeds / {} peers", t.num_seeds, t.num_peers)
+        } else {
+            format!("{} seeds", t.num_seeds)
+        };
+        stats = stats.child(text(peers_label).font(t::SMALL).color(pal.muted));
+    }
+    if t.ratio.is_finite()
+        && (is_seeding || is_paused || t.is_finished || t.ratio > 0.0 || d.show_advanced)
+    {
+        stats = stats.child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .child(text("Ratio").font(t::SMALL).color(pal.muted))
+                .child(
+                    text(format!("{:.2}", t.ratio))
+                        .font(t::LABEL)
+                        .color(pal.green),
+                ),
+        );
+    }
+
+    let any_busy = d.any_action_busy();
+    let this_busy = d.busy_torrent_id.as_deref() == Some(t.torrent_id.as_str());
+    let has_recovery = t.recovery_paths.len() == 2;
+    let menu_open = d.open_menu_id.as_deref() == Some(t.torrent_id.as_str());
+    let more_trigger_key = format!("torrent-more-{}", t.torrent_id);
+
+    let mut actions = row().key("actions").items_center().gap(6.0).flex_wrap();
+    if let Some(action) = &t.action {
+        let label = if this_busy && matches!(d.busy_action, Some("pause" | "resume")) {
+            "Updating…"
+        } else if action == "retry" {
+            "Retry"
+        } else if action == "resume" || t.state == "Paused" {
+            "Resume"
+        } else {
+            "Pause"
+        };
+        let tid_c = tid.clone();
+        actions = actions.child(compact_button(
+            format!("torrent-toggle-{}", t.torrent_id),
+            label,
+            format!("{label} {a11y_name}"),
+            t.moving || t.deletion_pending || has_recovery || any_busy,
+            false,
+            pal,
+            move |s, _| s.pause_or_resume_download(tid_c.clone()),
+        ));
+    }
+
+    if !t.download_location.is_empty() {
+        let loc_c = t.download_location.clone();
+        actions = actions.child(compact_button(
+            format!("torrent-open-{}", t.torrent_id),
+            "Open",
+            format!("Open folder for {a11y_name}"),
+            t.deletion_pending,
+            false,
+            pal,
+            move |s, tx| s.open_local_folder(&loc_c, tx),
+        ));
+    }
+
+    if d.move_enabled {
+        let tid_c = tid.clone();
+        actions = actions.child(compact_button(
+            format!("torrent-move-{}", t.torrent_id),
+            if t.moving { "Moving…" } else { "Move" },
+            format!("Move {a11y_name}"),
+            t.moving || t.deletion_pending || has_recovery || any_busy,
+            false,
+            pal,
+            move |s, _| s.open_move_dialog(tid_c.clone()),
+        ));
+    }
+
+    let more_disabled = t.moving || t.deletion_pending || any_busy;
+    {
+        let tid_c = tid.clone();
+        let more_label = if this_busy && d.busy_action == Some("remove") {
+            "…"
+        } else {
+            "⋯"
+        };
+        actions = actions.child(compact_button(
+            more_trigger_key.clone(),
+            more_label,
+            format!("More actions for {a11y_name}"),
+            more_disabled,
+            false,
+            pal,
+            move |s, _| s.toggle_torrent_menu(tid_c.clone()),
+        ));
+    }
+
+    if menu_open && !more_disabled {
+        overlays.push(
+            el().key(format!("{more_trigger_key}-backdrop"))
                 .w_full()
-                .gap(5.0)
-                .child(progress_labels)
-                .child(progress_track),
-        )
-        .child(metrics_el.key("metrics"));
+                .h_full()
+                .anchored_backdrop(more_trigger_key.clone())
+                .on_press(|s: &mut AppState| s.close_torrent_menu()),
+        );
+
+        let tid_keep = tid.clone();
+        let tid_del = tid.clone();
+        let keep_label = if this_busy && d.busy_action == Some("remove") {
+            "Removing…"
+        } else {
+            "Remove (keep files)"
+        };
+        let menu = col()
+            .key(format!("{more_trigger_key}-menu"))
+            .role("menu")
+            .min_w(196.0)
+            .padding(4.0)
+            .gap(2.0)
+            .radius(8.0)
+            .fill(pal.card)
+            .border(1.0, pal.border_input)
+            .shadow(6.0, 18.0, Color::BLACK.alpha(0.16))
+            .anchored_fit(more_trigger_key, Side::Bottom, Align::End, 4.0)
+            .child(
+                row()
+                    .key(format!("torrent-remove-{}", t.torrent_id))
+                    .role("menuitem")
+                    .label(format!("Remove {a11y_name} and keep files"))
+                    .focusable(true)
+                    .w_full()
+                    .h(32.0)
+                    .px(10.0)
+                    .items_center()
+                    .radius(5.0)
+                    .hover(pal.surface)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut AppState| {
+                        s.request_remove_download(tid_keep.clone(), false);
+                    })
+                    .child(
+                        text(keep_label)
+                            .font(t::BUTTON_COMPACT)
+                            .color(pal.green)
+                            .a11y_hidden(),
+                    ),
+            )
+            .child(
+                row()
+                    .key(format!("torrent-delete-{}", t.torrent_id))
+                    .role("menuitem")
+                    .label(format!("Remove {a11y_name} and delete data"))
+                    .focusable(true)
+                    .w_full()
+                    .h(32.0)
+                    .px(10.0)
+                    .items_center()
+                    .radius(5.0)
+                    .hover(pal.error_bg)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut AppState| {
+                        s.request_remove_download(tid_del.clone(), true);
+                    })
+                    .child(
+                        text("Remove & delete data")
+                            .font(t::BUTTON_COMPACT)
+                            .color(pal.error_text)
+                            .a11y_hidden(),
+                    ),
+            );
+        overlays.push(menu);
+    }
+
+    let bottom_row = row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap(8.0)
+        .child(stats)
+        .child(actions);
+
+    let mut content = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .child(title_row.key("title"))
+        .child(progress_el);
 
     if !t.error.is_empty() {
-        card = card.child(
+        content = content.child(
             text(t.error.clone())
                 .key("error")
                 .role("alert")
@@ -1208,7 +1528,7 @@ fn torrent_card(
     }
 
     if let Some(reason_text) = api::format_pause_reason(&t.pause_reason) {
-        card = card.child(
+        content = content.child(
             text(reason_text)
                 .key("pause-reason")
                 .font(t::SMALL)
@@ -1217,36 +1537,24 @@ fn torrent_card(
         );
     }
 
-    let location_line = if t.moving {
-        let dest = if t.moving_to.is_empty() {
-            "selected folder"
-        } else {
-            t.moving_to.as_str()
-        };
-        format!("Moving to {dest}…")
-    } else {
-        let mut line = t.download_location.clone();
-        if t.move_completed && !t.is_finished && !t.move_completed_path.is_empty() {
-            if !line.is_empty() {
-                line.push_str(" · ");
-            }
-            line.push_str(&format!("Moves when finished to {}", t.move_completed_path));
-        }
-        line
-    };
-    if !location_line.is_empty() {
-        card = card.child(
-            text(location_line)
-                .key("location")
-                .font(t::SMALL)
-                .color(pal.muted)
-                .wrap_anywhere(),
-        );
-    }
+    content = content.child(bottom_row);
 
-    let any_busy = d.any_action_busy();
-    let this_busy = d.busy_torrent_id.as_deref() == Some(t.torrent_id.as_str());
-    let has_recovery = t.recovery_paths.len() == 2;
+    let mut card = col()
+        .key(format!("torrent-card-{}", t.torrent_id))
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .radius(10.0)
+        .fill(pal.card)
+        .border(1.0, pal.border_card)
+        .child(
+            row()
+                .w_full()
+                .gap(if narrow { 10.0 } else { 14.0 })
+                .items_stretch()
+                .child(sleeve)
+                .child(content),
+        );
 
     if has_recovery {
         let mut rec = col()
@@ -1417,86 +1725,7 @@ fn torrent_card(
         }
     }
 
-    let mut actions = row().key("actions").w_full().gap(8.0).flex_wrap();
-    if let Some(action) = &t.action {
-        let label = if this_busy && matches!(d.busy_action, Some("pause" | "resume")) {
-            "Updating…"
-        } else if action == "retry" {
-            "Retry"
-        } else if action == "resume" || t.state == "Paused" {
-            "Resume"
-        } else {
-            "Pause"
-        };
-        let tid_c = tid.clone();
-        actions = actions.child(compact_button(
-            format!("torrent-toggle-{}", t.torrent_id),
-            label,
-            format!("{label} {a11y_name}"),
-            t.moving || t.deletion_pending || has_recovery || any_busy,
-            false,
-            pal,
-            move |s, _| s.pause_or_resume_download(tid_c.clone()),
-        ));
-    }
-
-    if !t.download_location.is_empty() {
-        let loc_c = t.download_location.clone();
-        actions = actions.child(compact_button(
-            format!("torrent-open-{}", t.torrent_id),
-            "Open folder",
-            format!("Open folder for {a11y_name}"),
-            t.deletion_pending,
-            false,
-            pal,
-            move |s, tx| s.open_local_folder(&loc_c, tx),
-        ));
-    }
-
-    if d.move_enabled {
-        let tid_c = tid.clone();
-        actions = actions.child(compact_button(
-            format!("torrent-move-{}", t.torrent_id),
-            if t.moving { "Moving…" } else { "Move" },
-            format!("Move {a11y_name}"),
-            t.moving || t.deletion_pending || has_recovery || any_busy,
-            false,
-            pal,
-            move |s, _| s.open_move_dialog(tid_c.clone()),
-        ));
-    }
-
-    {
-        let tid_c = tid.clone();
-        actions = actions.child(compact_button(
-            format!("torrent-remove-{}", t.torrent_id),
-            if this_busy && d.busy_action == Some("remove") {
-                "Removing…"
-            } else {
-                "Remove (keep files)"
-            },
-            format!("Remove {a11y_name} and keep files"),
-            t.moving || t.deletion_pending || any_busy,
-            false,
-            pal,
-            move |s, _| s.request_remove_download(tid_c.clone(), false),
-        ));
-    }
-
-    {
-        let tid_c = tid;
-        actions = actions.child(compact_button(
-            format!("torrent-delete-{}", t.torrent_id),
-            "Remove & delete data",
-            format!("Remove {a11y_name} and delete data"),
-            t.moving || t.deletion_pending || any_busy,
-            true,
-            pal,
-            move |s, _| s.request_remove_download(tid_c.clone(), true),
-        ));
-    }
-
-    card.child(actions)
+    card
 }
 
 fn settings_panel(

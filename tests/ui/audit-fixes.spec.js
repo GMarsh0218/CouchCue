@@ -341,6 +341,7 @@ test('remove torrent keeps files, prevents duplicate requests and refreshes the 
     }
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
+  await page.getByRole('button', { name: 'More actions for Keep this movie', exact: true }).click();
   await page.getByRole('button', { name: 'Remove torrent (keep files)', exact: true }).click();
   try { await expect(page.getByRole('button', { name: 'Removing…', exact: true })).toBeDisabled(); }
   finally { release(); }
@@ -356,10 +357,49 @@ test('failed torrent removal leaves the torrent listed and allows retry', async 
     if (url.pathname === '/api/downloads/remove') return reply({ error: 'Removal unavailable. Restart Couch Cue.' }, 502);
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
+  await page.getByRole('button', { name: 'More actions for Keep this movie', exact: true }).click();
   await page.getByRole('button', { name: 'Remove torrent (keep files)', exact: true }).click();
   await expect(page.getByRole('alert')).toHaveText('Removal unavailable. Restart Couch Cue.');
   await expect(page.getByRole('heading', { name: 'Keep this movie' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Remove torrent (keep files)', exact: true })).toBeEnabled();
+});
+
+test('download cards hide raw release names until advanced download options is checked and show transfer destination', async ({ page }) => {
+  await start(page, url => {
+    if (url.pathname === '/api/downloads') return reply({
+      items: [{
+        torrent_id: 'cd'.repeat(20),
+        name: 'Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.H.265',
+        kind: 'movie',
+        state: 'Downloading',
+        progress: 68.4,
+        download_payload_rate: 14_800_000,
+        upload_payload_rate: 1_200_000,
+        eta: 360,
+        total_done: 8_400_000_000,
+        total_wanted: 12_300_000_000,
+        num_seeds: 42,
+        num_peers: 8,
+        is_finished: false,
+        download_location: 'C:\\Users\\test\\Downloads\\.couchcue-staging\\cd',
+        move_completed: true,
+        move_completed_path: 'D:\\Media\\Movies',
+      }],
+      total: 1,
+    });
+  });
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Dune Part Two (2024)' })).toBeVisible();
+  await expect(page.getByText('Transfers to D:\\Media\\Movies', { exact: true })).toBeVisible();
+  await expect(page.getByText('Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.H.265')).toHaveCount(0);
+  await expect(page.getByText('Downloading in C:\\Users\\test\\Downloads\\.couchcue-staging\\cd')).toHaveCount(0);
+
+  const toggle = page.getByLabel('Advanced download options', { exact: true });
+  await expect(toggle).not.toBeChecked();
+  await toggle.check();
+  await expect(page.getByText('Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.H.265', { exact: true })).toBeVisible();
+  await expect(page.getByText('Downloading in C:\\Users\\test\\Downloads\\.couchcue-staging\\cd', { exact: true })).toBeVisible();
+  await expect(page.getByText('42 seeds / 8 peers', { exact: true })).toBeVisible();
 });
 
 
@@ -588,6 +628,7 @@ test('remove torrent and data requires confirmation and sends explicit deletion 
     }
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
+  await page.getByRole('button', { name: 'More actions for Delete this movie', exact: true }).click();
   const button = page.getByRole('button', { name: 'Remove torrent and data', exact: true });
   page.once('dialog', dialog => dialog.dismiss());
   await button.click();
