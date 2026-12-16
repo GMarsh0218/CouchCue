@@ -70,12 +70,23 @@ pub type ResolveProviderFn = Arc<
         + Sync,
 >;
 
+pub(crate) fn extract_poster_url(item: &Value) -> Option<String> {
+    ["posterThumb", "poster"].into_iter().find_map(|key| {
+        let url = item.get(key).and_then(Value::as_str)?.trim();
+        (!url.is_empty()
+            && url.len() <= 2048
+            && (url.starts_with("https://") || url.starts_with("http://")))
+        .then(|| url.to_string())
+    })
+}
+
 #[derive(Clone)]
 struct StoredChoice {
     release: InternalRelease,
     binding: BindingKey,
     generation: String,
     config: IntegrationConfig,
+    poster: Option<String>,
     expires: Instant,
 }
 
@@ -255,6 +266,7 @@ impl ReleaseBroker {
         });
 
         let res = async {
+            let poster = extract_poster_url(&item);
             let found = (self.search_fn)(config.clone(), item, season).await?;
             let _gen_guard = self.settings.lock_generation(&config.generation).await?;
             let mut st = self.state.lock();
@@ -282,6 +294,7 @@ impl ReleaseBroker {
                         binding: binding.clone(),
                         generation: config.generation.clone(),
                         config: config.clone(),
+                        poster: poster.clone(),
                         expires: Instant::now() + CHOICE_TTL,
                     },
                 );
@@ -414,9 +427,12 @@ impl ReleaseBroker {
                     409,
                 )));
             }
-            let torrent = (self.resolve_fn)(choice.config.clone(), choice.release.clone())
+            let mut torrent = (self.resolve_fn)(choice.config.clone(), choice.release.clone())
                 .await
                 .map_err(ApiFailure::Integration)?;
+            if torrent.poster.is_none() {
+                torrent.poster = choice.poster.clone();
+            }
             let _gen_guard = self
                 .settings
                 .lock_generation(&choice.generation)

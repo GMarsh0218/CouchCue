@@ -71,13 +71,14 @@ pub struct ReleaseSearchOutput {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ResolvedTorrentSource {
     pub magnet_uri: Option<String>,
     pub torrent_bytes: Option<Vec<u8>>,
     pub expected_hashes: HashMap<String, String>,
     pub hash: Option<String>,
     pub title: Option<String>,
+    pub poster: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1212,6 +1213,7 @@ impl ProwlarrClient {
             } else {
                 Some(release.public.title.clone())
             },
+            poster: None,
         })
     }
 }

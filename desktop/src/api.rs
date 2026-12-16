@@ -190,6 +190,8 @@ pub struct TorrentItem {
     pub total_payload_upload: u64,
     #[serde(default)]
     pub kind: String,
+    #[serde(default)]
+    pub poster: String,
 }
 
 impl TorrentItem {
@@ -247,11 +249,21 @@ pub fn validate_desktop_origin(raw: &str) -> Option<String> {
     Some(format!("http://127.0.0.1:{port}"))
 }
 
+fn is_valid_torrent_id(id: &str) -> bool {
+    (id.len() == 40 || id.len() == 64)
+        && id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Checks whether `(method, path)` is permitted by the desktop API allowlist.
 pub fn is_allowed_request(method: &str, path: &str) -> bool {
     if method == "GET" {
         if let Some(offset) = path.strip_prefix("/downloads?offset=") {
             return !offset.is_empty() && offset.bytes().all(|b| b.is_ascii_digit());
+        }
+        if let Some(torrent_id) = path.strip_prefix("/downloads/poster?torrentId=") {
+            return is_valid_torrent_id(torrent_id);
         }
     }
     matches!(
@@ -333,6 +345,54 @@ pub fn request_json(
         return Err(msg);
     }
     Ok(data)
+}
+
+/// Fetches a cached poster image through the allowlisted local loopback server endpoint.
+pub fn fetch_download_poster(
+    desktop_origin: &str,
+    pairing_code: &str,
+    torrent_id: &str,
+) -> Result<Vec<u8>, String> {
+    const MAX_POSTER_BYTES: u64 = 2 * 1024 * 1024;
+    let path = format!("/downloads/poster?torrentId={torrent_id}");
+    if !is_allowed_request("GET", &path) {
+        return Err("Unsupported desktop request.".to_string());
+    }
+    let origin = validate_desktop_origin(desktop_origin)
+        .ok_or_else(|| "Couch Cue is not ready.".to_string())?;
+    if pairing_code.trim().is_empty() {
+        return Err("Couch Cue is not ready.".to_string());
+    }
+
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(12)))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let url = format!("{origin}/api{path}");
+
+    let response = agent
+        .get(&url)
+        .header("X-Pairing-Code", pairing_code)
+        .call()
+        .map_err(|e| format!("Poster request failed: {e}"))?;
+
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(format!("Poster unavailable ({status})."));
+    }
+
+    let bytes = response
+        .into_body()
+        .with_config()
+        .limit(MAX_POSTER_BYTES)
+        .read_to_vec()
+        .map_err(|e| format!("Could not read poster: {e}"))?;
+    if bytes.is_empty() {
+        return Err("Poster response was empty.".to_string());
+    }
+    Ok(bytes)
 }
 
 pub fn fetch_options(origin: &str, code: &str) -> Result<OptionsData, String> {

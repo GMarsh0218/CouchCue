@@ -33,11 +33,14 @@ pub struct Colors {
     pub badge_text: Color,
     pub badge_muted_bg: Color,
     pub badge_muted_text: Color,
+    pub poster_bg: Color,
     pub sleeve_movie: Color,
     pub sleeve_tv: Color,
     pub sleeve_error: Color,
     pub sleeve_fg: Color,
-    pub sleeve_pill_bg: Color,
+    pub sleeve_strip_bg: Color,
+    pub sleeve_strip_error_bg: Color,
+    pub sleeve_strip_fg: Color,
     pub focus_ring: Color,
     pub selection: Color,
 }
@@ -74,11 +77,14 @@ static LIGHT: LazyLock<Colors> = LazyLock::new(|| Colors {
     badge_text: c("#203b2d"),
     badge_muted_bg: c("#e8e9e1"),
     badge_muted_text: c("#4e564b"),
+    poster_bg: c("#e5e7dc"),
     sleeve_movie: c("#203b2d"),
     sleeve_tv: c("#3d4f3b"),
     sleeve_error: c("#683223"),
     sleeve_fg: c("#f4f6f1"),
-    sleeve_pill_bg: Color::srgba_u8(255, 255, 255, 44),
+    sleeve_strip_bg: c("#203b2d"),
+    sleeve_strip_error_bg: c("#743929"),
+    sleeve_strip_fg: c("#f4f6f1"),
     focus_ring: c("#da653c"),
     selection: c("#203b2d"),
 });
@@ -111,11 +117,14 @@ static DARK: LazyLock<Colors> = LazyLock::new(|| Colors {
     badge_text: c("#d8e8d6"),
     badge_muted_bg: c("#2b322d"),
     badge_muted_text: c("#b5beb3"),
+    poster_bg: c("#232a25"),
     sleeve_movie: c("#294535"),
     sleeve_tv: c("#344636"),
     sleeve_error: c("#55281d"),
     sleeve_fg: c("#f2f6ef"),
-    sleeve_pill_bg: Color::srgba_u8(255, 255, 255, 38),
+    sleeve_strip_bg: c("#28362c"),
+    sleeve_strip_error_bg: c("#5e2c20"),
+    sleeve_strip_fg: c("#e5efe3"),
     focus_ring: c("#e87a52"),
     selection: c("#7ca66c"),
 });
@@ -186,7 +195,6 @@ pub const CODE_COMPACT: TextStyle = TextStyle::new(20.0, 600.0)
     .lh(24.0);
 
 pub const LINK: TextStyle = TextStyle::new(11.5, 400.0).family(SANS).lh(16.0);
-pub const FOOTER: TextStyle = TextStyle::new(10.5, 400.0).family(SANS).lh(16.0);
 
 pub const DROPDOWN_ITEM: TextStyle = TextStyle::new(12.5, 400.0).family(SANS).lh(18.0);
 pub const DROPDOWN_ITEM_ACTIVE: TextStyle = TextStyle::new(12.5, 600.0).family(SANS).lh(18.0);
@@ -194,10 +202,13 @@ pub const DROPDOWN_ITEM_ACTIVE: TextStyle = TextStyle::new(12.5, 600.0).family(S
 pub const STAT_VALUE: TextStyle = TextStyle::new(19.0, 600.0).family(SANS).lh(24.0);
 pub const CARD_TITLE: TextStyle = TextStyle::new(13.5, 600.0).family(SANS).lh(19.0);
 pub const BADGE: TextStyle = TextStyle::new(10.5, 600.0).family(SANS).lh(14.0);
-pub const SLEEVE_KIND: TextStyle = TextStyle::new(8.5, 700.0)
+pub const SLEEVE_KIND: TextStyle = TextStyle::new(8.0, 600.0)
     .family(SANS)
-    .tracking(1.0)
+    .tracking(0.6)
     .lh(11.0);
 pub const SLEEVE_ICON: TextStyle = TextStyle::new(16.0, 500.0).family(SANS).lh(18.0);
-pub const SLEEVE_RES: TextStyle = TextStyle::new(9.5, 700.0).family(SANS).lh(12.0);
+pub const SLEEVE_RES: TextStyle = TextStyle::new(9.0, 700.0)
+    .family(SANS)
+    .tracking(0.3)
+    .lh(11.0);
 pub const BUTTON_COMPACT: TextStyle = TextStyle::new(11.5, 500.0).family(SANS).lh(15.0);

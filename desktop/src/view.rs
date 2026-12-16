@@ -3,8 +3,8 @@
 //! and responsive layout.
 
 use rune::{
-    Align, ChromeInsets, Color, Cursor, Cx, El, ImageFilter, ScrollSpec, Side, TextEdit, Tx, col,
-    el, row, secret_input, text, text_input,
+    Align, ChromeInsets, Color, Cursor, Cx, El, Icon, ImageFilter, ScrollSpec, Side, SurfaceFit,
+    TextEdit, Tx, col, el, icon, row, secret_input, text, text_input,
 };
 
 use crate::api::{self, SecretAction, TorrentItem};
@@ -15,6 +15,12 @@ use crate::theme::{self as t, Colors, palette};
 
 pub const TITLEBAR_HEIGHT: f32 = 52.0;
 pub const TITLEBAR_HEIGHT_COMPACT: f32 = 44.0;
+
+static SETTINGS_GEAR_ICON: Icon = Icon {
+    name: "settings-gear",
+    view: 24.0,
+    body: r#"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/>"#,
+};
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let (win_w, win_h) = cx.window_size();
@@ -54,7 +60,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         ViewTab::Downloads => downloads_panel(s, pad_x, narrow, pal, &mut overlays),
         ViewTab::Settings => settings_panel(s, pad_x, narrow, pal, &mut overlays),
     };
-    let footer = footer_bar(pad_x, compact, pal);
+    let settings_btn = settings_gear_button(s, compact, narrow, dark, pal);
 
     let mut root = col()
         .key("tray-app")
@@ -64,7 +70,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(header)
         .child(nav)
         .child(main)
-        .child(footer);
+        .child(settings_btn);
 
     for overlay in overlays {
         root = root.child(overlay);
@@ -237,7 +243,6 @@ fn nav_bar(s: &AppState, pad_x: f32, compact: bool, narrow: bool, pal: &'static 
             "Downloads",
             Some(downloads_count),
         ))
-        .child(tab(ViewTab::Settings, "nav-settings", "Settings", None))
 }
 
 fn connect_panel(
@@ -797,7 +802,8 @@ fn downloads_panel(
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .px(pad_x)
-        .py(20.0)
+        .pt(20.0)
+        .pb(68.0)
         .child(inner)
 }
 
@@ -1123,35 +1129,72 @@ fn torrent_card(
         api::MediaKind::Media => "MEDIA",
     };
 
-    let mut sleeve = col()
-        .key(format!("torrent-sleeve-{}", t.torrent_id))
-        .w(if narrow { 46.0 } else { 54.0 })
-        .min_h(76.0)
-        .py(8.0)
-        .px(5.0)
-        .radius(7.0)
-        .fill(sleeve_bg)
+    let poster_w = if narrow { 52.0 } else { 64.0 };
+    let poster_h = poster_w * 1.5;
+    let strip_bg = if is_error {
+        pal.sleeve_strip_error_bg
+    } else {
+        pal.sleeve_strip_bg
+    };
+
+    let poster_frame = if let Some(px) = s.downloads.poster_pixels(&t.poster) {
+        el().key(format!("torrent-poster-{}", t.torrent_id))
+            .size(poster_w, poster_h)
+            .fill(pal.poster_bg)
+            .pixels_fit(px, SurfaceFit::Fill)
+            .image_filter(ImageFilter::Linear)
+            .a11y_hidden()
+    } else {
+        el().key(format!("torrent-poster-fallback-{}", t.torrent_id))
+            .size(poster_w, poster_h)
+            .fill(sleeve_bg)
+            .center()
+            .a11y_hidden()
+            .child(media_sleeve_icon(parsed.media_kind, pal.sleeve_fg))
+    };
+
+    let mut strip = row()
+        .key(format!("torrent-strip-{}", t.torrent_id))
+        .w_full()
+        .py(3.5)
+        .px(3.0)
+        .gap(3.0)
+        .fill(strip_bg)
         .items_center()
-        .justify_between()
-        .a11y_hidden()
-        .child(
-            text(sleeve_kind_label)
-                .font(t::SLEEVE_KIND)
-                .color(pal.sleeve_fg.alpha(0.78)),
-        )
-        .child(media_sleeve_icon(parsed.media_kind, pal.sleeve_fg));
+        .justify_center();
 
     if let Some(q) = parsed.quality {
-        sleeve = sleeve.child(
-            el().px(5.0)
-                .py(2.0)
-                .radius(3.0)
-                .fill(pal.sleeve_pill_bg)
-                .child(text(q).font(t::SLEEVE_RES).color(pal.sleeve_fg)),
-        );
+        if !narrow {
+            strip = strip
+                .child(
+                    text(sleeve_kind_label)
+                        .font(t::SLEEVE_KIND)
+                        .color(pal.sleeve_strip_fg.alpha(0.74)),
+                )
+                .child(
+                    text("·")
+                        .font(t::SLEEVE_KIND)
+                        .color(pal.sleeve_strip_fg.alpha(0.45)),
+                );
+        }
+        strip = strip.child(text(q).font(t::SLEEVE_RES).color(pal.sleeve_strip_fg));
     } else {
-        sleeve = sleeve.child(el().h(14.0));
+        strip = strip.child(
+            text(sleeve_kind_label)
+                .font(t::SLEEVE_KIND)
+                .color(pal.sleeve_strip_fg.alpha(0.78)),
+        );
     }
+
+    let sleeve = col()
+        .key(format!("torrent-sleeve-{}", t.torrent_id))
+        .w(poster_w)
+        .radius(7.0)
+        .clip_rounded(7.0)
+        .border(1.0, pal.border_card)
+        .fill(strip_bg)
+        .child(poster_frame)
+        .child(strip);
 
     let mut title_meta = col()
         .grow(1.0)
@@ -1507,6 +1550,17 @@ fn torrent_card(
 
     content = content.child(bottom_row);
 
+    let mut card_row = row()
+        .w_full()
+        .gap(if narrow { 10.0 } else { 14.0 })
+        .child(sleeve)
+        .child(content);
+    card_row = if narrow {
+        card_row.items_start()
+    } else {
+        card_row.items_center()
+    };
+
     let mut card = col()
         .key(format!("torrent-card-{}", t.torrent_id))
         .w_full()
@@ -1515,14 +1569,7 @@ fn torrent_card(
         .radius(10.0)
         .fill(pal.card)
         .border(1.0, pal.border_card)
-        .child(
-            row()
-                .w_full()
-                .gap(if narrow { 10.0 } else { 14.0 })
-                .items_stretch()
-                .child(sleeve)
-                .child(content),
-        );
+        .child(card_row);
 
     if has_recovery {
         let mut rec = col()
@@ -1761,7 +1808,8 @@ fn settings_panel(
         .min_h(0.0)
         .scroll(ScrollSpec::default())
         .px(pad_x)
-        .py(20.0)
+        .pt(20.0)
+        .pb(68.0)
         .child(inner)
 }
 
@@ -2566,26 +2614,50 @@ fn credits_tab(pal: &'static Colors) -> El {
         )
 }
 
-fn footer_bar(pad_x: f32, compact: bool, pal: &'static Colors) -> El {
-    row()
-        .key("footer")
-        .w_full()
-        .px(pad_x)
-        .py(if compact { 7.0 } else { 12.0 })
-        .items_center()
-        .justify_center()
-        .gap(8.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], pal.border)
-        .child(
-            el().size(6.0, 6.0)
-                .radius(3.0)
-                .fill(pal.dot_online)
-                .a11y_hidden(),
+fn settings_gear_button(
+    s: &AppState,
+    compact: bool,
+    narrow: bool,
+    dark: bool,
+    pal: &'static Colors,
+) -> El {
+    let active = s.view == ViewTab::Settings;
+    let inset_x = if narrow { 14.0 } else { 18.0 };
+    let inset_y = if compact { 12.0 } else { 16.0 };
+
+    el().key("nav-settings")
+        .role("button")
+        .label("Settings")
+        .checked(active)
+        .help(if active { "Close settings" } else { "Settings" })
+        .pin(None, None, Some(inset_x), Some(inset_y))
+        .size(36.0, 36.0)
+        .radius(18.0)
+        .center()
+        .fill(if active { pal.primary_fill } else { pal.card })
+        .border(1.5, pal.green.alpha(if dark { 0.45 } else { 0.6 }))
+        .hover(if active {
+            pal.primary_hover
+        } else {
+            pal.surface_hover
+        })
+        .shadow(
+            3.0,
+            12.0,
+            if dark {
+                Color::BLACK.alpha(0.35)
+            } else {
+                pal.green.alpha(0.10)
+            },
         )
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .focus_ring(2.0, 2.0, pal.focus_ring)
+        .on_press(|s: &mut AppState| s.toggle_settings())
         .child(
-            text("Closing this window keeps Couch Cue running in your tray.")
-                .font(t::FOOTER)
-                .color(pal.muted),
+            icon(&SETTINGS_GEAR_ICON, 18.0)
+                .color(if active { pal.on_primary } else { pal.green })
+                .a11y_hidden(),
         )
 }
 

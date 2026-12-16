@@ -81,6 +81,21 @@ pub fn brand_logo_pixels() -> Option<&'static Pixels> {
     BRAND_PIXELS.as_ref()
 }
 
+/// Decodes a downloaded poster image (JPEG, PNG, or WebP) into bounded RGBA `Pixels`.
+pub fn decode_poster_pixels(bytes: &[u8]) -> Option<Pixels> {
+    const MAX_POSTER_W: u32 = 256;
+    const MAX_POSTER_H: u32 = 384;
+    let img = image::load_from_memory(bytes).ok()?;
+    let resized = if img.width() > MAX_POSTER_W || img.height() > MAX_POSTER_H {
+        img.thumbnail(MAX_POSTER_W, MAX_POSTER_H)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    (w > 0 && h > 0).then(|| Pixels::from_rgba(w, h, rgba.into_raw()))
+}
+
 const QR_DARK_RGBA: [u8; 4] = [0x10, 0x29, 0x1e, 0xff];
 const QR_LIGHT_RGBA: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
 const QUIET_ZONE: usize = 4;

@@ -1,5 +1,6 @@
 //! Application state, background API requests, and headless preview scenes.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -226,8 +227,16 @@ pub struct MoveDownloadForm {
     pub error: String,
 }
 
+#[derive(Clone)]
+pub enum PosterLoadState {
+    Loading,
+    Ready(Pixels),
+    Failed,
+}
+
 pub struct DownloadsState {
     pub items: Vec<TorrentItem>,
+    pub posters: HashMap<String, PosterLoadState>,
     pub loaded: bool,
     pub loading: bool,
     pub engine_ready: bool,
@@ -254,6 +263,7 @@ impl Default for DownloadsState {
     fn default() -> Self {
         Self {
             items: Vec::new(),
+            posters: HashMap::new(),
             loaded: false,
             loading: false,
             engine_ready: true,
@@ -302,6 +312,16 @@ impl DownloadsState {
                 other => t.state == other,
             })
             .collect()
+    }
+
+    pub fn poster_pixels(&self, url: &str) -> Option<&Pixels> {
+        if url.is_empty() {
+            return None;
+        }
+        match self.posters.get(url) {
+            Some(PosterLoadState::Ready(px)) => Some(px),
+            _ => None,
+        }
     }
 
     pub fn any_action_busy(&self) -> bool {
@@ -462,6 +482,7 @@ pub struct AppState {
     pub error: String,
 
     pub view: ViewTab,
+    pub previous_view: ViewTab,
     pub settings_tab: SettingsTab,
     pub open_dropdown: Option<DropdownId>,
     pub toast: String,
@@ -496,6 +517,7 @@ impl AppState {
             qr_pixels: None,
             error: String::new(),
             view: ViewTab::Connect,
+            previous_view: ViewTab::Connect,
             settings_tab: SettingsTab::Connections,
             open_dropdown: None,
             toast: String::new(),
@@ -588,6 +610,9 @@ impl AppState {
     }
 
     pub fn switch_view(&mut self, view: ViewTab) {
+        if view != ViewTab::Settings {
+            self.previous_view = view;
+        }
         self.view = view;
         self.toast.clear();
         self.open_dropdown = None;
@@ -603,6 +628,18 @@ impl AppState {
                 }
                 ViewTab::Connect => {}
             }
+        }
+    }
+
+    pub fn toggle_settings(&mut self) {
+        if self.view == ViewTab::Settings {
+            let target = match self.previous_view {
+                ViewTab::Settings => ViewTab::Connect,
+                other => other,
+            };
+            self.switch_view(target);
+        } else {
+            self.switch_view(ViewTab::Settings);
         }
     }
 
@@ -1034,11 +1071,79 @@ impl AppState {
                 let needs_refetch =
                     s.downloads
                         .apply_fetch_result(fetch_gen, status_res, downloads_res, stamp);
+                s.ensure_download_posters();
                 if needs_refetch && s.ready && !s.shutting_down {
                     s.refresh_downloads(true);
                 }
             });
         });
+    }
+
+    pub fn ensure_download_posters(&mut self) {
+        const MAX_POSTER_CACHE: usize = 64;
+        if self.downloads.posters.len() > MAX_POSTER_CACHE {
+            let active: HashSet<&str> = self
+                .downloads
+                .items
+                .iter()
+                .map(|t| t.poster.as_str())
+                .filter(|u| !u.is_empty())
+                .collect();
+            self.downloads
+                .posters
+                .retain(|url, _| active.contains(url.as_str()));
+        }
+
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        if !self.ready || self.shutting_down {
+            return;
+        }
+
+        let to_load: Vec<(String, String)> = self
+            .downloads
+            .items
+            .iter()
+            .filter_map(|t| {
+                let url = t.poster.trim();
+                if url.is_empty() || self.downloads.posters.contains_key(url) {
+                    None
+                } else {
+                    Some((t.torrent_id.clone(), url.to_string()))
+                }
+            })
+            .collect();
+
+        if to_load.is_empty() {
+            return;
+        }
+
+        let origin = self.desktop_origin.clone();
+        let code = self.code.clone();
+        for (torrent_id, url) in to_load {
+            if self.downloads.posters.contains_key(&url) {
+                continue;
+            }
+            self.downloads
+                .posters
+                .insert(url.clone(), PosterLoadState::Loading);
+            let origin = origin.clone();
+            let code = code.clone();
+            let handle = handle.clone();
+            let _ = rune::task::spawn("load download poster", move || {
+                let state = match api::fetch_download_poster(&origin, &code, &torrent_id)
+                    .ok()
+                    .and_then(|bytes| crate::qr::decode_poster_pixels(&bytes))
+                {
+                    Some(px) => PosterLoadState::Ready(px),
+                    None => PosterLoadState::Failed,
+                };
+                handle.update(move |s, _| {
+                    s.downloads.posters.insert(url, state);
+                });
+            });
+        }
     }
 
     pub fn set_downloads_filter(&mut self, filter: &str) {
