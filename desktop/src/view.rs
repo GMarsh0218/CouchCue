@@ -20,7 +20,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let (win_w, win_h) = cx.window_size();
     let compact = win_h <= 680.0;
     let narrow = win_w <= 550.0;
-    let pad_x = if narrow { 20.0 } else { 24.0 };
+    let pad_x = if win_w <= 460.0 {
+        16.0
+    } else if narrow {
+        20.0
+    } else {
+        24.0
+    };
     let dark = cx.system_dark();
     let pal = palette(dark);
 
@@ -41,8 +47,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let mut overlays: Vec<El> = Vec::new();
 
-    let header = header_bar(s, pad_x, compact, titlebar_h, insets, pal);
-    let nav = nav_bar(s, pad_x, pal);
+    let header = header_bar(s, pad_x, compact, narrow, titlebar_h, insets, pal);
+    let nav = nav_bar(s, pad_x, compact, narrow, pal);
     let main = match s.view {
         ViewTab::Connect => connect_panel(s, pad_x, win_h, compact, dark, pal),
         ViewTab::Downloads => downloads_panel(s, pad_x, narrow, pal, &mut overlays),
@@ -70,12 +76,25 @@ fn header_bar(
     s: &AppState,
     pad_x: f32,
     compact: bool,
+    narrow: bool,
     titlebar_h: f32,
     insets: ChromeInsets,
     pal: &'static Colors,
 ) -> El {
-    let logo_size = if compact { 26.0 } else { 30.0 };
-    let logo_radius = if compact { 6.0 } else { 7.0 };
+    let logo_size = if narrow {
+        22.0
+    } else if compact {
+        26.0
+    } else {
+        30.0
+    };
+    let logo_radius = if narrow {
+        5.0
+    } else if compact {
+        6.0
+    } else {
+        7.0
+    };
 
     let logo_el = if let Some(px) = crate::qr::brand_logo_pixels() {
         el().key("brand-logo")
@@ -93,16 +112,22 @@ fn header_bar(
             .child(text("▶").font(t::BUTTON_PRIMARY).color(pal.on_primary))
     };
 
+    let (brand_bold, brand_regular) = if narrow {
+        (t::BRAND_BOLD_COMPACT, t::BRAND_REGULAR_COMPACT)
+    } else {
+        (t::BRAND_BOLD, t::BRAND_REGULAR)
+    };
+
     let brand = row()
         .key("tray-brand")
         .items_center()
-        .gap(9.0)
+        .gap(if narrow { 7.0 } else { 9.0 })
         .child(logo_el)
         .child(
             row()
                 .items_start()
-                .child(text("Couch ").font(t::BRAND_BOLD).color(pal.green))
-                .child(text("Cue").font(t::BRAND_REGULAR).color(pal.green))
+                .child(text("Couch ").font(brand_bold).color(pal.green))
+                .child(text("Cue").font(brand_regular).color(pal.green))
                 .child(text("®").font(t::BRAND_SUP).color(pal.green).pl(2.0).pt(2.0)),
         );
 
@@ -125,12 +150,12 @@ fn header_bar(
         .key("tray-status")
         .role("status")
         .items_center()
-        .gap(8.0)
+        .gap(if narrow { 6.0 } else { 8.0 })
         .child(dot)
         .child(text(s.status_label()).font(t::STATUS).color(pal.muted));
 
     let pr = if insets.trailing > 0.0 {
-        insets.trailing + 14.0
+        insets.trailing + if narrow { 8.0 } else { 14.0 }
     } else {
         pad_x
     };
@@ -143,14 +168,14 @@ fn header_bar(
         .pr(pr)
         .items_center()
         .justify_between()
-        .gap(16.0)
+        .gap(if narrow { 8.0 } else { 16.0 })
         .window_drag()
         .border_sides([0.0, 0.0, 1.0, 0.0], pal.border)
         .child(brand)
         .child(status)
 }
 
-fn nav_bar(s: &AppState, pad_x: f32, pal: &'static Colors) -> El {
+fn nav_bar(s: &AppState, pad_x: f32, compact: bool, narrow: bool, pal: &'static Colors) -> El {
     let tab = |id: ViewTab, key: &'static str, label: &'static str, badge: Option<usize>| {
         let active = s.view == id;
         let mut inner = row().items_center().gap(6.0).child(
@@ -185,7 +210,7 @@ fn nav_bar(s: &AppState, pad_x: f32, pal: &'static Colors) -> El {
             .a11y_selected(active)
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .py(13.0)
+            .py(if compact { 9.0 } else { 13.0 })
             .border_sides(
                 [0.0, 0.0, 2.0, 0.0],
                 if active { pal.green } else { Color::TRANSPARENT },
@@ -203,7 +228,7 @@ fn nav_bar(s: &AppState, pad_x: f32, pal: &'static Colors) -> El {
         .label("Desktop navigation")
         .w_full()
         .px(pad_x)
-        .gap(28.0)
+        .gap(if narrow { 18.0 } else { 28.0 })
         .border_sides([0.0, 0.0, 1.0, 0.0], pal.border)
         .child(tab(ViewTab::Connect, "nav-connect", "Connect phone", None))
         .child(tab(
@@ -223,10 +248,10 @@ fn connect_panel(
     dark: bool,
     pal: &'static Colors,
 ) -> El {
-    let py = if compact { 12.0 } else { 20.0 };
+    let py = if compact { 8.0 } else { 20.0 };
     let err_trim = if s.error.is_empty() { 0.0 } else { 52.0 };
     let qr_size = if compact {
-        (win_h - 455.0 - err_trim).clamp(96.0, 184.0)
+        (win_h - 405.0 - err_trim).clamp(96.0, 184.0)
     } else {
         (win_h - 425.0 - err_trim).clamp(116.0, 210.0)
     };
@@ -236,7 +261,7 @@ fn connect_panel(
         .w_full()
         .max_w(440.0)
         .items_center()
-        .gap(if compact { 6.0 } else { 10.0 });
+        .gap(if compact { 5.0 } else { 10.0 });
 
     if !s.error.is_empty() {
         content = content.child(error_banner("tray-error", &s.error, pal));
@@ -248,22 +273,13 @@ fn connect_panel(
         t::CONNECT_H1
     };
 
-    content = content
-        .child(
-            col()
-                .key("connect-heading")
-                .items_center()
-                .child(text("Scan to open Couch Cue").font(h1_font).color(pal.green))
-                .child(text("on your phone.").font(h1_font).color(pal.green)),
-        )
-        .child(
-            text("Point your phone’s camera at the QR code, then tap the link.")
-                .key("connect-subtitle")
-                .font(t::BODY)
-                .color(pal.muted)
-                .align(Align::Center)
-                .wrap(),
-        );
+    content = content.child(
+        col()
+            .key("connect-heading")
+            .items_center()
+            .child(text("Scan to open Couch Cue").font(h1_font).color(pal.green))
+            .padding(10.0),
+    );
 
     let qr_inner = if let Some(px) = &s.qr_pixels {
         el().key("qr-image")
@@ -295,7 +311,6 @@ fn connect_panel(
                     .wrap(),
             )
     };
-
     let qr_card = el()
         .key("qr-card")
         .size(qr_size, qr_size)
@@ -363,12 +378,12 @@ fn connect_panel(
 
     let pairing_card = col()
         .key("pairing-card")
-        .w_full()
-        .px(16.0)
-        .py(if compact { 8.0 } else { 12.0 })
+        .min_w(180.0)
+        .px(20.0)
+        .py(if compact { 5.0 } else { 8.0 })
         .items_center()
-        .gap(4.0)
-        .radius(9.0)
+        .gap(if compact { 1.0 } else { 2.0 })
+        .radius(8.0)
         .fill(pal.surface)
         .border(1.0, pal.border_card)
         .hover(if s.code.is_empty() {
@@ -1760,7 +1775,7 @@ fn settings_panel(
     } else {
         inner = inner
             .child(text("Settings").key("settings-title").font(t::SETTINGS_H2).color(pal.green))
-            .child(settings_tabs_bar(s, pal));
+            .child(settings_tabs_bar(s, narrow, pal));
 
         inner = match s.settings_tab {
             SettingsTab::Connections => inner.child(connections_tab(s, pal, overlays)),
@@ -1797,7 +1812,7 @@ fn settings_panel(
         .child(inner)
 }
 
-fn settings_tabs_bar(s: &AppState, pal: &'static Colors) -> El {
+fn settings_tabs_bar(s: &AppState, narrow: bool, pal: &'static Colors) -> El {
     let mut track = row()
         .key("settings-tabs")
         .role("tablist")
@@ -1826,7 +1841,7 @@ fn settings_tabs_bar(s: &AppState, pal: &'static Colors) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .h(38.0)
-                .px(8.0)
+                .px(if narrow { 4.0 } else { 8.0 })
                 .center()
                 .radius(6.0)
                 .fill(if active {
@@ -2556,7 +2571,7 @@ fn footer_bar(pad_x: f32, compact: bool, pal: &'static Colors) -> El {
         .key("footer")
         .w_full()
         .px(pad_x)
-        .py(if compact { 9.0 } else { 12.0 })
+        .py(if compact { 7.0 } else { 12.0 })
         .items_center()
         .justify_center()
         .gap(8.0)

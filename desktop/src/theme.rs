@@ -135,6 +135,14 @@ pub const BRAND_REGULAR: TextStyle = TextStyle::new(22.0, 400.0)
     .family(SANS)
     .tracking(-0.7)
     .lh(26.0);
+pub const BRAND_BOLD_COMPACT: TextStyle = TextStyle::new(17.0, 650.0)
+    .family(SANS)
+    .tracking(-0.5)
+    .lh(21.0);
+pub const BRAND_REGULAR_COMPACT: TextStyle = TextStyle::new(17.0, 400.0)
+    .family(SANS)
+    .tracking(-0.5)
+    .lh(21.0);
 pub const BRAND_SUP: TextStyle = TextStyle::new(9.5, 400.0).family(SANS).lh(12.0);
 
 pub const STATUS: TextStyle = TextStyle::new(11.5, 400.0).family(SANS).lh(16.0);
@@ -168,14 +176,14 @@ pub const EYEBROW: TextStyle = TextStyle::new(9.5, 650.0)
     .family(SANS)
     .tracking(1.3)
     .lh(13.0);
-pub const CODE: TextStyle = TextStyle::new(28.0, 600.0)
-    .family(SANS)
-    .tracking(3.0)
-    .lh(34.0);
-pub const CODE_COMPACT: TextStyle = TextStyle::new(24.0, 600.0)
+pub const CODE: TextStyle = TextStyle::new(24.0, 600.0)
     .family(SANS)
     .tracking(2.5)
-    .lh(29.0);
+    .lh(28.0);
+pub const CODE_COMPACT: TextStyle = TextStyle::new(20.0, 600.0)
+    .family(SANS)
+    .tracking(2.0)
+    .lh(24.0);
 
 pub const LINK: TextStyle = TextStyle::new(11.5, 400.0).family(SANS).lh(16.0);
 pub const FOOTER: TextStyle = TextStyle::new(10.5, 400.0).family(SANS).lh(16.0);

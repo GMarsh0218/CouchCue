@@ -19,6 +19,7 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::any;
+use bytes::Bytes;
 use chrono::Utc;
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -35,6 +36,7 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio_util::sync::CancellationToken;
 use url::{Url, form_urlencoded};
 
+use crate::embedded_dist::{get_embedded_asset, has_embedded_dist};
 use crate::errors::{ApiFailure, IntegrationError, TorrentError};
 use crate::integration_settings::IntegrationSettings;
 use crate::magnets::tv_magnet;
@@ -181,11 +183,11 @@ pub fn local_hostname() -> String {
 }
 
 struct CachedStaticAsset {
-    stamp: (Option<SystemTime>, u64),
+    stamp: Option<(Option<SystemTime>, u64)>,
     content_type: String,
     etag: String,
-    raw: bytes::Bytes,
-    gz: Option<bytes::Bytes>,
+    raw: Bytes,
+    gz: Option<Bytes>,
 }
 
 struct RemoteJsonCache {
@@ -198,6 +200,7 @@ struct RemoteJsonCache {
 pub struct ServerOptions {
     pub root: PathBuf,
     pub data_dir: Option<PathBuf>,
+    pub dist_dir: Option<PathBuf>,
     pub bind_host: String,
     pub port: u16,
     pub pairing_code: Option<String>,
@@ -219,6 +222,7 @@ impl ServerOptions {
         Self {
             root,
             data_dir: None,
+            dist_dir: crate::paths::env_path("COUCH_DIST_DIR"),
             bind_host: "0.0.0.0".to_string(),
             port,
             pairing_code,
@@ -232,6 +236,7 @@ impl ServerOptions {
 pub struct AppBackend {
     pub root: PathBuf,
     pub data_dir: PathBuf,
+    dist_dir: Option<PathBuf>,
     pub inbox_db_path: PathBuf,
     pub pairing_code: String,
     pairing_digest: [u8; 32],
@@ -317,6 +322,7 @@ impl AppBackend {
 
         Ok(Arc::new(Self {
             root: opts.root.clone(),
+            dist_dir: opts.dist_dir.clone(),
             data_dir,
             inbox_db_path,
             pairing_code,
@@ -1259,9 +1265,17 @@ impl AppBackend {
         Ok(())
     }
 
-    fn load_static_asset(&self, path: &Path) -> Option<Arc<CachedStaticAsset>> {
-        let meta = std::fs::metadata(path).ok()?;
-        let stamp = (meta.modified().ok(), meta.len());
+    fn load_static_asset(
+        &self,
+        path: &Path,
+        embedded: Option<&'static [u8]>,
+    ) -> Option<Arc<CachedStaticAsset>> {
+        let stamp = if embedded.is_some() {
+            None
+        } else {
+            let meta = std::fs::metadata(path).ok()?;
+            Some((meta.modified().ok(), meta.len()))
+        };
         {
             let cache = self.static_cache.lock();
             if let Some(asset) = cache.0.get(path) {
@@ -1270,7 +1284,10 @@ impl AppBackend {
                 }
             }
         }
-        let raw = std::fs::read(path).ok()?;
+        let raw = match embedded {
+            Some(bytes) => Bytes::from_static(bytes),
+            None => Bytes::from(std::fs::read(path).ok()?),
+        };
         let ctype = mime_guess::from_path(path)
             .first_or_octet_stream()
             .essence_str()
@@ -1290,8 +1307,8 @@ impl AppBackend {
             stamp,
             content_type: ctype,
             etag,
-            raw: raw.into(),
-            gz: gz.map(bytes::Bytes::from),
+            raw,
+            gz: gz.map(Bytes::from),
         });
         let mut cache = self.static_cache.lock();
         if cache.0.len() >= 128 && !cache.0.contains_key(path) {
@@ -1334,10 +1351,11 @@ impl RunningServer {
             validate_pairing_code(code)?;
         }
         let listener = bind_exclusive_listener(&opts.bind_host, opts.port)?;
-        let actual_port = listener
+        let local_addr = listener
             .local_addr()
-            .map_err(|e| format!("Could not read bound address: {e}"))?
-            .port();
+            .map_err(|e| format!("Could not read bound address: {e}"))?;
+        let bound_ip = local_addr.ip();
+        let actual_port = local_addr.port();
 
         let backend = AppBackend::initialize(&opts).await?;
         let cancel = CancellationToken::new();
@@ -1353,8 +1371,26 @@ impl RunningServer {
                 .await;
         });
 
-        let desktop_origin = format!("http://127.0.0.1:{actual_port}");
-        let (phone_link, phone_qr, phone_error) = match detect_phone_host(opts.phone_host.as_deref()) {
+        let desktop_origin = match bound_ip {
+            IpAddr::V4(v4) if v4.is_unspecified() => format!("http://127.0.0.1:{actual_port}"),
+            IpAddr::V4(v4) => format!("http://{v4}:{actual_port}"),
+            IpAddr::V6(v6) if v6.is_unspecified() => format!("http://[::1]:{actual_port}"),
+            IpAddr::V6(v6) => format!("http://[{v6}]:{actual_port}"),
+        };
+        let detected_phone = if opts.phone_host.is_some() {
+            detect_phone_host(opts.phone_host.as_deref())
+        } else if bound_ip.is_loopback() {
+            Err("Server is bound to localhost only; bind to 0.0.0.0 or a LAN IP for phone access."
+                .to_string())
+        } else if !bound_ip.is_unspecified() {
+            Ok(match bound_ip {
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) => format!("[{v6}]"),
+            })
+        } else {
+            detect_phone_host(None)
+        };
+        let (phone_link, phone_qr, phone_error) = match detected_phone {
             Ok(host) => {
                 let link = format!("http://{host}:{actual_port}/");
                 match encode_qr_bits(&link) {
@@ -2133,12 +2169,21 @@ async fn handle_api_post(
     }
 }
 
-fn serve_static(
+pub(crate) fn serve_static(
     state: &Arc<AppBackend>,
     req_path: &str,
     headers: &HeaderMap,
     accepts_gz: bool,
 ) -> Response {
+    let rel = req_path.trim_start_matches('/');
+    let forbidden = || {
+        json_response(StatusCode::FORBIDDEN, &json!({ "error": "Forbidden" }), accepts_gz)
+    };
+    let decoded = percent_encoding::percent_decode_str(rel).decode_utf8_lossy();
+    if decoded.contains('\\') || decoded.split('/').any(|s| s == "..") || rel.contains(':') {
+        return forbidden();
+    }
+
     let unavailable = || {
         json_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2146,36 +2191,48 @@ fn serve_static(
             accepts_gz,
         )
     };
-    let forbidden = || {
-        json_response(StatusCode::FORBIDDEN, &json!({ "error": "Forbidden" }), accepts_gz)
-    };
     // A build may create dist after startup. Cache only a successful resolution.
     let dist_root = if let Some(root) = state.dist_root.get() {
-        root
-    } else if let Ok(root) = resolve_clean_path(&state.root.join("dist")) {
-        state.dist_root.get_or_init(|| root)
+        Some(root)
+    } else {
+        let disk = state.dist_dir.clone().or_else(|| {
+            let dir = state.root.join("dist");
+            dir.join("index.html").is_file().then_some(dir)
+        });
+        if let Some(dir) = disk {
+            match resolve_clean_path(&dir) {
+                Ok(root) => Some(state.dist_root.get_or_init(|| root)),
+                Err(_) => return unavailable(),
+            }
+        } else {
+            None
+        }
+    };
+    let (asset, is_fallback) = if let Some(root) = dist_root {
+        let candidate = root.join(rel);
+        let (target, fallback) = match resolve_clean_path(&candidate) {
+            Ok(resolved) if !resolved.starts_with(root) => return forbidden(),
+            Ok(resolved) if resolved.is_file() => (resolved, false),
+            _ => match resolve_clean_path(&root.join("index.html")) {
+                Ok(index) if index.starts_with(root) => (index, true),
+                Ok(_) => return forbidden(),
+                Err(_) => return unavailable(),
+            },
+        };
+        (state.load_static_asset(&target, None), fallback)
+    } else if has_embedded_dist() {
+        let (name, bytes, fallback) = match get_embedded_asset(rel) {
+            Some(bytes) => (rel, bytes, false),
+            None => match get_embedded_asset("index.html") {
+                Some(index) => ("index.html", index, true),
+                None => return unavailable(),
+            },
+        };
+        (state.load_static_asset(Path::new(name), Some(bytes)), fallback)
     } else {
         return unavailable();
     };
-    let rel = req_path.trim_start_matches('/');
-    let candidate = dist_root.join(rel);
-    let (target, is_fallback) = match resolve_clean_path(&candidate) {
-        Ok(resolved) if !resolved.starts_with(dist_root) => return forbidden(),
-        Ok(resolved) if resolved.is_file() => (resolved, false),
-        _ => {
-            if rel.split('/').any(|s| s == "..") {
-                return forbidden();
-            }
-            // The fallback can itself be a symlink outside the cached root.
-            match resolve_clean_path(&dist_root.join("index.html")) {
-                Ok(index) if index.starts_with(dist_root) => (index, true),
-                Ok(_) => return forbidden(),
-                Err(_) => return unavailable(),
-            }
-        }
-    };
-
-    let Some(asset) = state.load_static_asset(&target) else {
+    let Some(asset) = asset else {
         return unavailable();
     };
 
@@ -2194,7 +2251,9 @@ fn serve_static(
                 .status(StatusCode::NOT_MODIFIED)
                 .header(ETAG, &asset.etag)
                 .header(CACHE_CONTROL, cache_control)
-                .header(CONTENT_LENGTH, "0")
+                .header(VARY, "Accept-Encoding")
+                .header("x-content-type-options", "nosniff")
+                .header(REFERRER_POLICY, "no-referrer")
                 .body(Body::empty())
                 .unwrap();
         }
@@ -2717,6 +2776,7 @@ mod hot_path_tests {
 
     async fn backend(root: &Path) -> Arc<AppBackend> {
         let mut opts = ServerOptions::for_root(root.to_owned());
+        opts.dist_dir = None;
         opts.start_torrent_engine = false;
         opts.pairing_code = Some("Test99".into());
         AppBackend::initialize(&opts).await.unwrap()
@@ -2728,13 +2788,22 @@ mod hot_path_tests {
         let state = backend(tmp.path()).await;
         let headers = HeaderMap::new();
         let page = |gzip| serve_static(&state, "/route", &headers, gzip);
-        assert_eq!(page(false).status(), StatusCode::SERVICE_UNAVAILABLE);
+        if let Some(index) = get_embedded_asset("index.html") {
+            let initial = page(false);
+            assert_eq!(initial.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(initial.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(body, index);
+        } else {
+            assert_eq!(page(false).status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
 
         let dist = tmp.path().join("dist");
         std::fs::create_dir(&dist).unwrap();
         let index = dist.join("index.html");
         std::fs::write(&index, "hello".repeat(500)).unwrap();
-        let cached = state.load_static_asset(&resolve_clean_path(&index).unwrap()).unwrap();
+        let cached = state
+            .load_static_asset(&resolve_clean_path(&index).unwrap(), None)
+            .unwrap();
         for gzip in [false, true] {
             let response = page(gzip);
             assert_eq!(response.status(), StatusCode::OK);

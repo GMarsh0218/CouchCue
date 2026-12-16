@@ -29,8 +29,8 @@ use qr::{install_app_icon, load_tray_icon};
 use state::{AppState, FrameMetricsSlot, SettingsTab, TraySlot, ViewTab};
 
 const APP_ID: &str = "com.couchcue.desktop";
-const WINDOW_SIZE: (f32, f32) = (660.0, 820.0);
-const MIN_WINDOW_SIZE: (f32, f32) = (520.0, 600.0);
+const WINDOW_SIZE: (f32, f32) = (440.0, 540.0);
+const MIN_WINDOW_SIZE: (f32, f32) = (420.0, 500.0);
 const TRAY_MARGIN_PX: i32 = 12;
 
 fn main() {
