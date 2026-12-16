@@ -16,6 +16,8 @@ const paths = {
   tv: 'M3 7h18v14H3zM8 2l4 5 4-5',
   download: 'M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5',
   github: 'M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22',
+  sun: 'M12 3v2m0 14v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M3 12h2m14 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0',
+  moon: 'M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z',
 };
 const Icon = React.memo(function Icon({ name, size = 20, ...props }) {
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}><path d={paths[name]} /></svg>;
@@ -164,8 +166,9 @@ const remaining = seconds => {
 
 const TorrentCard = React.memo(function TorrentCard({ t, canManageFolders, removingId, actionId, onPauseResume, onMove, onRemove, onRecover }) {
   const progress = Math.min(100, Math.max(0, Number(t.progress) || 0));
+  const stateClass = t.state === 'Error' || t.state === 'Deleting' ? 'torrent-state-error' : (t.state === 'Paused' || t.state === 'Queued') ? 'torrent-state-muted' : '';
   return <article className="torrent-card">
-    <div className="torrent-title"><h2>{t.name || 'Waiting for metadata…'}</h2><span className={`torrent-state ${t.state === 'Error' ? 'torrent-state-error' : ''}`}>{t.state || 'Unknown'}</span></div>
+    <div className="torrent-title"><h2>{t.name || 'Waiting for metadata…'}</h2><span className={`torrent-state ${stateClass}`}>{t.state || 'Unknown'}</span></div>
     <div className="torrent-progress-label"><span>{bytes(t.total_done)} of {bytes(t.total_wanted)}</span><strong>{progress.toFixed(1)}%</strong></div>
     <progress max="100" value={progress} aria-label={`${t.name || 'Torrent'} progress`}/>
     <dl><div><dt>Download</dt><dd>↓ {bytes(t.download_payload_rate)}/s</dd></div><div><dt>Upload</dt><dd>↑ {bytes(t.upload_payload_rate)}/s</dd></div><div><dt>Time left</dt><dd>{t.state === 'Downloading' ? remaining(t.eta) : '—'}</dd></div><div><dt>Seeds / Peers</dt><dd>{t.num_seeds ?? '—'} / {t.num_peers ?? '—'}</dd></div><div><dt>Share ratio</dt><dd>{Number.isFinite(Number(t.ratio)) ? Number(t.ratio).toFixed(2) : '—'}</dd></div></dl>
@@ -173,7 +176,7 @@ const TorrentCard = React.memo(function TorrentCard({ t, canManageFolders, remov
     {t.pause_reason && <p className="torrent-pause-reason">{{ manual: 'Paused by you.', ratio: 'Target share ratio reached.', ratio_reached: 'Target share ratio reached.', seeding_stopped: 'Sharing stopped by your preference.' }[t.pause_reason] || String(t.pause_reason).replaceAll('_', ' ')}{String(t.pause_reason).toLowerCase().includes('ratio') && ' · Resume to continue sharing beyond the target ratio.'}</p>}
     <p className="folder-current">{t.moving ? `Moving to ${t.moving_to || 'selected folder'}…` : t.download_location || ''}{!t.moving && t.move_completed && !t.is_finished && <> · Moves when finished to {t.move_completed_path}</>}</p>
     {t.recovery_paths?.length === 2 && canManageFolders && <div><p>Reconcile the files in both folders first, then choose the folder to use. Both folders will be kept and the chosen files rechecked.</p>{t.recovery_metadata_fetching && <p role="status">Fetching torrent metadata. Choose the folder again when it is ready.</p>}{t.recovery_metadata_error && <p className="error-text" role="alert">{t.recovery_metadata_error}</p>}{t.recovery_paths.map((path, i) => <p key={i}>{path} <button className="secondary" disabled={actionId !== null || t.deletion_pending || t.recovery_metadata_fetching} onClick={() => onRecover(t, i === 0 ? 'source' : 'destination')}>Use this folder</button></p>)}</div>}
-    <div className="torrent-actions">{t.action !== null && <button className="secondary" disabled={Boolean(t.moving || t.deletion_pending || t.recovery_paths?.length) || removingId !== null || actionId !== null} onClick={() => onPauseResume(t)}>{actionId === t.torrent_id ? 'Updating…' : t.action === 'retry' ? 'Retry' : (t.action === 'resume' || (!t.action && t.state === 'Paused')) ? 'Resume' : 'Pause'}</button>}{canManageFolders && <button className="secondary" disabled={Boolean(t.moving || t.deletion_pending || t.recovery_paths?.length) || removingId !== null || actionId !== null} onClick={() => onMove(t)}>{t.moving ? 'Moving…' : 'Move download'}</button>}<button className="secondary" disabled={Boolean(t.moving || t.deletion_pending) || removingId !== null || actionId !== null} onClick={() => onRemove(t)}>{removingId === t.torrent_id ? 'Removing…' : 'Remove torrent (keep files)'}</button><button className="secondary" disabled={Boolean(t.moving || t.deletion_pending) || removingId !== null || actionId !== null} onClick={() => onRemove(t, true)}>Remove torrent and data</button></div>
+    <div className="torrent-actions">{t.action !== null && <button className="secondary" disabled={Boolean(t.moving || t.deletion_pending || t.recovery_paths?.length) || removingId !== null || actionId !== null} onClick={() => onPauseResume(t)}>{actionId === t.torrent_id ? 'Updating…' : t.action === 'retry' ? 'Retry' : (t.action === 'resume' || (!t.action && t.state === 'Paused')) ? 'Resume' : 'Pause'}</button>}{canManageFolders && <button className="secondary" disabled={Boolean(t.moving || t.deletion_pending || t.recovery_paths?.length) || removingId !== null || actionId !== null} onClick={() => onMove(t)}>{t.moving ? 'Moving…' : 'Move download'}</button>}<button className="secondary" disabled={Boolean(t.moving || t.deletion_pending) || removingId !== null || actionId !== null} onClick={() => onRemove(t)}>{removingId === t.torrent_id ? 'Removing…' : 'Remove torrent (keep files)'}</button><button className="secondary danger" disabled={Boolean(t.moving || t.deletion_pending) || removingId !== null || actionId !== null} onClick={() => onRemove(t, true)}>Remove torrent and data</button></div>
   </article>;
 });
 
@@ -291,7 +294,41 @@ function DownloadsPage({ api, code, configured, engineError, canManageFolders })
   </section>;
 }
 
+function useTheme() {
+  const [preference, setPreference] = useState(() => {
+    try {
+      const saved = localStorage.getItem('couch-theme');
+      return saved === 'dark' || saved === 'light' ? saved : null;
+    } catch { return null; }
+  });
+  const [systemDark, setSystemDark] = useState(() =>
+    typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches)
+  );
+  useEffect(() => {
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)');
+    if (!media) return;
+    const onChange = event => setSystemDark(event.matches);
+    setSystemDark(media.matches);
+    media.addEventListener('change', onChange);
+    return () => media.removeEventListener('change', onChange);
+  }, []);
+  const isDark = preference ? preference === 'dark' : systemDark;
+  useEffect(() => {
+    if (preference) document.documentElement.dataset.theme = preference;
+    else delete document.documentElement.dataset.theme;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', isDark ? '#181d1a' : '#f6f5ef');
+  }, [preference, isDark]);
+  const toggleTheme = useCallback(() => {
+    const next = isDark ? 'light' : 'dark';
+    setPreference(next);
+    try { localStorage.setItem('couch-theme', next); } catch {}
+  }, [isDark]);
+  return { isDark, toggleTheme };
+}
+
 function App() {
+  const { isDark, toggleTheme } = useTheme();
   const [code, setCode] = useState(() => sessionStorage.getItem('couch-code') || '');
   const [codeInput, setCodeInput] = useState('');
   const [pairOpen, setPairOpen] = useState(false);
@@ -559,7 +596,7 @@ function App() {
   const isInbox = view === 'inbox';
 
   return <>
-    <header className="header"><a href={connected ? "/" : undefined} className="brand" aria-label="Couch Cue home"><img className="brand-icon" src="/couch-cue.svg" width="37" height="37" alt=""/>Couch<span className="brand-light">Cue</span><span className="brand-dot">®</span></a><nav aria-label="Main navigation"><button disabled={!connected} className={view === 'discover' ? 'nav-active' : ''} onClick={() => changeView('discover')}>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'nav-active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox" size={17}/>Inbox</button><button disabled={!connected} className={view === 'torrents' ? 'nav-active' : ''} onClick={() => changeView('torrents')}><Icon name="download" size={17}/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'nav-active' : ''} onClick={() => changeView('options')}>Settings</button></nav><button className={`connection ${computer && !reconnecting ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{reconnecting ? 'Reconnecting…' : computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button></header>
+    <header className="header"><a href={connected ? "/" : undefined} className="brand" aria-label="Couch Cue home"><img className="brand-icon" src="/couch-cue.svg" width="37" height="37" alt=""/>Couch<span className="brand-light">Cue</span><span className="brand-dot">®</span></a><nav aria-label="Main navigation"><button disabled={!connected} className={view === 'discover' ? 'nav-active' : ''} onClick={() => changeView('discover')}>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'nav-active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox" size={17}/>Inbox</button><button disabled={!connected} className={view === 'torrents' ? 'nav-active' : ''} onClick={() => changeView('torrents')}><Icon name="download" size={17}/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'nav-active' : ''} onClick={() => changeView('options')}>Settings</button></nav><div className="header-actions"><button className={`connection ${computer && !reconnecting ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{reconnecting ? 'Reconnecting…' : computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button><button type="button" className="theme-toggle" aria-label="Dark mode" aria-pressed={isDark} title={isDark ? 'Switch to light mode' : 'Switch to dark mode'} onClick={toggleTheme}><Icon name={isDark ? 'sun' : 'moon'} size={17}/></button></div></header>
     <main>
       {reconnecting && !selected && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}
       {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches}/> : view === 'torrents' ? <DownloadsPage api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
