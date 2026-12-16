@@ -331,7 +331,7 @@ const TorrentCard = React.memo(function TorrentCard({ t, showAdvanced, menuOpen,
   </article>;
 });
 
-function DownloadsPage({ api, code, configured, engineError, canManageFolders }) {
+function DownloadsPage({ showAdvanced, api, code, configured, engineError, canManageFolders }) {
   const [removingId, setRemovingId] = useState(null);
   const [removeError, setRemoveError] = useState('');
   const removalBusy = useRef(false);
@@ -346,13 +346,6 @@ function DownloadsPage({ api, code, configured, engineError, canManageFolders })
   const [refresh, setRefresh] = useState(0);
   const [filter, setFilter] = useState('all');
   const [openMenuId, setOpenMenuId] = useState(null);
-  const [showAdvanced, setShowAdvanced] = useState(() => {
-    try { return localStorage.getItem('couch-downloads-advanced') === '1'; } catch { return false; }
-  });
-  const toggleAdvanced = useCallback(checked => {
-    setShowAdvanced(checked);
-    try { localStorage.setItem('couch-downloads-advanced', checked ? '1' : '0'); } catch {}
-  }, []);
   const toggleMenu = useCallback(id => {
     setOpenMenuId(cur => cur === id ? null : id);
   }, []);
@@ -456,7 +449,7 @@ function DownloadsPage({ api, code, configured, engineError, canManageFolders })
   return <section className="torrents-page">
     {!configured ? <div className="empty"><Icon name="download" size={32}/><h3>Downloads are unavailable.</h3><p role="alert">{engineError}</p></div> : <>
       <div className="torrent-summary"><div><span>Downloads</span><strong>{items.length}</strong></div><div><span>Transferring</span><strong>{transferring}</strong></div><div><span>Download speed</span><strong>{bytes(totalDown)}/s</strong></div><div><span>Upload speed</span><strong>{bytes(totalUp)}/s</strong></div></div>
-      <div className="torrent-toolbar"><div className="torrent-toolbar-left"><label className="sort">Show <select aria-label="Filter torrents" value={filter} onChange={e => setFilter(e.target.value)}>{[['all','All torrents'],['active','Actively transferring'],['Downloading','Downloading'],['Seeding','Seeding'],['Paused','Paused'],['Queued','Queued'],['Error','Error']].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label><label className="torrent-advanced-toggle"><input type="checkbox" checked={showAdvanced} onChange={e => toggleAdvanced(e.target.checked)}/><span>Advanced download options</span></label></div><button className="secondary" disabled={loading} onClick={() => setRefresh(r => r + 1)}>{loading ? 'Updating…' : 'Refresh'}<Icon name="arrow" size={16}/></button></div>
+      <div className="torrent-toolbar"><div className="torrent-toolbar-left"><label className="sort">Show <select aria-label="Filter torrents" value={filter} onChange={e => setFilter(e.target.value)}>{[['all','All torrents'],['active','Actively transferring'],['Downloading','Downloading'],['Seeding','Seeding'],['Paused','Paused'],['Queued','Queued'],['Error','Error']].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label></div><button className="secondary" disabled={loading} onClick={() => setRefresh(r => r + 1)}>{loading ? 'Updating…' : 'Refresh'}<Icon name="arrow" size={16}/></button></div>
       <p className="torrent-updated" role="status">{error ? 'Updates unavailable. Displayed values may be out of date.' : updated ? `Updated ${updated.toLocaleTimeString()} · Refreshes every 10 seconds` : 'Connecting to downloads…'}</p>
       {error && <div className="notice error" role="alert">{error} <button onClick={() => setRefresh(r => r + 1)}>Try again</button></div>}
       {removeError && <div className="notice error" role="alert">{removeError}</div>}
@@ -501,6 +494,13 @@ function useTheme() {
 }
 
 function App() {
+  const [showAdvanced, setShowAdvanced] = useState(() => {
+    try { return localStorage.getItem('couch-downloads-advanced') === '1'; } catch { return false; }
+  });
+  const toggleAdvanced = useCallback(checked => {
+    setShowAdvanced(checked);
+    try { localStorage.setItem('couch-downloads-advanced', checked ? '1' : '0'); } catch {}
+  }, []);
   const { isDark, toggleTheme } = useTheme();
   const [code, setCode] = useState(() => sessionStorage.getItem('couch-code') || '');
   const [codeInput, setCodeInput] = useState('');
@@ -772,7 +772,7 @@ function App() {
     <header className="header"><a href={connected ? "/" : undefined} className="brand" aria-label="Couch Cue home"><img className="brand-icon" src="/couch-cue.svg" width="37" height="37" alt=""/>Couch<span className="brand-light">Cue</span><span className="brand-dot">®</span></a><nav aria-label="Main navigation"><button disabled={!connected} className={view === 'discover' ? 'nav-active' : ''} onClick={() => changeView('discover')}>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'nav-active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox" size={17}/>Inbox</button><button disabled={!connected} className={view === 'torrents' ? 'nav-active' : ''} onClick={() => changeView('torrents')}><Icon name="download" size={17}/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'nav-active' : ''} onClick={() => changeView('options')}>Settings</button></nav><div className="header-actions"><button className={`connection ${computer && !reconnecting ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{reconnecting ? 'Reconnecting…' : computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button><button type="button" className="theme-toggle" aria-label="Dark mode" aria-pressed={isDark} title={isDark ? 'Switch to light mode' : 'Switch to dark mode'} onClick={toggleTheme}><Icon name={isDark ? 'sun' : 'moon'} size={17}/></button></div></header>
     <main>
       {reconnecting && !selected && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}
-      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches}/> : view === 'torrents' ? <DownloadsPage api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
+      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage showAdvanced={showAdvanced} toggleAdvanced={toggleAdvanced} api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches}/> : view === 'torrents' ? <DownloadsPage showAdvanced={showAdvanced} api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
       {view === 'discover' ? <>
         <form className="search" onSubmit={e => { e.preventDefault(); searchRef.current?.blur(); setSearchQuery(query.trim()); setPage(1); setCatalogRefresh(r => r + 1); }}><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="Search movies and TV shows…" aria-label="Search movies and TV shows" enterKeyHint="search" maxLength={200}/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); setSearchQuery(''); setPage(1); }}><Icon name="close" size={17}/></button>}<button className="search-submit" aria-label="Search">Search<Icon name="arrow" size={18}/></button></form>
         <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => { setKind(value); setFilters(current => ({ ...current, genre: '' })); setPage(1); }}>{label}</button>)}</div><label className="sort"><span>Sort by</span><select aria-label="Sort results" aria-describedby={sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) ? 'catalog-sort-scope' : undefined} value={sort} onChange={e => { setSort(e.target.value); setPage(1); }}><option value="popular">Catalog order</option><option value="rating">{kind === 'movie' && !searchQuery ? 'Top rated' : 'Rating (loaded)'}</option><option value="newest">{kind === 'movie' && !searchQuery ? 'Newest release' : 'Year (loaded)'}</option></select></label></div>

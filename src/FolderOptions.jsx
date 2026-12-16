@@ -61,7 +61,7 @@ function TMDBLogo() {
 const settingsTabs = [['connections', 'Connections'], ['folders', 'Folders'], ['downloads', 'Downloads'], ['credits', 'Credits']];
 
 const defaults = { tvFolder: '', moviesFolder: '', downloadFolder: '', downloadLimitKiB: 0, uploadLimitKiB: 0, maxDownloads: 3, seedingMode: 'ratio', seedRatio: 1 };
-export function OptionsPage({ api, canManageFolders = false, chooseFolder, onIntegrationsChanged }) {
+export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolders = false, chooseFolder, onIntegrationsChanged }) {
   const [tab, setTab] = useState('connections');
   function tabKeyDown(event, index) {
     let next;
@@ -151,6 +151,7 @@ export function OptionsPage({ api, canManageFolders = false, chooseFolder, onInt
       </section>}
       </div>
       <div role="tabpanel" id="settings-panel-downloads" aria-labelledby="settings-tab-downloads" hidden={tab !== 'downloads'} tabIndex={0}>
+      <label className="torrent-advanced-toggle"><input type="checkbox" checked={showAdvanced} onChange={e => toggleAdvanced(e.target.checked)}/><span>Show detailed torrent info</span></label>
       <h3>Download limits</h3><p>Control transfer speeds and how many downloads run at once.</p>
       <div className="download-settings">{[['downloadLimitKiB', 'Download speed limit (KiB/s)', 0], ['uploadLimitKiB', 'Upload speed limit (KiB/s)', 0], ['maxDownloads', 'Simultaneous downloads', 1]].map(([key, label, min]) => <div className="folder-setting" key={key}><label htmlFor={key}>{label}</label><input id={key} type="number" required min={min} max={key === 'maxDownloads' ? 100 : 2097151} step="1" value={folders[key]} disabled={locked} onChange={e => edit(key, e.target.value)}/>{min === 0 && <small>0 means unlimited. 1 KiB/s = 1,024 bytes per second.</small>}</div>)}</div>
       <h3>Sharing</h3><p>Choose how long to share files after downloading.</p>

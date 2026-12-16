@@ -167,15 +167,21 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     assert!(rt.find(&format!("torrent-sleeve-{id_a}")).is_some());
     assert!(rt.find(&format!("torrent-destination-{id_a}")).is_some());
 
-    // Raw release filename and staging folder are hidden until Advanced download options is checked.
+    // Raw release filename and staging folder are hidden until Show detailed torrent info is checked.
     assert!(!rt.state.downloads.show_advanced);
     assert!(rt.find(&format!("torrent-raw-{id_a}")).is_none());
     assert!(rt.find(&format!("torrent-staging-{id_a}")).is_none());
+    tap(&mut rt, "nav-settings", 0.13);
+    tap(&mut rt, "settings-tab-downloads", 0.14);
     tap(&mut rt, "downloads-advanced-toggle", 0.15);
+    tap(&mut rt, "nav-downloads", 0.155);
     assert!(rt.state.downloads.show_advanced);
     assert!(rt.find(&format!("torrent-raw-{id_a}")).is_some());
     assert!(rt.find(&format!("torrent-staging-{id_a}")).is_some());
+    tap(&mut rt, "nav-settings", 0.16);
+    tap(&mut rt, "settings-tab-downloads", 0.17);
     tap(&mut rt, "downloads-advanced-toggle", 0.18);
+    tap(&mut rt, "nav-downloads", 0.185);
     assert!(!rt.state.downloads.show_advanced);
     assert!(rt.find(&format!("torrent-raw-{id_a}")).is_none());
 
