@@ -18,7 +18,7 @@ function runCargo(args) {
 if (mode === 'run') {
   runCargo(['run', '-p', 'couch-cue-desktop', '--', '--open', ...extraArgs]);
 } else if (mode === 'server') {
-  runCargo(['run', '-p', 'couch-core', '--bin', 'couch-server', '--', ...extraArgs]);
+  runCargo(['run', '--release', '-p', 'couch-core', '--bin', 'couch-server', '--', ...extraArgs]);
 } else if (mode === 'build') {
   runCargo(['build', '--release', '-p', 'couch-cue-desktop']);
   const exeName = process.platform === 'win32' ? 'couch-cue.exe' : 'couch-cue';

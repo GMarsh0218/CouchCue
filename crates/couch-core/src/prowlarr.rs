@@ -411,6 +411,9 @@ impl ProwlarrTransport for ProductionProwlarrTransport {
                     }
                 }
             }
+            // Keep the client scoped to this validated hop. reqwest 0.13 Resolve
+            // receives only a hostname, so concurrent requests could race on a
+            // shared pin. A pooled connection could also skip resolution entirely.
             let pinned = addrs[0];
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())

@@ -52,6 +52,124 @@ async fn completed(engine: &Arc<TorrentEngine>, root: &Path) -> (String, PathBuf
     (id.clone(), file)
 }
 
+async fn initialized(engine: &TorrentEngine) -> bool {
+    let handle = engine.session().with_torrents(|it| {
+        let handle = it.next().unwrap().1.clone();
+        assert!(it.next().is_none());
+        handle
+    });
+    timeout(Duration::from_secs(5), handle.wait_until_initialized())
+        .await
+        .unwrap()
+        .unwrap();
+    handle.stats().finished
+}
+
+#[tokio::test]
+async fn restart_uses_verified_pieces_but_recovery_and_readd_recheck() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let engine = isolated(root, "unlimited").await;
+    let (id, file) = completed(&engine, root).await;
+    engine.pause(&id).await.unwrap();
+    engine.close().await;
+    let db = Connection::open(root.join("torrents.sqlite3")).unwrap();
+    // Simulate a conservative checkpoint taken before the last piece arrived.
+    // Only a full check can discover the valid unclaimed piece on disk.
+    assert_eq!(
+        db.execute(
+            "UPDATE torrents SET record=json_set(record, '$.fastresume.pieces', '00')
+             WHERE json_extract(record, '$.fastresume.pieces')='80'",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    let restarted = isolated(root, "unlimited").await;
+    assert!(!initialized(&restarted).await);
+    assert_eq!(fs::read(&file).unwrap(), b"data");
+    restarted.close().await;
+
+    db.execute(
+        "UPDATE torrents SET record=json_set(record, '$.recovery_recheck', json('true'))",
+        [],
+    )
+    .unwrap();
+    let recovered = isolated(root, "unlimited").await;
+    assert!(initialized(&recovered).await);
+    let dest = root.join("moved");
+    fs::create_dir(&dest).unwrap();
+    recovered.relocate(&id, dest.to_str().unwrap()).await.unwrap();
+    let dest = resolve_clean_path(&dest).unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let row = recovered.list_torrents(1, 0).unwrap().items.remove(0);
+            if row.is_finished && !row.moving && Path::new(&row.download_location) == dest {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!file.exists());
+    let file = dest.join("done.bin");
+    // Inspect the move checkpoint before shutdown replaces it.
+    let cached: String = db
+        .query_row(
+            "SELECT json_extract(record, '$.fastresume.path') FROM torrents",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(Path::new(&cached), dest);
+    recovered.remove(&id, false).await.unwrap();
+    assert_eq!(recovered.session().with_torrents(|it| it.count()), 0);
+    recovered.add(source(b"done.bin"), "movie").await.unwrap();
+    assert!(initialized(&recovered).await);
+    recovered.remove(&id, true).await.unwrap();
+    recovered.close().await;
+    let empty = isolated(root, "unlimited").await;
+    assert_eq!(empty.session().with_torrents(|it| it.count()), 0);
+    assert!(!file.exists());
+    empty.close().await;
+}
+
+#[tokio::test]
+async fn changed_folder_and_malformed_snapshot_fall_back_to_disk() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let engine = isolated(root, "unlimited").await;
+    let (id, file) = completed(&engine, root).await;
+    engine.pause(&id).await.unwrap();
+    engine.close().await;
+
+    // Rename preserves size and mtime, so only the path distinguishes this copy.
+    let dest = root.join("elsewhere");
+    fs::create_dir(&dest).unwrap();
+    fs::rename(file, dest.join("done.bin")).unwrap();
+    let db = Connection::open(root.join("torrents.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE torrents SET record=json_set(record, '$.path', ?1, '$.destination', ?1,
+         '$.fastresume.pieces', '00')",
+        [dest.to_str().unwrap()],
+    )
+    .unwrap();
+    let moved = isolated(root, "unlimited").await;
+    assert!(initialized(&moved).await);
+    moved.close().await;
+
+    db.execute(
+        "UPDATE torrents SET record=json_set(record, '$.fastresume', 'invalid')",
+        [],
+    )
+    .unwrap();
+    let restarted = isolated(root, "unlimited").await;
+    assert!(initialized(&restarted).await);
+    assert_eq!(restarted.list_torrents(1, 0).unwrap().items[0].torrent_id, id);
+    restarted.close().await;
+}
+
 #[tokio::test]
 async fn interrupted_move_preserves_both_copies_until_folder_selection() {
     let tmp = TempDir::new().unwrap();
@@ -194,6 +312,15 @@ async fn rejected_settings_leave_native_limits_pauses_and_destination_unchanged(
     );
     db.execute_batch("DROP TRIGGER fail_update").unwrap();
     assert_eq!(app.download_options(), old_options);
+    let inbox = Connection::open(&app.inbox_db_path).unwrap();
+    let folder: String = inbox
+        .query_row(
+            "SELECT value FROM settings WHERE key='downloadFolder'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(folder, old_options.download_folder);
     assert_eq!(engine.session().ratelimits.get_config(), old_limits);
     assert!(
         engine
