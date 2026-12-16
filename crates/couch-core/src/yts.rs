@@ -572,6 +572,7 @@ impl YTSClient {
             expected_hashes: HashMap::new(),
             hash: Some(validated.hash),
             title: Some(release.public.title.clone()),
+            poster: None,
         })
     }
 }

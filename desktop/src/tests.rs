@@ -35,9 +35,15 @@ fn connect_screen_fits_standard_and_compact_viewports_without_overflow() {
             rt.frame(0.0);
 
             let header = rt.presented("header").expect("header rect").0;
+            let nav = rt.presented("nav").expect("nav rect").0;
             let main = rt.presented("main-connect").expect("main-connect rect").0;
             let panel = rt.presented("connect-panel").expect("connect-panel rect").0;
-            let footer = rt.presented("footer").expect("footer rect").0;
+            let gear = rt.presented("nav-settings").expect("nav-settings rect").0;
+            let open_btn = rt.presented("open-pc-app").expect("open-pc-app rect").0;
+            assert!(
+                rt.find("footer").is_none(),
+                "tray footer notice should be removed for {w}x{h} (dark={dark})"
+            );
             assert!(
                 (header[3] - expected_header_h).abs() <= 1.0,
                 "header height mismatch for {w}x{h} (dark={dark}): header={header:?}, expected={expected_header_h}"
@@ -47,8 +53,24 @@ fn connect_screen_fits_standard_and_compact_viewports_without_overflow() {
                 "connect panel overflows {w}x{h} (dark={dark}): panel={panel:?} main={main:?}"
             );
             assert!(
-                footer[1] + footer[3] <= h + 1.0,
-                "footer overflows {w}x{h} (dark={dark}): footer={footer:?}"
+                main[1] + main[3] <= h + 1.0,
+                "main-connect overflows {w}x{h} (dark={dark}): main={main:?}"
+            );
+            assert!(
+                gear[0] + gear[2] <= w + 1.0
+                    && gear[1] + gear[3] <= h + 1.0
+                    && gear[0] > w * 0.75
+                    && gear[1] > h * 0.75
+                    && gear[1] > nav[1] + nav[3],
+                "settings gear should be pinned to the bottom right for {w}x{h} (dark={dark}): gear={gear:?} nav={nav:?}"
+            );
+            let overlaps_open_btn = gear[0] < open_btn[0] + open_btn[2]
+                && gear[0] + gear[2] > open_btn[0]
+                && gear[1] < open_btn[1] + open_btn[3]
+                && gear[1] + gear[3] > open_btn[1];
+            assert!(
+                !overlaps_open_btn,
+                "settings gear overlaps open-pc-app for {w}x{h} (dark={dark}): gear={gear:?} open_btn={open_btn:?}"
             );
             assert!(rt.find("qr-image").is_some());
             assert!(rt.find("connect-code").is_some());
@@ -110,6 +132,18 @@ fn connect_and_settings_navigation_and_dropdowns_work_headlessly() {
     assert_eq!(rt.state.settings_tab, SettingsTab::Credits);
     assert!(rt.find("link-tmdb").is_some());
     assert!(rt.find("link-tvmaze").is_some());
+
+    // Tapping the gear button again returns to the previous view (Connect).
+    tap(&mut rt, "nav-settings", 1.1);
+    assert_eq!(rt.state.view, ViewTab::Connect);
+
+    // Switching to Downloads, opening Settings via the gear, and toggling back returns to Downloads.
+    tap(&mut rt, "nav-downloads", 1.2);
+    assert_eq!(rt.state.view, ViewTab::Downloads);
+    tap(&mut rt, "nav-settings", 1.3);
+    assert_eq!(rt.state.view, ViewTab::Settings);
+    tap(&mut rt, "nav-settings", 1.4);
+    assert_eq!(rt.state.view, ViewTab::Downloads);
 }
 
 #[test]
@@ -129,19 +163,26 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
 
             let header = rt.presented("header").expect("header rect").0;
             let main = rt.presented("main-downloads").expect("main-downloads rect").0;
-            let footer = rt.presented("footer").expect("footer rect").0;
+            let gear = rt.presented("nav-settings").expect("nav-settings rect").0;
+            assert!(
+                rt.find("footer").is_none(),
+                "tray footer notice should be removed on downloads for {w}x{h} (dark={dark})"
+            );
             assert!(
                 (header[3] - expected_header_h).abs() <= 1.0,
                 "downloads header height mismatch for {w}x{h} (dark={dark})"
             );
             assert!(
                 main[1] >= header[1] + header[3] - 1.0
-                    && main[1] + main[3] <= footer[1] + 1.0,
-                "downloads main bounds invalid for {w}x{h} (dark={dark}): main={main:?} footer={footer:?}"
+                    && main[1] + main[3] <= h + 1.0,
+                "downloads main bounds invalid for {w}x{h} (dark={dark}): main={main:?}"
             );
             assert!(
-                footer[1] + footer[3] <= h + 1.0,
-                "downloads footer overflows {w}x{h} (dark={dark}): footer={footer:?}"
+                gear[0] + gear[2] <= w + 1.0
+                    && gear[1] + gear[3] <= h + 1.0
+                    && gear[0] > w * 0.75
+                    && gear[1] > h * 0.75,
+                "settings gear bounds invalid on downloads for {w}x{h} (dark={dark}): gear={gear:?}"
             );
             assert!(rt.find("downloads-summary").is_some());
             assert!(rt.find("downloads-filter").is_some());
@@ -571,4 +612,61 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
     assert!(backend.is_stopped());
 
     let _ = fs::remove_dir_all(&fixture);
+}
+
+#[test]
+fn download_posters_allowlist_decode_and_render_option_b_strip_headlessly() {
+    let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    assert!(api::is_allowed_request(
+        "GET",
+        &format!("/downloads/poster?torrentId={id_a}")
+    ));
+    assert!(!api::is_allowed_request("GET", "/downloads/poster?torrentId=xyz"));
+    assert!(!api::is_allowed_request(
+        "POST",
+        &format!("/downloads/poster?torrentId={id_a}")
+    ));
+
+    // Decode real PNG and JPEG poster images into Rune Pixels and reject invalid bytes.
+    let mut png_bytes = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 3, image::Rgba([0x20, 0x3b, 0x2d, 0xff]))
+        .write_to(&mut png_bytes, image::ImageFormat::Png)
+        .unwrap();
+    let px = crate::qr::decode_poster_pixels(&png_bytes.into_inner())
+        .expect("valid PNG should decode");
+
+    let mut jpg_bytes = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(300, 450, image::Rgb([0x67, 0x80, 0x54]))
+        .write_to(&mut jpg_bytes, image::ImageFormat::Jpeg)
+        .unwrap();
+    assert!(
+        crate::qr::decode_poster_pixels(&jpg_bytes.into_inner()).is_some(),
+        "valid JPEG should decode"
+    );
+    assert!(crate::qr::decode_poster_pixels(b"not-an-image").is_none());
+
+    for (w, h, dark) in [(660.0f32, 820.0f32, false), (440.0f32, 540.0f32, true)] {
+        let mut state = AppState::default_scene();
+        state.scene_downloads(false);
+        state.downloads.items[0].poster = "https://image.tmdb.org/t/p/w342/dune.jpg".to_string();
+        state.downloads.posters.insert(
+            state.downloads.items[0].poster.clone(),
+            crate::state::PosterLoadState::Ready(px.clone()),
+        );
+        state.downloads.items[1].poster.clear();
+
+        let mut rt = Runtime::new(state, view, (w, h), Env::new(dark, 1.0));
+        rt.frame(0.0);
+
+        // Item A shows loaded poster + bottom strip; item B shows fallback + bottom strip.
+        assert!(rt.find(&format!("torrent-poster-{id_a}")).is_some());
+        assert!(rt.find(&format!("torrent-poster-fallback-{id_a}")).is_none());
+        assert!(rt.find(&format!("torrent-strip-{id_a}")).is_some());
+
+        assert!(rt.find(&format!("torrent-poster-{id_b}")).is_none());
+        assert!(rt.find(&format!("torrent-poster-fallback-{id_b}")).is_some());
+        assert!(rt.find(&format!("torrent-strip-{id_b}")).is_some());
+    }
 }

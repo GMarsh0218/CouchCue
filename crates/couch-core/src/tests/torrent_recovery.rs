@@ -19,6 +19,7 @@ fn source(name: &[u8]) -> ResolvedTorrentSource {
         hash: None,
         expected_hashes: HashMap::new(),
         title: None,
+        poster: None,
     }
 }
 
@@ -420,6 +421,7 @@ async fn unresolved_magnet_does_not_forget_kept_data_on_delete() {
         hash: None,
         expected_hashes: HashMap::new(),
         title: None,
+        poster: None,
     };
     engine.add(magnet, "movie").await.unwrap();
     engine.pause(&id).await.unwrap();

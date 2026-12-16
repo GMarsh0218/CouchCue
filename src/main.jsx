@@ -273,6 +273,9 @@ const TorrentCard = React.memo(function TorrentCard({ t, showAdvanced, menuOpen,
   const sleeveClass = isError ? 'torrent-sleeve-error' : parsed.mediaKind === 'tv' ? 'torrent-sleeve-tv' : 'torrent-sleeve-movie';
   const sleeveKindLabel = parsed.mediaKind === 'tv' ? 'TV' : parsed.mediaKind === 'movie' ? 'FILM' : 'MEDIA';
   const sleeveIcon = parsed.mediaKind === 'tv' ? 'tv' : parsed.mediaKind === 'movie' ? 'film' : 'download';
+  const posterSrc = t.poster || t.posterThumb || '';
+  const [failedPoster, setFailedPoster] = useState(null);
+  const showPoster = Boolean(posterSrc) && failedPoster !== posterSrc;
   const ratioNum = Number(t.ratio);
   const hasRatio = Number.isFinite(ratioNum);
   const downRate = Number(t.download_payload_rate) || 0;
@@ -283,10 +286,16 @@ const TorrentCard = React.memo(function TorrentCard({ t, showAdvanced, menuOpen,
   const controlsDisabled = Boolean(t.moving || t.deletion_pending || t.recovery_paths?.length) || removingId !== null || actionId !== null;
 
   return <article className={`torrent-card ${isError ? 'is-error' : isPaused ? 'is-paused' : ''}`}>
-    <div className={`torrent-sleeve ${sleeveClass}`} aria-hidden="true">
-      <span className="torrent-sleeve-kind">{sleeveKindLabel}</span>
-      <Icon name={sleeveIcon} size={20}/>
-      {parsed.quality ? <span className="torrent-sleeve-res">{parsed.quality}</span> : <span className="torrent-sleeve-spacer"/>}
+    <div className={`torrent-sleeve ${sleeveClass}`}>
+      <div className="torrent-poster-frame">
+        {showPoster
+          ? <img src={posterSrc} alt="" loading="lazy" decoding="async" onError={() => setFailedPoster(posterSrc)}/>
+          : <div className="torrent-poster-fallback" aria-hidden="true"><Icon name={sleeveIcon} size={22}/></div>}
+      </div>
+      <div className={`torrent-sleeve-strip ${parsed.quality ? 'has-quality' : ''}`}>
+        <span className="torrent-sleeve-kind">{sleeveKindLabel}</span>
+        {parsed.quality && <><span className="torrent-sleeve-sep" aria-hidden="true">·</span><span className="torrent-sleeve-res">{parsed.quality}</span></>}
+      </div>
     </div>
     <div className="torrent-body">
       <div className="torrent-title">
@@ -799,7 +808,7 @@ function App() {
       </>
       </>}
     </main>
-    <footer><span className="footer-brand">CouchCue<span> — A little less browsing. A little more watching.</span></span><a className="footer-github" href="https://github.com/GMarsh0218/CouchCue" target="_blank" rel="noreferrer" aria-label="CouchCue on GitHub" title="CouchCue on GitHub"><Icon name="github" size={22}/></a></footer>
+    <footer><span className="footer-brand">CouchCue</span><a className="footer-github" href="https://github.com/GMarsh0218/CouchCue" target="_blank" rel="noreferrer" aria-label="CouchCue on GitHub" title="CouchCue on GitHub"><Icon name="github" size={22}/></a></footer>
     <div className="mobile-nav"><button disabled={!connected} className={view === 'discover' ? 'active' : ''} onClick={() => { changeView('discover'); window.scrollTo({top: 0, behavior: 'smooth'}); }}><Icon name="search"/>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox"/>Inbox</button><button disabled={!connected} className={view === 'torrents' ? 'active' : ''} onClick={() => changeView('torrents')}><Icon name="download"/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'active' : ''} onClick={() => changeView('options')}><Icon name="computer"/>Settings</button></div>
 
     {pairOpen && <Dialog onClose={() => setPairOpen(false)} label="Connect your computer"><span className="dialog-symbol"><Icon name="computer" size={32}/></span><h2>{computer ? 'Computer connected' : 'Connect to your computer'}</h2><p>Enter the connection code shown in Couch Cue on your computer. Keep both devices on the same Wi-Fi network.</p>{computer && <div className="paired-note"><span className="status-dot"/> Connected to <b>{computer}</b></div>}<form onSubmit={pair}><label htmlFor="pair-code">Connection code</label><input id="pair-code" autoComplete="off" autoCapitalize="none" spellCheck="false" value={codeInput} onChange={e => setCodeInput(e.target.value)} placeholder="Enter connection code" required/><small>This browser remembers the code until the session ends.</small>{pairError && <p className="error-text" role="alert">{pairError}</p>}<button className="primary full" disabled={pairing}>{pairing ? 'Connecting…' : 'Connect'}<Icon name="arrow" size={18}/></button></form>{computer && <button className="disconnect" onClick={() => { currentCode.current = ''; sessionStorage.removeItem('couch-code'); clearCaches(); setCode(''); setComputer(''); setReconnecting(false); setItems([]); setInbox([]); setPairOpen(false); }}>Disconnect this browser</button>}</Dialog>}

@@ -196,6 +196,11 @@ struct RemoteJsonCache {
     inflight: HashMap<String, (u64, broadcast::Sender<Result<Value, JsonHttpError>>)>,
 }
 
+struct PosterCache {
+    entries: HashMap<String, (Instant, String, Bytes)>,
+    order: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ServerOptions {
     pub root: PathBuf,
@@ -253,6 +258,7 @@ pub struct AppBackend {
     dist_root: OnceLock<PathBuf>,
     static_cache: Mutex<(HashMap<PathBuf, Arc<CachedStaticAsset>>, Vec<PathBuf>)>,
     remote_cache: Mutex<RemoteJsonCache>,
+    poster_cache: Mutex<PosterCache>,
 }
 
 impl AppBackend {
@@ -343,6 +349,10 @@ impl AppBackend {
                 entries: HashMap::new(),
                 order: Vec::new(),
                 inflight: HashMap::new(),
+            }),
+            poster_cache: Mutex::new(PosterCache {
+                entries: HashMap::new(),
+                order: Vec::new(),
             }),
         }))
     }
@@ -597,6 +607,96 @@ impl AppBackend {
         guard.disarm();
         let _ = tx.send(res.clone());
         res
+    }
+
+    async fn fetch_poster_image(&self, url: &str) -> Result<(String, Bytes), ApiFailure> {
+        const MAX_POSTER_BYTES: usize = 2 * 1024 * 1024;
+        const POSTER_CACHE_MAX: usize = 64;
+        const POSTER_CACHE_TTL: Duration = Duration::from_secs(1800);
+
+        {
+            let mut cache = self.poster_cache.lock();
+            let now = Instant::now();
+            if let Some((exp, mime, bytes)) = cache.entries.get(url).cloned() {
+                if exp > now {
+                    cache.order.retain(|k| k != url);
+                    cache.order.push(url.to_string());
+                    return Ok((mime, bytes));
+                }
+                cache.entries.remove(url);
+                cache.order.retain(|k| k != url);
+            }
+        }
+
+        let parsed = reqwest::Url::parse(url)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+            .ok_or_else(|| ApiFailure::NotFound("Poster not found.".to_string()))?;
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::limited(3))
+            .build()
+            .map_err(|_| ApiFailure::Internal("Could not load poster.".to_string()))?;
+
+        let mut resp = client
+            .get(parsed)
+            .header("User-Agent", "CouchCue/1.0")
+            .header("Accept", "image/*")
+            .send()
+            .await
+            .map_err(|_| ApiFailure::NotFound("Poster unavailable.".to_string()))?;
+
+        if !resp.status().is_success() {
+            return Err(ApiFailure::NotFound("Poster unavailable.".to_string()));
+        }
+
+        let mime = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+            .filter(|m| m.starts_with("image/"))
+            .ok_or_else(|| ApiFailure::NotFound("Invalid poster response.".to_string()))?;
+
+        if let Some(len) = resp.content_length() {
+            if len > MAX_POSTER_BYTES as u64 {
+                return Err(ApiFailure::NotFound("Poster image is too large.".to_string()));
+            }
+        }
+
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|_| ApiFailure::NotFound("Poster unavailable.".to_string()))?
+        {
+            if buf.len().saturating_add(chunk.len()) > MAX_POSTER_BYTES {
+                return Err(ApiFailure::NotFound("Poster image is too large.".to_string()));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if buf.is_empty() {
+            return Err(ApiFailure::NotFound("Poster unavailable.".to_string()));
+        }
+        let bytes = Bytes::from(buf);
+
+        {
+            let mut cache = self.poster_cache.lock();
+            cache.order.retain(|k| k != url);
+            if cache.entries.len() >= POSTER_CACHE_MAX && !cache.entries.contains_key(url) {
+                if let Some(oldest) = cache.order.first().cloned() {
+                    cache.order.remove(0);
+                    cache.entries.remove(&oldest);
+                }
+            }
+            cache.order.push(url.to_string());
+            cache
+                .entries
+                .insert(url.to_string(), (Instant::now() + POSTER_CACHE_TTL, mime.clone(), bytes.clone()));
+        }
+
+        Ok((mime, bytes))
     }
 
     async fn movies(
@@ -1638,6 +1738,9 @@ async fn handle_get(
             return resp;
         }
         let args = parse_query_map(query);
+        if path == "/api/downloads/poster" {
+            return handle_download_poster(state, &args, accepts_gz).await;
+        }
         let outcome = handle_api_get(state, path, &args, can_manage).await;
         return match outcome {
             Ok(val) => json_response(StatusCode::OK, &val, accepts_gz),
@@ -1646,6 +1749,56 @@ async fn handle_get(
     }
 
     serve_static(state, path, headers, accepts_gz)
+}
+
+async fn handle_download_poster(
+    state: &Arc<AppBackend>,
+    args: &HashMap<String, Vec<String>>,
+    accepts_gz: bool,
+) -> Response {
+    let torrent_id = if args.len() == 1 {
+        args.get("torrentId")
+            .filter(|v| v.len() == 1)
+            .map(|v| v[0].as_str())
+            .filter(|id| hex_hash_re().is_match(id))
+    } else {
+        None
+    };
+    let Some(torrent_id) = torrent_id else {
+        return api_failure_response(
+            ApiFailure::BadRequest("Select a valid torrent.".to_string()),
+            accepts_gz,
+            false,
+        );
+    };
+    let eng = match state.require_engine() {
+        Ok(eng) => eng,
+        Err(err) => return api_failure_response(ApiFailure::Torrent(err), accepts_gz, false),
+    };
+    let Some(url) = eng.poster_url(torrent_id) else {
+        return api_failure_response(
+            ApiFailure::NotFound("Poster not found.".to_string()),
+            accepts_gz,
+            false,
+        );
+    };
+    match state.fetch_poster_image(&url).await {
+        Ok((mime, bytes)) => {
+            let mut resp = Response::new(Body::from(bytes));
+            *resp.status_mut() = StatusCode::OK;
+            let hdrs = resp.headers_mut();
+            if let Ok(ct) = HeaderValue::from_str(&mime) {
+                hdrs.insert(CONTENT_TYPE, ct);
+            }
+            hdrs.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+            hdrs.insert(
+                "x-content-type-options",
+                HeaderValue::from_static("nosniff"),
+            );
+            resp
+        }
+        Err(err) => api_failure_response(err, accepts_gz, false),
+    }
 }
 
 async fn handle_api_get(
@@ -2094,6 +2247,7 @@ async fn handle_api_post(
                 } else {
                     base_title.to_string()
                 };
+                let poster = crate::releases::extract_poster_url(&item);
                 let ack = eng
                     .add(
                         ResolvedTorrentSource {
@@ -2102,6 +2256,7 @@ async fn handle_api_post(
                             expected_hashes: HashMap::new(),
                             hash: Some(validated.hash),
                             title: Some(title),
+                            poster,
                         },
                         "tv",
                     )

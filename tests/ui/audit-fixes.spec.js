@@ -666,3 +666,52 @@ test('phone search bar uses a 16px font to prevent iOS zoom and blurs on submit'
     await context.close();
   }
 });
+
+test('download cards render posters with bottom resolution strips and fall back cleanly when missing', async ({ page }) => {
+  const posterDataUri = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="180"><rect width="120" height="180" fill="#203b2d"/></svg>');
+  await start(page, url => {
+    if (url.pathname === '/api/downloads') return reply({
+      items: [
+        {
+          torrent_id: '11'.repeat(20),
+          name: 'Dune.Part.Two.2024.2160p.WEB-DL.H265',
+          kind: 'movie',
+          poster: posterDataUri,
+          state: 'Downloading',
+          progress: 61.8,
+          total_done: 4_200_000_000,
+          total_wanted: 6_800_000_000,
+        },
+        {
+          torrent_id: '22'.repeat(20),
+          name: 'Severance.S02.1080p.WEB-DL',
+          kind: 'tv',
+          poster: '',
+          state: 'Seeding',
+          progress: 100,
+          total_done: 18_400_000_000,
+          total_wanted: 18_400_000_000,
+        },
+      ],
+      total: 2,
+    });
+  });
+
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
+  const cards = page.locator('.torrent-card');
+  await expect(cards).toHaveCount(2);
+
+  // Card 1: poster image + bottom strip with FILM and 4K
+  const movieCard = cards.nth(0);
+  await expect(movieCard.locator('.torrent-poster-frame img')).toHaveAttribute('src', posterDataUri);
+  await expect(movieCard.locator('.torrent-poster-fallback')).toHaveCount(0);
+  await expect(movieCard.locator('.torrent-sleeve-strip')).toContainText('FILM');
+  await expect(movieCard.locator('.torrent-sleeve-strip')).toContainText('4K');
+
+  // Card 2: missing poster renders fallback artwork + bottom strip with TV and 1080p
+  const tvCard = cards.nth(1);
+  await expect(tvCard.locator('.torrent-poster-frame img')).toHaveCount(0);
+  await expect(tvCard.locator('.torrent-poster-fallback')).toBeVisible();
+  await expect(tvCard.locator('.torrent-sleeve-strip')).toContainText('TV');
+  await expect(tvCard.locator('.torrent-sleeve-strip')).toContainText('1080p');
+});

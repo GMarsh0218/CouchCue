@@ -162,6 +162,8 @@ struct TorrentRow {
     deletion_failed: bool,
     #[serde(default)]
     name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    poster: String,
     #[serde(default)]
     total_wanted: u64,
 }
@@ -210,6 +212,7 @@ pub struct TorrentItemView {
     pub total_payload_download: u64,
     pub total_payload_upload: u64,
     pub kind: String,
+    pub poster: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -549,6 +552,14 @@ impl TorrentEngine {
 
     pub fn error_message(&self) -> String {
         self.error.lock().clone()
+    }
+
+    pub fn poster_url(&self, torrent_id: &str) -> Option<String> {
+        let st = self.state.lock();
+        st.rows
+            .get(torrent_id)
+            .map(|row| row.poster.trim().to_string())
+            .filter(|url| !url.is_empty())
     }
 
     pub fn listen_port(&self) -> Option<u16> {
@@ -1025,6 +1036,18 @@ impl TorrentEngine {
             .cloned()
             .ok_or_else(|| TorrentError::new("Torrent has no supported info hash."))?;
 
+        let poster = torrent
+            .poster
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| {
+                !url.is_empty()
+                    && url.len() <= 2048
+                    && (url.starts_with("https://") || url.starts_with("http://"))
+            })
+            .unwrap_or("")
+            .to_string();
+
         // Check duplicate across both v1 and v2 hashes!
         let duplicate = {
             let mut st = self.state.lock();
@@ -1053,24 +1076,28 @@ impl TorrentEngine {
                     };
                     return Err(TorrentError::new(msg));
                 }
-                let prev_hashes = st
+                let (prev_hashes, prev_poster) = st
                     .rows
                     .get(&existing_id)
-                    .map(|r| r.hashes.clone())
+                    .map(|r| (r.hashes.clone(), r.poster.clone()))
                     .unwrap_or_default();
                 if let Some(row) = st.rows.get_mut(&existing_id) {
                     row.hashes.extend(hashes.clone());
+                    if row.poster.is_empty() && !poster.is_empty() {
+                        row.poster = poster.clone();
+                    }
                 }
-                Some((existing_id, prev_hashes))
+                Some((existing_id, prev_hashes, prev_poster))
             } else {
                 None
             }
         };
-        if let Some((existing_id, prev_hashes)) = duplicate {
+        if let Some((existing_id, prev_hashes, prev_poster)) = duplicate {
             if let Err(err) = self.save_row(&existing_id).await {
                 let mut st = self.state.lock();
                 if let Some(row) = st.rows.get_mut(&existing_id) {
                     row.hashes = prev_hashes;
+                    row.poster = prev_poster;
                 }
                 return Err(err);
             }
@@ -1130,6 +1157,7 @@ impl TorrentEngine {
             destination,
             path: kept_path.unwrap_or(staging_str),
             name,
+            poster,
             total_wanted,
             ..Default::default()
         };
@@ -2300,6 +2328,7 @@ impl TorrentEngine {
                 total_payload_download: row.downloaded,
                 total_payload_upload: row.uploaded,
                 kind: row.kind.clone(),
+                poster: row.poster.clone(),
             });
         }
 

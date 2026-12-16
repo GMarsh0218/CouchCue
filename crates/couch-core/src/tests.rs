@@ -987,6 +987,7 @@ async fn torrent_engine_local_transfer_move_pause_restart_keep_and_delete() {
                 expected_hashes: HashMap::from([("v1".into(), expected_v1.clone())]),
                 hash: Some(expected_v1.clone()),
                 title: Some("Fixture".into()),
+                poster: None,
             },
             "movie",
             Some(vec![seed_addr]),
@@ -1005,6 +1006,7 @@ async fn torrent_engine_local_transfer_move_pause_restart_keep_and_delete() {
                 expected_hashes: HashMap::new(),
                 hash: None,
                 title: None,
+                poster: None,
             },
             "movie",
         )
@@ -1080,6 +1082,7 @@ async fn torrent_engine_local_transfer_move_pause_restart_keep_and_delete() {
                 expected_hashes: HashMap::new(),
                 hash: None,
                 title: None,
+                poster: None,
             },
             "movie",
         )
@@ -1167,6 +1170,7 @@ async fn torrent_engine_interrupted_move_recovery_and_max_downloads_queue() {
                 expected_hashes: HashMap::new(),
                 hash: None,
                 title: None,
+                poster: None,
             },
             "movie",
         )
@@ -1180,6 +1184,7 @@ async fn torrent_engine_interrupted_move_recovery_and_max_downloads_queue() {
                 expected_hashes: HashMap::new(),
                 hash: None,
                 title: None,
+                poster: None,
             },
             "movie",
         )
@@ -1429,6 +1434,7 @@ async fn sqlite_write_failures_propagate_and_rollback_in_memory_state() {
         expected_hashes: HashMap::new(),
         hash: None,
         title: None,
+        poster: None,
     };
 
     let db_path = data_dir.join("torrents.sqlite3");
@@ -1518,6 +1524,7 @@ async fn torrent_parser_and_delete_align_with_librqbit_name_and_path_fields() {
                 expected_hashes: HashMap::new(),
                 hash: None,
                 title: None,
+                poster: None,
             },
             "movie",
         )
@@ -1719,4 +1726,261 @@ async fn loopback_bind_without_override_does_not_advertise_lan_phone_link() {
     assert!(server.phone_error.is_some());
     assert!(server.desktop_origin.starts_with("http://127.0.0.1:"));
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn release_broker_attaches_poster_and_engine_persists_it_across_restarts() {
+    let tmp = TempDir::new().unwrap();
+    let settings = Arc::new(IntegrationSettings::new(tmp.path()).unwrap());
+    let broker = ReleaseBroker::with_providers(
+        Arc::clone(&settings),
+        Arc::new(|_, _, _| {
+            Box::pin(async {
+                Ok(crate::prowlarr::ReleaseSearchOutput {
+                    items: vec![InternalRelease {
+                        public: PublicRelease {
+                            title: "Dune.Part.Two.2024.2160p.WEB-DL".into(),
+                            indexer: "YTS".into(),
+                            size_bytes: Some(1024),
+                            seeds: Some(10),
+                            peers: Some(12),
+                            published_at: None,
+                            quality: Some("2160p".into()),
+                            codec: None,
+                            language: None,
+                        },
+                        source_url: format!("magnet:?xt=urn:btih:{}", "a".repeat(40)),
+                        indexer_id: 0,
+                        expected_hashes: HashMap::new(),
+                        magnet_only: true,
+                    }],
+                    warnings: Vec::new(),
+                })
+            })
+        }),
+        Arc::new(|_, rel| Box::pin(async move { YTSClient::resolve(&rel) })),
+    );
+
+    let binding = (
+        "tmdb".to_string(),
+        "movie".to_string(),
+        "693134".to_string(),
+        String::new(),
+        String::new(),
+    );
+    let found = broker
+        .search(
+            json!({
+                "title": "Dune: Part Two",
+                "poster": "https://image.tmdb.org/t/p/w500/dune.jpg",
+                "posterThumb": "https://image.tmdb.org/t/p/w342/dune.jpg",
+            }),
+            None,
+            binding.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+    let release_id = found.items[0].release_id.clone();
+
+    let captured_poster = Arc::new(std::sync::Mutex::new(None));
+    let cap_clone = Arc::clone(&captured_poster);
+    let ack = broker
+        .submit(&release_id, binding, move |torrent| async move {
+            *cap_clone.lock().unwrap() = torrent.poster;
+            Ok(crate::releases::AddTorrentAck {
+                torrent_id: "a".repeat(40),
+                duplicate: false,
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(ack.torrent_id, "a".repeat(40));
+    assert_eq!(
+        captured_poster.lock().unwrap().as_deref(),
+        Some("https://image.tmdb.org/t/p/w342/dune.jpg")
+    );
+
+    // Falls back to valid poster when posterThumb is empty/invalid, and rejects non-http(s) URLs.
+    assert_eq!(
+        crate::releases::extract_poster_url(&json!({
+            "posterThumb": "",
+            "poster": "https://image.tmdb.org/t/p/w500/fallback.jpg"
+        })),
+        Some("https://image.tmdb.org/t/p/w500/fallback.jpg".to_string())
+    );
+    assert_eq!(
+        crate::releases::extract_poster_url(&json!({
+            "posterThumb": "javascript:alert(1)",
+            "poster": "file:///etc/passwd"
+        })),
+        None
+    );
+
+    // Persist poster across TorrentEngine restarts and backfill on duplicate add.
+    let data_dir = tmp.path().join("engine");
+    let downloads_dir = tmp.path().join("downloads");
+    let opts = DownloadOptions {
+        download_folder: downloads_dir.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let torrent_bytes =
+        b"d4:infod6:lengthi4e4:name7:one.bin12:piece lengthi16384e6:pieces20:01234567890123456789ee";
+    let engine = TorrentEngine::start_with_config(
+        &data_dir,
+        opts.clone(),
+        EngineConfig { isolated: true },
+    )
+    .await
+    .unwrap();
+    engine
+        .add(
+            ResolvedTorrentSource {
+                torrent_bytes: Some(torrent_bytes.to_vec()),
+                ..Default::default()
+            },
+            "movie",
+        )
+        .await
+        .unwrap();
+    assert_eq!(engine.list_torrents(10, 0).unwrap().items[0].poster, "");
+
+    // Duplicate add backfills missing poster.
+    let dup = engine
+        .add(
+            ResolvedTorrentSource {
+                torrent_bytes: Some(torrent_bytes.to_vec()),
+                poster: Some("https://image.tmdb.org/t/p/w342/dune.jpg".into()),
+                ..Default::default()
+            },
+            "movie",
+        )
+        .await
+        .unwrap();
+    assert!(dup.duplicate);
+    assert_eq!(
+        engine.list_torrents(10, 0).unwrap().items[0].poster,
+        "https://image.tmdb.org/t/p/w342/dune.jpg"
+    );
+    engine.close().await;
+
+    let restarted = TorrentEngine::start_with_config(
+        &data_dir,
+        opts,
+        EngineConfig { isolated: true },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        restarted.list_torrents(10, 0).unwrap().items[0].poster,
+        "https://image.tmdb.org/t/p/w342/dune.jpg"
+    );
+    restarted.close().await;
+}
+
+#[tokio::test]
+async fn download_poster_endpoint_proxies_stored_poster_and_validates_id() {
+    use axum::{Router, routing::get};
+
+    // Tiny valid 1x1 PNG.
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60,
+        0x00, 0x02, 0x00, 0x00, 0x05, 0x00, 0x01, 0xE2, 0x26, 0x05, 0x9B, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let img_addr = listener.local_addr().unwrap();
+    let img_app = Router::new().route(
+        "/poster.png",
+        get(|| async {
+            (
+                [(axum::http::header::CONTENT_TYPE, "image/png")],
+                TINY_PNG.to_vec(),
+            )
+        }),
+    );
+    let img_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, img_app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let opts = ServerOptions {
+        root: tmp.path().to_path_buf(),
+        data_dir: Some(tmp.path().join("data")),
+        dist_dir: None,
+        bind_host: "127.0.0.1".into(),
+        port: 0,
+        pairing_code: Some("Poster123".into()),
+        phone_host: None,
+        start_torrent_engine: true,
+        isolated_torrent_engine: true,
+    };
+    let server = RunningServer::start(opts).await.unwrap();
+    let torrent_bytes =
+        b"d4:infod6:lengthi4e4:name7:one.bin12:piece lengthi16384e6:pieces20:01234567890123456789ee";
+    let ack = server
+        .backend
+        .engine
+        .as_ref()
+        .unwrap()
+        .add(
+            ResolvedTorrentSource {
+                torrent_bytes: Some(torrent_bytes.to_vec()),
+                poster: Some(format!("http://{img_addr}/poster.png")),
+                ..Default::default()
+            },
+            "movie",
+        )
+        .await
+        .unwrap();
+
+    let client = reqwest::Client::new();
+    // Invalid torrentId -> 400.
+    let bad = client
+        .get(format!("{}/api/downloads/poster?torrentId=not-hex", server.desktop_origin))
+        .header("X-Pairing-Code", "Poster123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    // Unknown torrentId -> 404.
+    let missing = client
+        .get(format!(
+            "{}/api/downloads/poster?torrentId={}",
+            server.desktop_origin,
+            "f".repeat(40)
+        ))
+        .header("X-Pairing-Code", "Poster123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+
+    // Valid torrentId -> 200 image/png with exact bytes.
+    let ok = client
+        .get(format!(
+            "{}/api/downloads/poster?torrentId={}",
+            server.desktop_origin, ack.torrent_id
+        ))
+        .header("X-Pairing-Code", "Poster123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    assert_eq!(
+        ok.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(
+        ok.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(ok.bytes().await.unwrap().as_ref(), TINY_PNG);
+
+    server.shutdown().await;
+    img_task.abort();
 }
