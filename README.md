@@ -28,7 +28,10 @@ and `crates/couch-core/`. Both **Couch Cue.exe** and **couch-server** embed
 `dist/` at build time. You can move either binary without copying `dist/`.
 For development, a local `dist/index.html` under the detected root takes
 precedence over the embedded UI. Set `COUCH_DIST_DIR` to serve a specific build
-instead. Node and Rust are needed only for builds. Quit before rebuilding.
+instead. Node and Rust are needed only for builds. You can rebuild while the
+tray app is running. Choose **Quit Couch Cue** and reopen the executable to
+load the new desktop code. Unchanged web assets retain their timestamps so
+Cargo can reuse the previous build.
 Stop any terminal server before using the tray. The launcher does not add itself
 to Windows Startup.
 
