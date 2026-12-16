@@ -623,6 +623,139 @@ async fn exclusive_listener_rejects_second_server_on_same_port() {
     drop(first);
 }
 
+#[test]
+fn runtime_paths_prefer_cli_then_environment_and_deduplicate_env_files() {
+    use crate::paths::resolve_paths;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("portable");
+    let get = |key: &str| match key {
+        "COUCH_ROOT" => Some(root.clone()),
+        "COUCH_DATA_DIR" => Some(root.join("storage")),
+        "COUCH_DIST_DIR" => Some(root.join("web")),
+        "COUCH_ENV_FILE" => Some(root.join("custom.env")),
+        _ => None,
+    };
+    let paths = resolve_paths(None, tmp.path(), get, None, None);
+    assert_eq!(paths.root, root);
+    assert_eq!(paths.data_dir, root.join("storage"));
+    assert_eq!(paths.dist_dir, Some(root.join("web")));
+    assert_eq!(paths.env_files, [root.join("custom.env")]);
+
+    let cli = resolve_paths(None, tmp.path(), get, Some(root.clone()), Some(root.join("ui")));
+    assert_eq!(cli.data_dir, root);
+    assert_eq!(cli.dist_dir, Some(root.join("ui")));
+
+    let explicit = |key: &str| (key == "COUCH_ROOT").then(|| root.clone());
+    let paths = resolve_paths(None, tmp.path(), explicit, None, None);
+    assert_eq!(paths.data_dir, root.join("data"));
+    let paths = resolve_paths(None, tmp.path(), explicit, Some(root.clone()), None);
+    assert_eq!(paths.env_files, [root.join(".env")]);
+}
+
+#[test]
+fn runtime_paths_preserve_legacy_data_and_prefer_executable_repo() {
+    use crate::paths::resolve_paths;
+
+    let tmp = TempDir::new().unwrap();
+    let cwd = tmp.path().join("cwd");
+    let repo = tmp.path().join("repo");
+    let exe = repo.join("bin/couch-server");
+    let get = |key: &str| match key {
+        "LOCALAPPDATA" | "XDG_DATA_HOME" | "HOME" => Some(tmp.path().join("user")),
+        _ => None,
+    };
+    let resolve = || resolve_paths(Some(&exe), &cwd, get, None, None);
+    let standalone = resolve();
+    #[cfg(windows)]
+    let expected = tmp.path().join("user/CouchCue");
+    #[cfg(target_os = "macos")]
+    let expected = tmp.path().join("user/Library/Application Support/CouchCue");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let expected = tmp.path().join("user/couch-cue");
+    assert_eq!(standalone.data_dir, expected);
+    assert_eq!(standalone.env_files, [expected.join(".env"), cwd.join(".env")]);
+    assert_eq!(standalone.dist_dir, None);
+
+    std::fs::create_dir_all(cwd.join("data")).unwrap();
+    let legacy = resolve();
+    assert_eq!(legacy.data_dir, cwd.join("data"));
+    assert_eq!(legacy.env_files, [cwd.join(".env"), cwd.join("data/.env")]);
+    std::fs::create_dir_all(repo.join("bin/data")).unwrap();
+    let adjacent = resolve();
+    assert_eq!(adjacent.root, repo.join("bin"));
+    assert_eq!(adjacent.data_dir, repo.join("bin/data"));
+    std::fs::write(tmp.path().join("package.json"), "{}").unwrap();
+    assert_eq!(resolve().root, tmp.path());
+    std::fs::create_dir_all(repo.join("dist")).unwrap();
+    std::fs::write(repo.join("dist/index.html"), "portable").unwrap();
+    assert_eq!(resolve().root, repo);
+    assert_eq!(resolve().data_dir, repo.join("data"));
+}
+
+#[tokio::test]
+async fn embedded_static_cache_gzip_spa_traversal_and_disk_overrides() {
+    use crate::embedded_dist::{EMBEDDED_DIST, get_embedded_asset};
+    use crate::server::{AppBackend, serve_static};
+    use axum::body::to_bytes;
+    use axum::http::HeaderMap;
+    use std::io::Read;
+
+    let tmp = TempDir::new().unwrap();
+    let mut opts = ServerOptions::for_root(tmp.path().to_owned());
+    opts.dist_dir = None;
+    opts.pairing_code = Some("Test99".into());
+    opts.start_torrent_engine = false;
+    let state = AppBackend::initialize(&opts).await.unwrap();
+    let get = |path| serve_static(&state, path, &HeaderMap::new(), false);
+    for path in ["/../secret", "/assets/../index.html", "/..\\secret", "/%2e%2e/secret"] {
+        assert_eq!(get(path).status(), 403);
+    }
+    let page = get("/assets/missing.js");
+    if let Some(index) = get_embedded_asset("index.html") {
+        assert_eq!(page.status(), 200);
+        assert_eq!(page.headers()["cache-control"], "no-cache");
+        assert_eq!(page.headers()["content-type"], "text/html");
+        assert_eq!(to_bytes(page.into_body(), usize::MAX).await.unwrap(), index);
+    } else {
+        assert_eq!(page.status(), 503);
+    }
+
+    if let Some(&(name, raw)) = EMBEDDED_DIST.iter().find(|(name, bytes)| {
+        name.starts_with("assets/") && name.ends_with(".js") && bytes.len() > 512
+    }) {
+        let path = format!("/{name}");
+        let response = serve_static(&state, &path, &HeaderMap::new(), true);
+        let headers = response.headers();
+        assert_eq!(headers["content-encoding"], "gzip");
+        assert_eq!(headers["cache-control"], "public, max-age=31536000, immutable");
+        assert_eq!(headers["vary"], "Accept-Encoding");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(headers["referrer-policy"], "no-referrer");
+        let mut conditional = HeaderMap::new();
+        conditional.insert("if-none-match", headers["etag"].clone());
+        let cached = serve_static(&state, &path, &conditional, false);
+        assert_eq!(cached.status(), 304);
+        assert_eq!(cached.headers()["etag"], headers["etag"]);
+        let gz = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, raw);
+    }
+
+    for name in ["dist", "override"] {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), name).unwrap();
+    }
+    let disk = get("/").into_body();
+    assert_eq!(to_bytes(disk, 100).await.unwrap(), "dist");
+    opts.dist_dir = Some(tmp.path().join("override"));
+    let explicit = AppBackend::initialize(&opts).await.unwrap();
+    let page = serve_static(&explicit, "/", &HeaderMap::new(), false);
+    assert_eq!(to_bytes(page.into_body(), 100).await.unwrap(), "override");
+}
+
 #[tokio::test]
 async fn server_auth_rate_limit_origin_static_and_options_api() {
     let tmp = TempDir::new().unwrap();
@@ -635,6 +768,7 @@ async fn server_auth_rate_limit_origin_static_and_options_api() {
 
     let opts = ServerOptions {
         root: tmp.path().to_path_buf(),
+        dist_dir: None,
         data_dir: Some(tmp.path().join("data")),
         bind_host: "127.0.0.1".into(),
         port: 0,
@@ -672,6 +806,7 @@ async fn server_auth_rate_limit_origin_static_and_options_api() {
     let page = client.get(format!("{base}/")).send().await.unwrap();
     assert_eq!(page.status().as_u16(), 200);
     let etag = page.headers().get("etag").unwrap().to_str().unwrap().to_string();
+    assert_eq!(page.text().await.unwrap(), index_html);
     let not_mod = client
         .get(format!("{base}/"))
         .header("If-None-Match", &etag)
@@ -1563,4 +1698,25 @@ fn transfer_counters_accumulate_accurately_across_pause_and_resume() {
     assert_eq!((total, last), (1_570, 120));
     accumulate_counter_delta(&mut total, &mut last, Some(300));
     assert_eq!((total, last), (1_750, 300));
+}
+
+#[tokio::test]
+async fn loopback_bind_without_override_does_not_advertise_lan_phone_link() {
+    let tmp = TempDir::new().unwrap();
+    let opts = ServerOptions {
+        root: tmp.path().to_path_buf(),
+        data_dir: Some(tmp.path().join("data")),
+        dist_dir: None,
+        bind_host: "127.0.0.1".into(),
+        port: 0,
+        pairing_code: Some("Local123".into()),
+        phone_host: None,
+        start_torrent_engine: false,
+        isolated_torrent_engine: true,
+    };
+    let server = RunningServer::start(opts).await.unwrap();
+    assert_eq!(server.phone_link, None);
+    assert!(server.phone_error.is_some());
+    assert!(server.desktop_origin.starts_with("http://127.0.0.1:"));
+    server.shutdown().await;
 }

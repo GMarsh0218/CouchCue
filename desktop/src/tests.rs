@@ -28,7 +28,8 @@ fn connect_screen_fits_standard_and_compact_viewports_without_overflow() {
     for dark in [false, true] {
         for (w, h, expected_header_h) in [
             (660.0f32, 780.0f32, TITLEBAR_HEIGHT),
-            (520.0f32, 560.0f32, TITLEBAR_HEIGHT_COMPACT),
+            (440.0f32, 540.0f32, TITLEBAR_HEIGHT_COMPACT),
+            (420.0f32, 500.0f32, TITLEBAR_HEIGHT_COMPACT),
         ] {
             let mut rt = Runtime::new(AppState::default_scene(), view, (w, h), Env::new(dark, 1.0));
             rt.frame(0.0);
@@ -113,12 +114,13 @@ fn connect_and_settings_navigation_and_dropdowns_work_headlessly() {
 
 #[test]
 fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
-    // Verify both standard (660x820) and compact/narrow (520x600) light/dark viewports
+    // Verify large (660x820), default (440x540), and minimum (420x500) light/dark viewports
     // fit header/main/footer cleanly without overflow.
     for dark in [false, true] {
         for (w, h, expected_header_h) in [
             (660.0f32, 820.0f32, TITLEBAR_HEIGHT),
-            (520.0f32, 600.0f32, TITLEBAR_HEIGHT_COMPACT),
+            (440.0f32, 540.0f32, TITLEBAR_HEIGHT_COMPACT),
+            (420.0f32, 500.0f32, TITLEBAR_HEIGHT_COMPACT),
         ] {
             let mut state = AppState::default_scene();
             state.scene_downloads(false);
@@ -443,13 +445,12 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
     );
     let fixture = std::env::temp_dir().join(unique);
     let chosen_dir = fixture.join("chosen-downloads");
-    fs::create_dir_all(fixture.join("dist")).unwrap();
     fs::create_dir_all(&chosen_dir).unwrap();
-    fs::write(fixture.join("dist").join("index.html"), "<!doctype html>").unwrap();
 
     let opts = ServerOptions {
         root: fixture.clone(),
         data_dir: Some(fixture.join("data")),
+        dist_dir: None,
         bind_host: "127.0.0.1".to_string(),
         port: 0,
         pairing_code: Some("123456".to_string()),
@@ -483,6 +484,18 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
     assert_eq!(state.code, "123456");
     assert!(state.phone_link.starts_with("http://192.0.2.10:"));
     assert!(state.qr_pixels.is_some());
+
+    // A standalone install serves the compiled web UI with no adjacent dist folder.
+    assert!(!fixture.join("dist").exists());
+    if let Some(index) = couch_core::embedded_dist::get_embedded_asset("index.html") {
+        let page = ureq::get(format!("{}/", state.desktop_origin))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_vec()
+            .unwrap();
+        assert_eq!(page, index);
+    }
 
     // Fetch & save integrations through the real loopback Axum API.
     let loaded = api::fetch_integrations(&state.desktop_origin, &state.code).unwrap();

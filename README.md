@@ -24,8 +24,11 @@ and save download state. No HTTP shutdown endpoint is exposed.
 The desktop window, system tray, HTTP server (`axum`), catalog integrations, and
 BitTorrent engine (`librqbit`) are all compiled natively into a single standalone
 `Couch Cue.exe` powered by [Rune](https://github.com/anomalyco/rune) (`desktop/`)
-and `crates/couch-core/`. Keep `Couch Cue.exe` in this folder alongside `dist/`
-and `data/`. Node and Rust are needed only for builds. Quit before rebuilding.
+and `crates/couch-core/`. Both **Couch Cue.exe** and **couch-server** embed
+`dist/` at build time. You can move either binary without copying `dist/`.
+For development, a local `dist/index.html` under the detected root takes
+precedence over the embedded UI. Set `COUCH_DIST_DIR` to serve a specific build
+instead. Node and Rust are needed only for builds. Quit before rebuilding.
 Stop any terminal server before using the tray. The launcher does not add itself
 to Windows Startup.
 
@@ -48,7 +51,46 @@ npm run build
 npm start
 ```
 
+### Headless Linux or Ubuntu
+
+With Node.js and Rust installed, build the frontend before compiling the server
+so the binary includes the web UI.
+
+```sh
+npm ci
+npm run build
+cargo build --release -p couch-core --bin couch-server
+./target/release/couch-server --data-dir "$HOME/.local/share/couch-cue" --port 8765
+```
+
+The server prints the connection URL, pairing code and data directory. Press
+Ctrl+C or send `SIGTERM` to save download state and shut down gracefully.
+Run `couch-server --help` for all options. Flags accept both `--name value`
+and `--name=value` and take precedence over environment variables.
+
+| Server flag | Environment variable | Purpose |
+| --- | --- | --- |
+| `--data-dir PATH` | `COUCH_DATA_DIR` | Store settings, pairing code and queue here |
+| `--dist-dir PATH` | `COUCH_DIST_DIR` | Serve a directory containing `index.html` |
+| `--port PORT` | `PORT` | HTTP port, default `8765` |
+| `--bind HOST` | `BIND_HOST` | Listen on `0.0.0.0` by default, or `127.0.0.1` for local access only |
+| `--pairing-code CODE` | `PAIRING_CODE` | Override the saved code |
+
 ## Settings and connecting
+
+Both programs use `./data` in a repository or portable folder. They look for
+`package.json` or `dist/index.html` up from the executable and then the working
+directory. Without those markers, an existing `data/` next to the executable
+or in the working directory enables portable storage. Otherwise standalone
+installations use `%LOCALAPPDATA%\CouchCue` on Windows or
+`$XDG_DATA_HOME/couch-cue` on Linux (default `~/.local/share/couch-cue`).
+To keep your existing settings and queue after moving the binary, point
+`COUCH_DATA_DIR` or the server's `--data-dir` at the original data directory.
+
+In a repository or portable folder, Couch Cue reads the root `.env` first,
+then the data directory's `.env`. Standalone runs check the data directory
+first, then the working directory. The first value wins. Set `COUCH_ENV_FILE`
+in the process environment to read only the specified file.
 
 Copy `.env.example` to `.env` for optional computer-side settings, then restart:
 
@@ -63,7 +105,7 @@ PORT=8765
 
 Existing process environment variables take precedence over `.env`, and
 `--pairing-code` takes precedence over `PAIRING_CODE`. Blank pairing codes reuse
-`data/pairing-code.txt` or generate a six-digit numeric code on first start.
+`pairing-code.txt` in the data directory or generate a six-digit numeric code on first start.
 Custom codes accept case-sensitive letters and digits. Values in `.env` are
 literal; quote spaces or `#` characters. `.env` is ignored by Git. `YTS_API_BASE`
 optionally overrides the YTS API URL. An integration override, including an
@@ -105,8 +147,8 @@ preserves a stored credential, and **Clear** removes it. Phones see connection
 readiness; changing connections requires the server PC. Redirects to private
 network tracker hosts require an explicit host in the advanced allowlist.
 
-Connection settings are saved in `data/integrations.sqlite3`, separately from
-download options. Treat the entire `data` directory, its SQLite journals and
+Connection settings are saved in `integrations.sqlite3` in the data directory,
+separately from download options. Treat the entire data directory, its SQLite journals and
 backups, and `.env` as private: SQLite does not encrypt secrets, and queue
 metadata can contain private tracker passkeys. Never share these files.
 
@@ -148,7 +190,7 @@ states, with filters and refresh. Use **Pause**, **Resume**, **Move download**, 
 
 The torrent engine runs directly inside `Couch Cue.exe` (or `couch-server`).
 Closing the browser has no effect; quitting the tray or terminal stops transfers.
-Queue metadata and durable torrent sources are persisted in `data/torrents.sqlite3`,
+Queue metadata and durable torrent sources are saved in the data directory's `torrents.sqlite3`,
 restored on the next start, and checkpointed during operation and graceful shutdown.
 
 ## Development and tests

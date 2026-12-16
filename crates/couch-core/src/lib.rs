@@ -3,7 +3,9 @@
 //! Provides the HTTP API server (`axum`), catalog integrations (TMDB, YTS, TVmaze, Prowlarr),
 //! media library discovery (Jellyfin, Plex), QR code generation, and `librqbit` torrent engine.
 
+pub mod embedded_dist;
 pub mod env_config;
+pub mod paths;
 pub mod errors;
 pub mod integration_settings;
 pub mod magnets;
@@ -21,6 +23,10 @@ pub mod yts;
 mod tests;
 
 pub use env_config::load_env;
+pub use paths::{
+    RuntimePaths, default_os_data_dir, load_runtime_env, resolve_and_load_portable_paths,
+    resolve_and_load_runtime_paths, resolve_runtime_paths,
+};
 pub use errors::{ApiFailure, IntegrationError, TorrentError};
 pub use server::{EmbeddedServer, EmbeddedStartInfo, RunningServer, ServerOptions, validate_pairing_code};
 pub use torrent_engine::{DownloadOptions, EngineConfig, TorrentEngine};

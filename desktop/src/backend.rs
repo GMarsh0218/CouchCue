@@ -1,11 +1,14 @@
 //! In-process pure-Rust Couch Cue backend lifecycle for the Rune desktop app.
 
+use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use couch_core::{EmbeddedServer, ServerOptions, load_env, validate_pairing_code};
+use couch_core::{
+    EmbeddedServer, ServerOptions, resolve_runtime_paths, validate_pairing_code,
+};
 
 use crate::api::validate_desktop_origin;
 use crate::win32::preferred_phone_host;
@@ -37,36 +40,10 @@ impl Clone for BackendProcess {
     }
 }
 
-/// Resolves the Couch Cue repository/install root containing `dist/index.html` or `package.json`.
+/// Use the same repository, portable folder or working directory as couch-server.
 pub fn resolve_app_root() -> PathBuf {
-    if let Ok(explicit) = std::env::var("COUCH_ROOT") {
-        let p = PathBuf::from(explicit);
-        if !p.as_os_str().is_empty() {
-            return p;
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1) {
-            if ancestor.join("dist").join("index.html").is_file()
-                || ancestor.join("package.json").is_file()
-            {
-                return ancestor.to_path_buf();
-            }
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors() {
-            if ancestor.join("dist").join("index.html").is_file()
-                || ancestor.join("package.json").is_file()
-            {
-                return ancestor.to_path_buf();
-            }
-        }
-        return cwd;
-    }
-    PathBuf::from(".")
+    resolve_runtime_paths(None, None).root
 }
-
 impl BackendProcess {
     pub fn idle() -> Self {
         Self {
@@ -80,12 +57,13 @@ impl BackendProcess {
     /// Resolves `ServerOptions` for `root`, loading `.env` before reading `PORT`,
     /// `PAIRING_CODE`, and `COUCH_PHONE_HOST`.
     pub fn resolve_options(root: PathBuf) -> Result<ServerOptions, String> {
-        load_env(&root.join(".env"))?;
-
-        let phone_host = std::env::var("COUCH_PHONE_HOST")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(preferred_phone_host);
+        let initial = resolve_runtime_paths(None, None);
+        // A caller can supply a portable root independently of process discovery.
+        let paths = if root == initial.root {
+            couch_core::resolve_and_load_runtime_paths(None, None)?
+        } else {
+            couch_core::resolve_and_load_portable_paths(root)?
+        };
 
         let port = match std::env::var("PORT") {
             Ok(raw) => match raw.parse::<u16>().ok().filter(|&p| p >= 1) {
@@ -97,25 +75,48 @@ impl BackendProcess {
             Err(_) => 8765,
         };
 
-        let pairing_code = std::env::var("PAIRING_CODE")
-            .ok()
-            .filter(|s| !s.is_empty());
-        if let Some(ref code) = pairing_code {
+        let mut opts = ServerOptions::for_root(paths.root);
+        opts.data_dir = Some(paths.data_dir);
+        opts.dist_dir = paths.dist_dir;
+        if let Some(code) = &opts.pairing_code {
             validate_pairing_code(code)?;
         }
-
-        let mut opts = ServerOptions::for_root(root);
+        if let Some(host) = std::env::var("BIND_HOST")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            let addrs: Vec<_> = (host.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|e| format!("Could not resolve bind host {host}: {e}"))?
+                .collect();
+            let ip = addrs
+                .iter()
+                .map(|a| a.ip())
+                .find(|ip| matches!(ip, std::net::IpAddr::V4(v4) if v4.is_unspecified() || v4.is_loopback()))
+                .ok_or_else(|| {
+                    format!(
+                        "BIND_HOST for the desktop app must resolve to 0.0.0.0 or 127.0.0.1 (got {host})."
+                    )
+                })?;
+            opts.bind_host = ip.to_string();
+        }
+        let explicit_phone_host = std::env::var("COUCH_PHONE_HOST")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let phone_host = explicit_phone_host.or_else(|| {
+            if opts.bind_host == "127.0.0.1" {
+                None
+            } else {
+                preferred_phone_host()
+            }
+        });
         opts.port = port;
-        opts.pairing_code = pairing_code;
         opts.phone_host = phone_host;
         Ok(opts)
     }
 
     /// Starts the embedded Rust HTTP + `librqbit` backend in-process and delivers events to `emit`.
-    pub fn start(
-        root: PathBuf,
-        emit: impl Fn(BackendEvent) + Send + Sync + 'static,
-    ) -> Self {
+    pub fn start(root: PathBuf, emit: impl Fn(BackendEvent) + Send + Sync + 'static) -> Self {
         let opts = match Self::resolve_options(root) {
             Ok(opts) => opts,
             Err(err) => {
@@ -139,20 +140,6 @@ impl BackendProcess {
         let proc = Self {
             inner: Arc::clone(&inner),
         };
-
-        if !opts.root.join("dist").join("index.html").is_file() {
-            inner.stopped.store(true, Ordering::Release);
-            emit(BackendEvent::Failed(
-                "Build Couch Cue first with Build-Tray.ps1.".to_string(),
-            ));
-            return proc;
-        }
-
-        if let Err(err) = load_env(&opts.root.join(".env")) {
-            inner.stopped.store(true, Ordering::Release);
-            emit(BackendEvent::Failed(err));
-            return proc;
-        }
 
         let inner_cb = Arc::clone(&inner);
         let emit_cb = Arc::clone(&emit);
@@ -233,7 +220,15 @@ mod tests {
 
     #[test]
     fn resolve_options_loads_dotenv_before_reading_port_pairing_and_host() {
-        let keys = ["PORT", "PAIRING_CODE", "COUCH_PHONE_HOST"];
+        let keys = [
+            "PORT",
+            "PAIRING_CODE",
+            "COUCH_PHONE_HOST",
+            "COUCH_ENV_FILE",
+            "COUCH_DATA_DIR",
+            "COUCH_DIST_DIR",
+            "BIND_HOST",
+        ];
         let _reset = EnvReset(keys.iter().map(|&k| (k, std::env::var(k).ok())).collect());
         for k in keys {
             unsafe {
@@ -254,9 +249,58 @@ mod tests {
         .unwrap();
 
         let opts = BackendProcess::resolve_options(dir.clone()).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(opts.data_dir, Some(dir.join("data")));
         assert_eq!(opts.port, 9123);
         assert_eq!(opts.pairing_code.as_deref(), Some("ABCDEFGH"));
         assert_eq!(opts.phone_host.as_deref(), Some("192.168.50.10"));
+
+        // Reset env between phases to test COUCH_DATA_DIR switching + stale data/.env avoidance
+        // and desktop BIND_HOST validation.
+        for k in keys {
+            unsafe {
+                std::env::remove_var(k);
+            }
+        }
+        let stale_data = dir.join("data");
+        let custom_data = dir.join("storage");
+        std::fs::create_dir_all(&stale_data).unwrap();
+        std::fs::create_dir_all(&custom_data).unwrap();
+        std::fs::write(stale_data.join(".env"), "PAIRING_CODE=StaleOld\n").unwrap();
+        std::fs::write(custom_data.join(".env"), "PAIRING_CODE=FreshNew\n").unwrap();
+        std::fs::write(
+            dir.join(".env"),
+            format!(
+                "COUCH_DATA_DIR=\"{}\"\nCOUCH_DIST_DIR=web\nBIND_HOST=127.0.0.1\n",
+                custom_data.display()
+            ),
+        )
+        .unwrap();
+        let opts = BackendProcess::resolve_options(dir.clone()).unwrap();
+        assert_eq!(opts.data_dir, Some(custom_data.clone()));
+        assert_eq!(opts.dist_dir, Some("web".into()));
+        assert_eq!(opts.bind_host, "127.0.0.1");
+        assert_eq!(opts.pairing_code.as_deref(), Some("FreshNew"));
+        assert_eq!(opts.phone_host, None);
+
+        // Non-loopback / IPv6-only BIND_HOST must be rejected for desktop so 127.0.0.1 stays reachable.
+        for k in keys {
+            unsafe {
+                std::env::remove_var(k);
+            }
+        }
+        std::fs::write(dir.join(".env"), "BIND_HOST=192.0.2.10\n").unwrap();
+        let err = BackendProcess::resolve_options(dir.clone()).unwrap_err();
+        assert!(err.contains("0.0.0.0 or 127.0.0.1"), "unexpected err: {err}");
+
+        for k in keys {
+            unsafe {
+                std::env::remove_var(k);
+            }
+        }
+        std::fs::write(dir.join(".env"), "BIND_HOST=::1\n").unwrap();
+        let err = BackendProcess::resolve_options(dir.clone()).unwrap_err();
+        assert!(err.contains("0.0.0.0 or 127.0.0.1"), "unexpected err: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
