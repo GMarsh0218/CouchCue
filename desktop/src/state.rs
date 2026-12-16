@@ -15,8 +15,10 @@ use crate::api::{
 };
 use crate::backend::{BackendEvent, BackendProcess};
 use crate::qr::render_qr_pixels;
+use crate::win32::WindowFrameMetrics;
 
 pub type TraySlot = Arc<Mutex<Option<Tray>>>;
+pub type FrameMetricsSlot = Arc<Mutex<Option<WindowFrameMetrics>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewTab {
@@ -443,6 +445,7 @@ pub struct AppState {
     pub app_handle: Option<AppHandle<AppState>>,
     pub backend: BackendProcess,
     pub tray: TraySlot,
+    pub frame_metrics: FrameMetricsSlot,
 
     pub ready: bool,
     pub shutting_down: bool,
@@ -469,11 +472,16 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(app_handle: Option<AppHandle<AppState>>, tray: TraySlot) -> Self {
+    pub fn new(
+        app_handle: Option<AppHandle<AppState>>,
+        tray: TraySlot,
+        frame_metrics: FrameMetricsSlot,
+    ) -> Self {
         Self {
             app_handle,
             backend: BackendProcess::idle(),
             tray,
+            frame_metrics,
             ready: false,
             shutting_down: false,
             desktop_origin: String::new(),
@@ -497,7 +505,7 @@ impl AppState {
 
     /// Default scene constructor for headless tooling (`--snap`, `--tree`, `--script`).
     pub fn default_scene() -> Self {
-        let mut s = Self::new(None, Arc::new(Mutex::new(None)));
+        let mut s = Self::new(None, Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
         s.populate_sample_ready();
         s
     }
@@ -1725,12 +1733,12 @@ impl AppState {
     }
 
     pub fn scene_starting(&mut self) {
-        *self = Self::new(None, Arc::new(Mutex::new(None)));
+        *self = Self::new(None, Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
         self.view = ViewTab::Connect;
     }
 
     pub fn scene_error(&mut self) {
-        *self = Self::new(None, Arc::new(Mutex::new(None)));
+        *self = Self::new(None, Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
         self.error = "Build Couch Cue first with Build-Tray.ps1.".to_string();
         self.view = ViewTab::Connect;
     }
