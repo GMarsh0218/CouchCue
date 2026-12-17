@@ -209,7 +209,8 @@ button { cursor: pointer; color: inherit; border: 0; }
 button:disabled { cursor: default; opacity: .65; }
 a { color: inherit; }
 option { background: var(--card); color: var(--green); }
-button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid var(--focus-ring); outline-offset: 4px; }
+button:focus-visible, a:focus-visible { outline: 3px solid var(--focus-ring); outline-offset: 4px; }
+input:focus-visible, select:focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
 
 .header { height: 94px; max-width: 1440px; margin: auto; padding: 0 5.5%; display: flex; align-items: center; border-bottom: 1px solid var(--line); gap: 30px; }
 .brand { display: flex; align-items: center; gap: 0; text-decoration: none; font-size: 25px; font-weight: 700; letter-spacing: -1px; white-space: nowrap; color: var(--green); }

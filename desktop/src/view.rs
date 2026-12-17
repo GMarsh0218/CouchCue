@@ -2813,7 +2813,7 @@ fn secret_credential_group(
             })
             .border(1.0, pal.border_input)
             .disabled(disabled)
-            .focus_ring(2.0, 2.0, pal.focus_ring);
+            .focus_ring(1.5, 1.0, pal.green);
         if !disabled {
             field = field.on_secret_edit(access);
         }
@@ -2852,7 +2852,7 @@ fn styled_text_input(
         .border(1.0, pal.border_input)
         .disabled(disabled)
         .read_only(disabled)
-        .focus_ring(2.0, 2.0, pal.focus_ring);
+        .focus_ring(1.5, 1.0, pal.green);
     if !disabled {
         field = field.on_edit(access);
     }
