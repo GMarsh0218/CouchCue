@@ -147,6 +147,35 @@ fn connect_and_settings_navigation_and_dropdowns_work_headlessly() {
 }
 
 #[test]
+fn download_actions_fit_long_titles_in_both_themes() {
+    for dark in [false, true] {
+        for width in [370.0, 700.0] {
+            let mut state = AppState::default_scene();
+            state.scene_downloads(false);
+            let item = &mut state.downloads.items[0];
+            item.name = format!("{}.2024.1080p.WEB-DL", "Long".repeat(22));
+            let id = item.torrent_id.clone();
+            state.toggle_torrent_menu(id.clone());
+            let mut rt = Runtime::new(state, view, (width, 1500.0), Env::new(dark, 1.0));
+            rt.frame(0.0);
+            let card = rt.presented(&format!("torrent-card-{id}")).unwrap().0;
+            for action in [
+                "toggle", "open", "more", "details", "move", "remove", "delete",
+            ] {
+                let rect = rt.presented(&format!("torrent-{action}-{id}")).unwrap().0;
+                assert!(
+                    rect[2] >= 35.0
+                        && rect[0] >= card[0]
+                        && rect[0] + rect[2] <= card[0] + card[2] + 1.0
+                        && rect[0] + rect[2] <= width,
+                    "{action} at {width}: {rect:?}, card {card:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     // Verify large (660x820), default (440x540), and minimum (420x500) light/dark viewports
     // fit header/main/footer cleanly without overflow.
@@ -206,7 +235,11 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     assert!(rt.find(&format!("torrent-card-{id_b}")).is_some());
     assert!(rt.find(&format!("torrent-card-{id_c}")).is_some());
     assert!(rt.find(&format!("torrent-sleeve-{id_a}")).is_some());
+    assert!(rt.find(&format!("torrent-destination-{id_a}")).is_none());
+    tap(&mut rt, &format!("torrent-more-{id_a}"), 0.11);
+    tap(&mut rt, &format!("torrent-details-{id_a}"), 0.12);
     assert!(rt.find(&format!("torrent-destination-{id_a}")).is_some());
+    tap(&mut rt, &format!("torrent-more-{id_a}"), 0.125);
 
     // Raw release filename and staging folder are hidden until Show detailed torrent info is checked.
     assert!(!rt.state.downloads.show_advanced);
@@ -257,6 +290,7 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     assert_eq!(path_reqs[0].action, rune::PathAction::Open);
 
     // Move flow: open move panel and submit.
+    tap(&mut rt, &format!("torrent-more-{id_a}"), 0.95);
     tap(&mut rt, &format!("torrent-move-{id_a}"), 1.0);
     assert!(rt.find("move-download-panel").is_some());
     tap(&mut rt, "move-submit", 1.1);
@@ -278,9 +312,17 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     assert_eq!(rt.state.downloads.items.len(), 2);
     assert!(rt.find(&format!("torrent-card-{id_a}")).is_none());
 
-    // Remove (keep files) removes immediately from the overflow menu.
+    // Removing without deleting also requires confirmation.
     tap(&mut rt, &format!("torrent-more-{id_b}"), 1.55);
     tap(&mut rt, &format!("torrent-remove-{id_b}"), 1.6);
+    assert!(matches!(
+        rt.state.downloads.confirm,
+        Some(ConfirmDownloadAction::Remove {
+            delete_files: false,
+            ..
+        })
+    ));
+    tap(&mut rt, "confirm-delete-proceed", 1.65);
     assert_eq!(rt.state.downloads.items.len(), 1);
     assert!(rt.find(&format!("torrent-card-{id_b}")).is_none());
 }
@@ -615,7 +657,7 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
 }
 
 #[test]
-fn download_posters_allowlist_decode_and_render_option_b_strip_headlessly() {
+fn download_posters_allowlist_decode_and_render_without_strips_headlessly() {
     let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -660,13 +702,19 @@ fn download_posters_allowlist_decode_and_render_option_b_strip_headlessly() {
         let mut rt = Runtime::new(state, view, (w, h), Env::new(dark, 1.0));
         rt.frame(0.0);
 
-        // Item A shows loaded poster + bottom strip; item B shows fallback + bottom strip.
+        // Loaded and fallback posters both omit the old strip.
         assert!(rt.find(&format!("torrent-poster-{id_a}")).is_some());
-        assert!(rt.find(&format!("torrent-poster-fallback-{id_a}")).is_none());
-        assert!(rt.find(&format!("torrent-strip-{id_a}")).is_some());
+        assert!(
+            rt.find(&format!("torrent-poster-fallback-{id_a}"))
+                .is_none()
+        );
+        assert!(rt.find(&format!("torrent-strip-{id_a}")).is_none());
 
         assert!(rt.find(&format!("torrent-poster-{id_b}")).is_none());
-        assert!(rt.find(&format!("torrent-poster-fallback-{id_b}")).is_some());
-        assert!(rt.find(&format!("torrent-strip-{id_b}")).is_some());
+        assert!(
+            rt.find(&format!("torrent-poster-fallback-{id_b}"))
+                .is_some()
+        );
+        assert!(rt.find(&format!("torrent-strip-{id_b}")).is_none());
     }
 }

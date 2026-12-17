@@ -44,12 +44,12 @@ export function FolderBrowser({ api, initialPath = '', onSelect, onClose }) {
     onClose();
   }
   return <section className="folder-browser" aria-label="Browse folders on server PC">
-    <h3>Choose a folder on the PC</h3>
+    <h3>{onSelect ? 'Choose a folder on the PC' : 'Browse folders on the PC'}</h3>
     <form onSubmit={e => { e.preventDefault(); browse(path); }}><label htmlFor="pc-folder-path">PC folder path</label><div className="folder-path"><input ref={pathInput} id="pc-folder-path" value={path} onChange={e => { invalidate(); setPath(e.target.value); setLoading(false); setError(''); }} placeholder="Enter an absolute PC path"/><button className="secondary" disabled={loading}>Open</button></div></form>
     {loading && <p role="status">Loading folders…</p>}
     {error && <p className="error-text" role="alert">{error}</p>}
     {listing && <><p className="folder-current">{listing.path || 'PC drives'}</p><div className="folder-list" aria-busy={loading}><button disabled={loading} onClick={() => browse('')}>PC drives</button>{listing.parent !== null && <button disabled={loading} onClick={() => browse(listing.parent)}>Parent folder</button>}{listing.items.map(item => <button key={item.path} disabled={loading} onClick={() => browse(item.path)}>{item.name} →</button>)}{!listing.items.length && <small>No subfolders.</small>}</div></>}
-    <div className="folder-actions"><button className="secondary" onClick={close}>Cancel</button><button className="primary" disabled={loading || !listing?.path || path !== listing.path} onClick={() => { if (!loading && listing?.path && path === listing.path) onSelect(listing.path); }}>Use this folder</button></div>
+    <div className="folder-actions"><button className="secondary" onClick={close}>{onSelect ? 'Cancel' : 'Close'}</button>{onSelect && <button className="primary" disabled={loading || !listing?.path || path !== listing.path} onClick={() => { if (!loading && listing?.path && path === listing.path) onSelect(listing.path); }}>Use this folder</button>}</div>
   </section>;
 }
 

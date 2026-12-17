@@ -201,7 +201,8 @@ impl OptionsForm {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmDownloadAction {
-    DeleteData {
+    Remove {
+        delete_files: bool,
         torrent_id: String,
         name: String,
     },
@@ -245,6 +246,7 @@ pub struct DownloadsState {
     pub filter: String,
     pub show_advanced: bool,
     pub open_menu_id: Option<String>,
+    pub show_details: bool,
     pub busy_torrent_id: Option<String>,
     pub busy_action: Option<&'static str>,
     pub error: String,
@@ -272,6 +274,7 @@ impl Default for DownloadsState {
             filter: "all".to_string(),
             show_advanced: false,
             open_menu_id: None,
+            show_details: false,
             busy_torrent_id: None,
             busy_action: None,
             error: String::new(),
@@ -390,7 +393,7 @@ impl DownloadsState {
     pub fn reconcile_ephemeral_ui(&mut self, items: &[TorrentItem]) {
         if let Some(ref confirm) = self.confirm {
             let still_valid = match confirm {
-                ConfirmDownloadAction::DeleteData { torrent_id, .. } => items
+                ConfirmDownloadAction::Remove { torrent_id, .. } => items
                     .iter()
                     .find(|t| &t.torrent_id == torrent_id)
                     .is_some_and(|t| !t.moving && !t.deletion_pending),
@@ -1159,6 +1162,7 @@ impl AppState {
 
     pub fn toggle_torrent_menu(&mut self, torrent_id: String) {
         self.open_dropdown = None;
+        self.downloads.show_details = false;
         if self.downloads.open_menu_id.as_deref() == Some(torrent_id.as_str()) {
             self.downloads.open_menu_id = None;
         } else {
@@ -1262,24 +1266,24 @@ impl AppState {
         self.downloads.open_menu_id = None;
         self.downloads.action_error.clear();
         self.downloads.message.clear();
-        if delete_files {
-            let name = self
-                .downloads
-                .items
-                .iter()
-                .find(|t| t.torrent_id == torrent_id)
-                .map(|t| {
-                    if t.name.is_empty() {
-                        "this torrent".to_string()
-                    } else {
-                        t.name.clone()
-                    }
-                })
-                .unwrap_or_else(|| "this torrent".to_string());
-            self.downloads.confirm = Some(ConfirmDownloadAction::DeleteData { torrent_id, name });
+        let Some(item) = self
+            .downloads
+            .items
+            .iter()
+            .find(|t| t.torrent_id == torrent_id && !t.moving && !t.deletion_pending)
+        else {
             return;
-        }
-        self.execute_remove_download(torrent_id, false);
+        };
+        let name = if item.name.is_empty() {
+            "this download".to_string()
+        } else {
+            item.name.clone()
+        };
+        self.downloads.confirm = Some(ConfirmDownloadAction::Remove {
+            torrent_id,
+            name,
+            delete_files,
+        });
     }
 
     pub fn request_recover_storage(
@@ -1328,7 +1332,11 @@ impl AppState {
             return;
         };
         match pending {
-            ConfirmDownloadAction::DeleteData { torrent_id, .. } => {
+            ConfirmDownloadAction::Remove {
+                torrent_id,
+                delete_files,
+                ..
+            } => {
                 let eligible = self
                     .downloads
                     .items
@@ -1340,7 +1348,7 @@ impl AppState {
                         "This download changed and can no longer be removed right now.".to_string();
                     return;
                 }
-                self.execute_remove_download(torrent_id, true);
+                self.execute_remove_download(torrent_id, delete_files);
             }
             ConfirmDownloadAction::RecoverStorage {
                 torrent_id,

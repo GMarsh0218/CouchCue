@@ -157,6 +157,10 @@ pub(crate) fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.close_move_dialog();
             true
         }
+        Key::Escape if s.view == ViewTab::Downloads && s.downloads.open_menu_id.is_some() => {
+            s.close_torrent_menu();
+            true
+        }
         Key::Command('w') => {
             tx.close_window();
             true

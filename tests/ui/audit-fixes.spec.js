@@ -251,6 +251,8 @@ test('remote devices cannot open folder moves', async ({ page }) => {
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Test download', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: /More actions for/ }).click();
+  await expect(page.getByRole('button', { name: 'Open download folder' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Move download', exact: true })).toHaveCount(0);
   await expect(page.getByRole('dialog', { name: 'Move torrent download' })).toHaveCount(0);
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
@@ -269,6 +271,7 @@ test('local devices explain unavailable moves without allowing a move request', 
     if (url.pathname === '/api/downloads/move') { moves += 1; return reply({ message: 'Unexpected move' }); }
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
+  await page.getByRole('button', { name: /More actions for/ }).click();
   await page.getByRole('button', { name: 'Move download', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Move torrent download' });
   await expect(dialog.getByText('Folder moves are unavailable.', { exact: false })).toBeVisible();
@@ -342,7 +345,8 @@ test('remove torrent keeps files, prevents duplicate requests and refreshes the 
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
   await page.getByRole('button', { name: 'More actions for Keep this movie', exact: true }).click();
-  await page.getByRole('button', { name: 'Remove torrent (keep files)', exact: true }).click();
+  page.once('dialog', dialog => dialog.accept());
+  await page.getByRole('button', { name: 'Remove from Downloads', exact: true }).click();
   try { await expect(page.getByRole('button', { name: 'Removing…', exact: true })).toBeDisabled(); }
   finally { release(); }
   await expect(page.getByText('Torrent removed. Downloaded files were kept.', { exact: true })).toBeVisible();
@@ -358,10 +362,11 @@ test('failed torrent removal leaves the torrent listed and allows retry', async 
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
   await page.getByRole('button', { name: 'More actions for Keep this movie', exact: true }).click();
-  await page.getByRole('button', { name: 'Remove torrent (keep files)', exact: true }).click();
+  page.once('dialog', dialog => dialog.accept());
+  await page.getByRole('button', { name: 'Remove from Downloads', exact: true }).click();
   await expect(page.getByRole('alert')).toHaveText('Removal unavailable. Restart Couch Cue.');
   await expect(page.getByRole('heading', { name: 'Keep this movie' })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Remove torrent (keep files)', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Remove from Downloads', exact: true })).toBeEnabled();
 });
 
 test('download cards hide raw release names until detailed torrent info is enabled and show transfer destination', async ({ page }) => {
@@ -390,7 +395,11 @@ test('download cards hide raw release names until detailed torrent info is enabl
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Dune Part Two (2024)' })).toBeVisible();
+  await page.getByRole('button', { name: /More actions for/ }).click();
+  await page.getByRole('button', { name: 'View details' }).click();
   await expect(page.getByText('Transfers to D:\\Media\\Movies', { exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('button', { name: 'View details' })).toBeFocused();
   await expect(page.getByText('Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.H.265')).toHaveCount(0);
   await expect(page.getByText('Downloading in C:\\Users\\test\\Downloads\\.couchcue-staging\\cd')).toHaveCount(0);
 
@@ -634,7 +643,7 @@ test('remove torrent and data requires confirmation and sends explicit deletion 
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
   await page.getByRole('button', { name: 'More actions for Delete this movie', exact: true }).click();
-  const button = page.getByRole('button', { name: 'Remove torrent and data', exact: true });
+  const button = page.getByRole('button', { name: 'Delete files', exact: true });
   page.once('dialog', dialog => dialog.dismiss());
   await button.click();
   expect(calls).toBe(0);
@@ -667,7 +676,7 @@ test('phone search bar uses a 16px font to prevent iOS zoom and blurs on submit'
   }
 });
 
-test('download cards render posters with bottom resolution strips and fall back cleanly when missing', async ({ page }) => {
+test('download cards put resolution beside the title and fall back cleanly when missing', async ({ page }) => {
   const posterDataUri = 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="180"><rect width="120" height="180" fill="#203b2d"/></svg>');
   await start(page, url => {
     if (url.pathname === '/api/downloads') return reply({
@@ -701,17 +710,47 @@ test('download cards render posters with bottom resolution strips and fall back 
   const cards = page.locator('.torrent-card');
   await expect(cards).toHaveCount(2);
 
-  // Card 1: poster image + bottom strip with FILM and 4K
+  // Card 1: poster image and 4K badge
   const movieCard = cards.nth(0);
   await expect(movieCard.locator('.torrent-poster-frame img')).toHaveAttribute('src', posterDataUri);
   await expect(movieCard.locator('.torrent-poster-fallback')).toHaveCount(0);
-  await expect(movieCard.locator('.torrent-sleeve-strip')).toContainText('FILM');
-  await expect(movieCard.locator('.torrent-sleeve-strip')).toContainText('4K');
+  await expect(movieCard.locator('.torrent-sleeve-strip')).toHaveCount(0);
+  await expect(movieCard.locator('.torrent-quality')).toContainText('4K');
 
-  // Card 2: missing poster renders fallback artwork + bottom strip with TV and 1080p
+  // Card 2: missing poster renders fallback artwork and a 1080p badge
   const tvCard = cards.nth(1);
   await expect(tvCard.locator('.torrent-poster-frame img')).toHaveCount(0);
   await expect(tvCard.locator('.torrent-poster-fallback')).toBeVisible();
-  await expect(tvCard.locator('.torrent-sleeve-strip')).toContainText('TV');
-  await expect(tvCard.locator('.torrent-sleeve-strip')).toContainText('1080p');
+  await expect(tvCard.locator('.torrent-sleeve-strip')).toHaveCount(0);
+  await expect(tvCard.locator('.torrent-quality')).toContainText('1080p');
+});
+
+test('compact download actions fit long releases and open the current folder', async ({ page }) => {
+  const location = 'D:\\Media\\' + 'folder'.repeat(18);
+  await start(page, url => {
+    if (url.pathname === '/api/downloads') return reply({ items: [{
+      torrent_id: 'cc'.repeat(20), name: 'Long'.repeat(35) + '.2025.1080p.WEB-DL',
+      download_location: location, progress: 45, state: 'Downloading', ratio: 0,
+      total_done: 4500000000, total_wanted: 10000000000,
+    }], total: 1 });
+  });
+  await page.getByRole('navigation').getByRole('button', { name: 'Downloads' }).click();
+  const card = page.locator('.torrent-card');
+  const more = card.getByRole('button', { name: /More actions/ });
+  await more.press('Enter');
+  for (const width of [370, 700, 1100]) {
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({ colorScheme });
+      await page.setViewportSize({ width, height: 850 });
+      await expect(card.getByRole('button', { name: 'Delete files' })).toBeVisible();
+      expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth)).toBe(true);
+    }
+  }
+  await page.keyboard.press('Escape');
+  await expect(more).toBeFocused();
+  const open = card.getByRole('button', { name: 'Open', exact: true });
+  await open.click();
+  await expect(page.getByLabel('PC folder path')).toHaveValue(location);
+  await page.keyboard.press('Escape');
+  await expect(open).toBeFocused();
 });
