@@ -452,16 +452,16 @@ footer { max-width: 1440px; margin: auto; display: flex; align-items: center; ju
 
 main > .search { margin-top: 28px; }
 
-.torrent-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; border: 1px solid var(--border-card); border-radius: 8px; background: var(--surface); padding: 24px; }
+.torrent-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; border: 1px solid var(--border-card); border-radius: 8px; background: var(--surface); padding: 24px; margin-top: 28px; }
 .torrent-summary span { display: block; font-size: 12px; color: var(--muted); margin-bottom: 9px; }
 .torrent-summary strong { font-size: 23px; font-weight: 550; color: var(--green); }
-.torrent-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px 18px; margin-top: 25px; }
-.torrent-toolbar-left { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 20px; }
+.torrent-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px 18px; margin: 25px 0 16px; }
+.torrent-toolbar-actions { display: flex; gap: 8px; }
+.torrent-toolbar .secondary { width: 42px; height: 42px; padding: 0; justify-content: center; }
 .torrent-toolbar select { max-width: none; width: 170px; }
 .torrent-advanced-toggle { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; padding: 6px 2px; }
 .torrent-advanced-toggle:hover { color: var(--green); }
 .torrent-advanced-toggle input { width: 15px; height: 15px; accent-color: var(--primary-fill); margin: 0; cursor: pointer; }
-.torrent-updated { font-size: 12px; color: var(--muted); line-height: 1.6; margin: 16px 0; }
 .torrent-list { display: grid; gap: 14px; }
 .torrent-card { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 16px; align-items: center; padding: 16px 18px; border: 1px solid var(--border-card); border-radius: 15px; background: var(--card); }
 .torrent-sleeve { width: 86px; border-radius: 7px; overflow: hidden; flex-shrink: 0; display: flex; flex-direction: column; border: 1px solid var(--border-card); box-shadow: var(--shadow-poster); background: var(--poster-bg); }
@@ -474,13 +474,13 @@ main > .search { margin-top: 28px; }
 .torrent-quality { display: inline-block; vertical-align: middle; padding: 3px 6px; font-size: 11px; border-radius: 5px; background: var(--surface); }
 .torrent-toggle { display: inline-grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 50%; background: var(--surface); color: var(--green); }
 .torrent-toggle:hover { background: var(--surface-hover); }
-.torrent-toggle svg { stroke-width: 2.8; }
+.torrent-toggle-pause svg { stroke-width: 2.8; }
 .torrent-ratio { border-left: 1px solid var(--line); padding-left: 10px; }
 .torrent-details { overflow-wrap: anywhere; }
 .torrent-body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 9px; }
 .torrent-title { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .torrent-title-text { min-width: 0; flex: 1; }
-.torrent-title h2 { font-size: 18px; font-weight: 600; line-height: 1.3; margin: 0; overflow-wrap: anywhere; color: var(--green); }
+.torrent-title h2 { font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 18px; font-weight: 600; line-height: 1.3; margin: 0; overflow-wrap: anywhere; color: var(--green); }
 .torrent-destination { display: flex; align-items: center; gap: 6px; margin: 4px 0 0; font-size: 12px; color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
 .torrent-destination svg { flex-shrink: 0; opacity: .8; }
 .torrent-advanced-meta { margin-top: 5px; display: flex; flex-direction: column; gap: 2px; }
@@ -523,7 +523,6 @@ main > .search { margin-top: 28px; }
   .mobile-nav { padding-inline: 2%; }
   .mobile-nav button { min-width: 0; flex: 1; }
   .torrent-toolbar select { width: 150px; }
-  .torrent-toolbar .secondary { padding: 10px 12px; }
 }
 
 .download-box { border-top: 1px solid var(--line); padding: 18px 0; margin-top: 14px; }
@@ -544,17 +543,13 @@ main > .search { margin-top: 28px; }
 .options-page { max-width: 760px; margin: 30px auto; }
 .options-page > p { line-height: 1.6; color: var(--muted); }
 .folder-setting { margin: 24px 0; }
-.folder-setting label, .folder-browser label { display: block; margin-bottom: 8px; font-weight: 600; color: var(--green); }
+.folder-setting label { display: block; margin-bottom: 8px; font-weight: 600; color: var(--green); }
 .folder-path { display: flex; gap: 8px; margin: 10px 0 16px; }
 .folder-path input { min-width: 0; flex: 1; padding: 12px; border: 1px solid var(--border-input); border-radius: 8px; font: inherit; background: var(--card); color: var(--green); }
 .folder-path input::placeholder { color: var(--placeholder); }
 .folder-path input:disabled, .folder-path input[readonly] { background: var(--input-disabled); color: var(--muted); }
 .folder-path button { flex-shrink: 0; }
 .folder-current { overflow-wrap: anywhere; font-size: 13px; color: var(--muted); }
-.folder-browser { margin-top: 24px; padding: 18px; border: 1px solid var(--border-card); border-radius: 12px; background: var(--surface); }
-.folder-list { display: flex; flex-direction: column; max-height: 260px; overflow: auto; gap: 4px; }
-.folder-list button { display: flex; justify-content: space-between; padding: 10px; text-align: left; overflow-wrap: anywhere; background: transparent; border-radius: 6px; color: var(--green); }
-.folder-list button:hover:not(:disabled) { background: var(--surface-hover); }
 .folder-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 @media (max-width: 600px) {
   .folder-path { flex-wrap: wrap; }
