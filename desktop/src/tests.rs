@@ -10,9 +10,9 @@ use rune::{Env, Runtime};
 use crate::api::{self, SecretAction, ServerStatusData, TorrentItem};
 use crate::backend::BackendProcess;
 use crate::state::{
-    AppState, ConfirmDownloadAction, DropdownId, SettingsTab, ViewTab, validate_open_directory,
+    validate_open_directory, AppState, ConfirmDownloadAction, DropdownId, SettingsTab, ViewTab,
 };
-use crate::view::{TITLEBAR_HEIGHT, TITLEBAR_HEIGHT_COMPACT, view};
+use crate::view::{view, TITLEBAR_HEIGHT, TITLEBAR_HEIGHT_COMPACT};
 
 fn tap(rt: &mut Runtime<AppState>, key: &str, t: f64) {
     let (x, y) = rt
@@ -39,7 +39,6 @@ fn connect_screen_fits_standard_and_compact_viewports_without_overflow() {
             let main = rt.presented("main-connect").expect("main-connect rect").0;
             let panel = rt.presented("connect-panel").expect("connect-panel rect").0;
             let gear = rt.presented("nav-settings").expect("nav-settings rect").0;
-            let open_btn = rt.presented("open-pc-app").expect("open-pc-app rect").0;
             assert!(
                 rt.find("footer").is_none(),
                 "tray footer notice should be removed for {w}x{h} (dark={dark})"
@@ -56,21 +55,12 @@ fn connect_screen_fits_standard_and_compact_viewports_without_overflow() {
                 main[1] + main[3] <= h + 1.0,
                 "main-connect overflows {w}x{h} (dark={dark}): main={main:?}"
             );
+            let inset = if w <= 460.0 { 16.0 } else { 24.0 };
             assert!(
-                gear[0] + gear[2] <= w + 1.0
-                    && gear[1] + gear[3] <= h + 1.0
-                    && gear[0] > w * 0.75
-                    && gear[1] > h * 0.75
-                    && gear[1] > nav[1] + nav[3],
-                "settings gear should be pinned to the bottom right for {w}x{h} (dark={dark}): gear={gear:?} nav={nav:?}"
-            );
-            let overlaps_open_btn = gear[0] < open_btn[0] + open_btn[2]
-                && gear[0] + gear[2] > open_btn[0]
-                && gear[1] < open_btn[1] + open_btn[3]
-                && gear[1] + gear[3] > open_btn[1];
-            assert!(
-                !overlaps_open_btn,
-                "settings gear overlaps open-pc-app for {w}x{h} (dark={dark}): gear={gear:?} open_btn={open_btn:?}"
+                (gear[0] + gear[2] + inset - w).abs() <= 1.0
+                    && gear[1] >= nav[1]
+                    && gear[1] + gear[3] <= nav[1] + nav[3] + 1.0,
+                "settings gear should align to the right of the nav at {w}x{h}: {gear:?} {nav:?}"
             );
             assert!(rt.find("qr-image").is_some());
             assert!(rt.find("connect-code").is_some());
@@ -81,7 +71,12 @@ fn connect_screen_fits_standard_and_compact_viewports_without_overflow() {
 
 #[test]
 fn connect_and_settings_navigation_and_dropdowns_work_headlessly() {
-    let mut rt = Runtime::new(AppState::default_scene(), view, (660.0, 780.0), Env::new(false, 1.0));
+    let mut rt = Runtime::new(
+        AppState::default_scene(),
+        view,
+        (660.0, 780.0),
+        Env::new(false, 1.0),
+    );
     rt.frame(0.0);
 
     // Click phone link to copy -> status message updates.
@@ -103,8 +98,15 @@ fn connect_and_settings_navigation_and_dropdowns_work_headlessly() {
 
     // Choose Replace on Prowlarr API key -> secret input mounts.
     tap(&mut rt, "integration-prowlarrApiKey-action", 0.5);
-    tap(&mut rt, "integration-prowlarrApiKey-action-opt-replace", 0.6);
-    assert_eq!(rt.state.connections.prowlarr_key_action, SecretAction::Replace);
+    tap(
+        &mut rt,
+        "integration-prowlarrApiKey-action-opt-replace",
+        0.6,
+    );
+    assert_eq!(
+        rt.state.connections.prowlarr_key_action,
+        SecretAction::Replace
+    );
     assert!(rt.find("integration-prowlarrApiKey-input").is_some());
 
     // Saving clears the secret input and resets action to Keep.
@@ -147,11 +149,42 @@ fn connect_and_settings_navigation_and_dropdowns_work_headlessly() {
 }
 
 #[test]
+fn download_actions_fit_long_titles_in_both_themes() {
+    for dark in [false, true] {
+        for width in [370.0, 700.0] {
+            let mut state = AppState::default_scene();
+            state.scene_downloads(false);
+            let item = &mut state.downloads.items[0];
+            item.name = format!("{}.2024.1080p.WEB-DL", "Long".repeat(22));
+            let id = item.torrent_id.clone();
+            state.toggle_torrent_menu(id.clone());
+            let mut rt = Runtime::new(state, view, (width, 1500.0), Env::new(dark, 1.0));
+            rt.frame(0.0);
+            let card = rt.presented(&format!("torrent-card-{id}")).unwrap().0;
+            for action in [
+                "toggle", "open", "more", "details", "move", "remove", "delete",
+            ] {
+                let rect = rt.presented(&format!("torrent-{action}-{id}")).unwrap().0;
+                assert!(
+                    rect[2] >= 35.0
+                        && rect[0] >= card[0]
+                        && rect[0] + rect[2] <= card[0] + card[2] + 1.0
+                        && rect[0] + rect[2] <= width,
+                    "{action} at {width}: {rect:?}, card {card:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     // Verify large (660x820), default (440x540), and minimum (420x500) light/dark viewports
     // fit header/main/footer cleanly without overflow.
     for dark in [false, true] {
         for (w, h, expected_header_h) in [
+            (370.0f32, 700.0f32, TITLEBAR_HEIGHT),
+            (700.0f32, 820.0f32, TITLEBAR_HEIGHT),
             (660.0f32, 820.0f32, TITLEBAR_HEIGHT),
             (440.0f32, 540.0f32, TITLEBAR_HEIGHT_COMPACT),
             (420.0f32, 500.0f32, TITLEBAR_HEIGHT_COMPACT),
@@ -162,7 +195,11 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
             rt.frame(0.0);
 
             let header = rt.presented("header").expect("header rect").0;
-            let main = rt.presented("main-downloads").expect("main-downloads rect").0;
+            let nav = rt.presented("nav").expect("nav rect").0;
+            let main = rt
+                .presented("main-downloads")
+                .expect("main-downloads rect")
+                .0;
             let gear = rt.presented("nav-settings").expect("nav-settings rect").0;
             assert!(
                 rt.find("footer").is_none(),
@@ -173,24 +210,36 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
                 "downloads header height mismatch for {w}x{h} (dark={dark})"
             );
             assert!(
-                main[1] >= header[1] + header[3] - 1.0
-                    && main[1] + main[3] <= h + 1.0,
+                main[1] >= header[1] + header[3] - 1.0 && main[1] + main[3] <= h + 1.0,
                 "downloads main bounds invalid for {w}x{h} (dark={dark}): main={main:?}"
             );
+            let inset = if w <= 460.0 { 16.0 } else { 24.0 };
             assert!(
-                gear[0] + gear[2] <= w + 1.0
-                    && gear[1] + gear[3] <= h + 1.0
-                    && gear[0] > w * 0.75
-                    && gear[1] > h * 0.75,
-                "settings gear bounds invalid on downloads for {w}x{h} (dark={dark}): gear={gear:?}"
+                (gear[0] + gear[2] + inset - w).abs() <= 1.0
+                    && gear[1] >= nav[1]
+                    && gear[1] + gear[3] <= nav[1] + nav[3] + 1.0,
+                "settings gear should align to the right of the nav at {w}x{h}: {gear:?} {nav:?}"
             );
             assert!(rt.find("downloads-summary").is_some());
             assert!(rt.find("downloads-filter").is_some());
+            let filter = rt.presented("downloads-filter").unwrap().0;
+            for key in ["downloads-refresh", "downloads-open-folder"] {
+                let action = rt.presented(key).unwrap().0;
+                assert!((action[1] - filter[1]).abs() < 10.0, "{key} wrapped at {w}");
+                assert!(action[0] + action[2] <= w);
+            }
+            assert!(rt.find("downloads-title").is_none());
+            assert!(rt.find("downloads-updated").is_none());
             assert!(rt.find("downloads-list").is_some());
         }
     }
 
-    let mut rt = Runtime::new(AppState::default_scene(), view, (660.0, 960.0), Env::new(false, 1.0));
+    let mut rt = Runtime::new(
+        AppState::default_scene(),
+        view,
+        (660.0, 960.0),
+        Env::new(false, 1.0),
+    );
     rt.frame(0.0);
 
     // Nav tab badge is visible on Connect screen when downloads exist.
@@ -206,7 +255,11 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     assert!(rt.find(&format!("torrent-card-{id_b}")).is_some());
     assert!(rt.find(&format!("torrent-card-{id_c}")).is_some());
     assert!(rt.find(&format!("torrent-sleeve-{id_a}")).is_some());
+    assert!(rt.find(&format!("torrent-destination-{id_a}")).is_none());
+    tap(&mut rt, &format!("torrent-more-{id_a}"), 0.11);
+    tap(&mut rt, &format!("torrent-details-{id_a}"), 0.12);
     assert!(rt.find(&format!("torrent-destination-{id_a}")).is_some());
+    tap(&mut rt, &format!("torrent-more-{id_a}"), 0.125);
 
     // Raw release filename and staging folder are hidden until Show detailed torrent info is checked.
     assert!(!rt.state.downloads.show_advanced);
@@ -219,6 +272,9 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     assert!(rt.state.downloads.show_advanced);
     assert!(rt.find(&format!("torrent-raw-{id_a}")).is_some());
     assert!(rt.find(&format!("torrent-staging-{id_a}")).is_some());
+    tap(&mut rt, &format!("torrent-more-{id_a}"), 0.157);
+    assert!(rt.find(&format!("torrent-details-{id_a}")).is_none());
+    tap(&mut rt, &format!("torrent-more-{id_a}"), 0.159);
     tap(&mut rt, "nav-settings", 0.16);
     tap(&mut rt, "settings-tab-downloads", 0.17);
     tap(&mut rt, "downloads-advanced-toggle", 0.18);
@@ -257,6 +313,7 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     assert_eq!(path_reqs[0].action, rune::PathAction::Open);
 
     // Move flow: open move panel and submit.
+    tap(&mut rt, &format!("torrent-more-{id_a}"), 0.95);
     tap(&mut rt, &format!("torrent-move-{id_a}"), 1.0);
     assert!(rt.find("move-download-panel").is_some());
     tap(&mut rt, "move-submit", 1.1);
@@ -278,9 +335,18 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     assert_eq!(rt.state.downloads.items.len(), 2);
     assert!(rt.find(&format!("torrent-card-{id_a}")).is_none());
 
-    // Remove (keep files) removes immediately from the overflow menu.
+    // Removing without deleting also requires confirmation and displays the folder path.
     tap(&mut rt, &format!("torrent-more-{id_b}"), 1.55);
     tap(&mut rt, &format!("torrent-remove-{id_b}"), 1.6);
+    assert!(matches!(
+        rt.state.downloads.confirm,
+        Some(ConfirmDownloadAction::Remove {
+            delete_files: false,
+            ..
+        })
+    ));
+    assert!(rt.find("confirm-delete-folder").is_some());
+    tap(&mut rt, "confirm-delete-proceed", 1.65);
     assert_eq!(rt.state.downloads.items.len(), 1);
     assert!(rt.find(&format!("torrent-card-{id_b}")).is_none());
 }
@@ -311,13 +377,16 @@ fn stale_poll_does_not_overwrite_mutation_and_queues_fresh_fetch() {
             ..Default::default()
         }),
         Some(Ok(stale_items)),
-        "02:20:00".to_string(),
     );
 
     // Stale data must be discarded and a fresh fetch requested.
     assert!(needs_refetch);
     assert_eq!(state.downloads.items.len(), 2);
-    assert!(!state.downloads.items.iter().any(|t| t.torrent_id == removed_id));
+    assert!(!state
+        .downloads
+        .items
+        .iter()
+        .any(|t| t.torrent_id == removed_id));
 
     // A fresh poll at the current generation applies cleanly and does not loop.
     let current_gen = state.downloads.data_gen;
@@ -331,10 +400,8 @@ fn stale_poll_does_not_overwrite_mutation_and_queues_fresh_fetch() {
             ..Default::default()
         }),
         Some(Ok(fresh_items)),
-        "02:20:01".to_string(),
     );
     assert!(!needs_refetch_again);
-    assert_eq!(state.downloads.updated_label, "02:20:01");
 }
 
 #[test]
@@ -358,11 +425,7 @@ fn open_folder_validation_rejects_files_and_relative_paths() {
     assert!(validate_open_directory("relative/path", false).is_err());
     assert!(validate_open_directory("   ", true).is_err());
     assert!(
-        validate_open_directory(
-            &temp_dir.join("missing-folder").to_string_lossy(),
-            true
-        )
-        .is_err()
+        validate_open_directory(&temp_dir.join("missing-folder").to_string_lossy(), true).is_err()
     );
 
     let _ = fs::remove_dir_all(&temp_dir);
@@ -472,7 +535,6 @@ fn recovery_confirmation_invalidates_when_paths_change_and_escape_is_scoped() {
                 ..Default::default()
             }),
             Some(Ok(updated_items)),
-            "02:25:00".to_string(),
         );
     });
     assert!(rt.state.downloads.confirm.is_none());
@@ -581,17 +643,8 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
 
     // Save options (real folder + simultaneous downloads = 7) and verify persistence.
     let chosen_str = chosen_dir.to_string_lossy().into_owned();
-    let form_opts = api::validate_options_form(
-        &chosen_str,
-        "",
-        "",
-        "0",
-        "0",
-        "7",
-        "ratio",
-        "1.5",
-    )
-    .unwrap();
+    let form_opts =
+        api::validate_options_form(&chosen_str, "", "", "0", "0", "7", "ratio", "1.5").unwrap();
     let saved_opts = api::save_options(&state.desktop_origin, &state.code, &form_opts).unwrap();
     assert_eq!(saved_opts.max_downloads, 7);
     assert!((saved_opts.seed_ratio - 1.5).abs() < 1e-6);
@@ -615,7 +668,7 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
 }
 
 #[test]
-fn download_posters_allowlist_decode_and_render_option_b_strip_headlessly() {
+fn download_posters_allowlist_decode_and_render_without_strips_headlessly() {
     let id_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let id_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -623,7 +676,10 @@ fn download_posters_allowlist_decode_and_render_option_b_strip_headlessly() {
         "GET",
         &format!("/downloads/poster?torrentId={id_a}")
     ));
-    assert!(!api::is_allowed_request("GET", "/downloads/poster?torrentId=xyz"));
+    assert!(!api::is_allowed_request(
+        "GET",
+        "/downloads/poster?torrentId=xyz"
+    ));
     assert!(!api::is_allowed_request(
         "POST",
         &format!("/downloads/poster?torrentId={id_a}")
@@ -634,8 +690,8 @@ fn download_posters_allowlist_decode_and_render_option_b_strip_headlessly() {
     image::RgbaImage::from_pixel(2, 3, image::Rgba([0x20, 0x3b, 0x2d, 0xff]))
         .write_to(&mut png_bytes, image::ImageFormat::Png)
         .unwrap();
-    let px = crate::qr::decode_poster_pixels(&png_bytes.into_inner())
-        .expect("valid PNG should decode");
+    let px =
+        crate::qr::decode_poster_pixels(&png_bytes.into_inner()).expect("valid PNG should decode");
 
     let mut jpg_bytes = std::io::Cursor::new(Vec::new());
     image::RgbImage::from_pixel(300, 450, image::Rgb([0x67, 0x80, 0x54]))
@@ -660,13 +716,17 @@ fn download_posters_allowlist_decode_and_render_option_b_strip_headlessly() {
         let mut rt = Runtime::new(state, view, (w, h), Env::new(dark, 1.0));
         rt.frame(0.0);
 
-        // Item A shows loaded poster + bottom strip; item B shows fallback + bottom strip.
+        // Loaded and fallback posters both omit the old strip.
         assert!(rt.find(&format!("torrent-poster-{id_a}")).is_some());
-        assert!(rt.find(&format!("torrent-poster-fallback-{id_a}")).is_none());
-        assert!(rt.find(&format!("torrent-strip-{id_a}")).is_some());
+        assert!(rt
+            .find(&format!("torrent-poster-fallback-{id_a}"))
+            .is_none());
+        assert!(rt.find(&format!("torrent-strip-{id_a}")).is_none());
 
         assert!(rt.find(&format!("torrent-poster-{id_b}")).is_none());
-        assert!(rt.find(&format!("torrent-poster-fallback-{id_b}")).is_some());
-        assert!(rt.find(&format!("torrent-strip-{id_b}")).is_some());
+        assert!(rt
+            .find(&format!("torrent-poster-fallback-{id_b}"))
+            .is_some());
+        assert!(rt.find(&format!("torrent-strip-{id_b}")).is_none());
     }
 }

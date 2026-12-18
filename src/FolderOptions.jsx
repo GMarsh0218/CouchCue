@@ -1,57 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { IntegrationSettings } from './IntegrationSettings';
 import './settings.css';
-
-export function FolderBrowser({ api, initialPath = '', onSelect, onClose }) {
-  const [listing, setListing] = useState(null);
-  const [path, setPath] = useState(initialPath);
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
-  const request = useRef({ id: 0, controller: null });
-  const pathInput = useRef(null);
-  function invalidate() {
-    request.current.controller?.abort();
-    request.current.id += 1;
-    setListing(null);
-  }
-  async function browse(value) {
-    pathInput.current?.focus();
-    invalidate();
-    const id = request.current.id;
-    const controller = new AbortController();
-    request.current.controller = controller;
-    setPath(value); setLoading(true); setError('');
-    try {
-      const data = await api(`/folders?${new URLSearchParams({ path: value })}`, { signal: controller.signal });
-      if (id !== request.current.id || controller.signal.aborted) return;
-      setListing(data); setPath(data.path);
-    }
-    catch (err) { if (id === request.current.id && !controller.signal.aborted) setError(err.message); }
-    finally { if (id === request.current.id && !controller.signal.aborted) setLoading(false); }
-  }
-  useEffect(() => {
-    const trigger = document.activeElement;
-    pathInput.current?.focus();
-    browse(initialPath);
-    return () => {
-      request.current.id += 1;
-      request.current.controller?.abort();
-      requestAnimationFrame(() => { if (trigger?.isConnected && !trigger.disabled) trigger.focus(); });
-    };
-  }, []);
-  function close() {
-    invalidate();
-    onClose();
-  }
-  return <section className="folder-browser" aria-label="Browse folders on server PC">
-    <h3>Choose a folder on the PC</h3>
-    <form onSubmit={e => { e.preventDefault(); browse(path); }}><label htmlFor="pc-folder-path">PC folder path</label><div className="folder-path"><input ref={pathInput} id="pc-folder-path" value={path} onChange={e => { invalidate(); setPath(e.target.value); setLoading(false); setError(''); }} placeholder="Enter an absolute PC path"/><button className="secondary" disabled={loading}>Open</button></div></form>
-    {loading && <p role="status">Loading folders…</p>}
-    {error && <p className="error-text" role="alert">{error}</p>}
-    {listing && <><p className="folder-current">{listing.path || 'PC drives'}</p><div className="folder-list" aria-busy={loading}><button disabled={loading} onClick={() => browse('')}>PC drives</button>{listing.parent !== null && <button disabled={loading} onClick={() => browse(listing.parent)}>Parent folder</button>}{listing.items.map(item => <button key={item.path} disabled={loading} onClick={() => browse(item.path)}>{item.name} →</button>)}{!listing.items.length && <small>No subfolders.</small>}</div></>}
-    <div className="folder-actions"><button className="secondary" onClick={close}>Cancel</button><button className="primary" disabled={loading || !listing?.path || path !== listing.path} onClick={() => { if (!loading && listing?.path && path === listing.path) onSelect(listing.path); }}>Use this folder</button></div>
-  </section>;
-}
 
 function TMDBLogo() {
   const [failed, setFailed] = useState(false);
@@ -61,7 +10,7 @@ function TMDBLogo() {
 const settingsTabs = [['connections', 'Connections'], ['folders', 'Folders'], ['downloads', 'Downloads'], ['credits', 'Credits']];
 
 const defaults = { tvFolder: '', moviesFolder: '', downloadFolder: '', downloadLimitKiB: 0, uploadLimitKiB: 0, maxDownloads: 3, seedingMode: 'ratio', seedRatio: 1 };
-export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolders = false, chooseFolder, onIntegrationsChanged }) {
+export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolders = false, onIntegrationsChanged }) {
   const [tab, setTab] = useState('connections');
   function tabKeyDown(event, index) {
     let next;
@@ -78,20 +27,9 @@ export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolder
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
-  const [browsing, setBrowsing] = useState('');
   const [retry, setRetry] = useState(0);
   const [libraries, setLibraries] = useState(null);
   const [finding, setFinding] = useState(false);
-  const [picking, setPicking] = useState(false);
-  async function browseFolder(key) {
-    if (!chooseFolder) { setBrowsing(key); return; }
-    setPicking(true); setError('');
-    try {
-      const path = await chooseFolder(folders[key]);
-      if (path) edit(key, path);
-    } catch (err) { setError(err.message); }
-    finally { setPicking(false); }
-  }
   async function findLibraries() {
     setFinding(true); setError(''); setLibraries(null);
     try { setLibraries(await api('/media-libraries')); }
@@ -123,7 +61,7 @@ export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolder
     catch (err) { setError(err.message); }
     finally { setSaving(false); }
   }
-  const locked = saving || finding || picking || Boolean(browsing);
+  const locked = saving || finding;
   return <section className="options-page"><h2>Settings</h2>
     <div className="settings-tabs" role="tablist" aria-label="Settings categories">{settingsTabs.map(([id, label], index) => <button key={id} type="button" role="tab" id={`settings-tab-${id}`} aria-controls={`settings-panel-${id}`} aria-selected={tab === id} tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)} onKeyDown={event => tabKeyDown(event, index)}>{label}</button>)}</div>
     <div role="tabpanel" id="settings-panel-connections" aria-labelledby="settings-tab-connections" hidden={tab !== 'connections'} tabIndex={0}>
@@ -141,7 +79,7 @@ export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolder
       <h3>Folder locations</h3>
       <p>Downloads start in the download folder. Completed movies and TV shows move to their selected folders, if set. Folder changes apply to new downloads only; existing downloads keep their destination, including any folder chosen with Move download.</p>
       {!canManageFolders && <p className="notice">Folder locations are read-only here. Change them in Settings on the computer running Couch Cue.</p>}
-      {[['downloadFolder', 'Download folder'], ['moviesFolder', 'Movies folder'], ['tvFolder', 'TV Show folder']].map(([key, label]) => <div className="folder-setting" key={key}><label htmlFor={key}>{label}</label><div className="folder-path"><input id={key} required={key === 'downloadFolder'} value={folders[key]} readOnly={!canManageFolders} disabled={locked} onChange={e => edit(key, e.target.value)} placeholder="Select a folder on the PC"/>{canManageFolders && <button className="secondary" type="button" disabled={locked} onClick={() => browseFolder(key)}>Browse PC</button>}</div></div>)}
+      {[['downloadFolder', 'Download folder'], ['moviesFolder', 'Movies folder'], ['tvFolder', 'TV Show folder']].map(([key, label]) => <div className="folder-setting" key={key}><label htmlFor={key}>{label}</label><div className="folder-path"><input id={key} required={key === 'downloadFolder'} value={folders[key]} readOnly={!canManageFolders} disabled={locked} onChange={e => edit(key, e.target.value)} placeholder="Absolute PC folder path"/></div></div>)}
       {canManageFolders && <section aria-label="Import media library folders">
         <button type="button" className="secondary" disabled={locked} onClick={findLibraries}>{finding ? 'Finding libraries...' : 'Find Jellyfin / Plex folders'}</button>
         {libraries && <><p role="status">{libraries.items.length ? 'Choose a folder below, then Save settings to keep it.' : libraries.servers.length ? 'Local server data found, but no accessible TV or movie folders were found.' : 'No local Jellyfin or Plex library data found in the supported locations.'}</p>
@@ -160,7 +98,6 @@ export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolder
       </div>
       <div className="settings-save" hidden={tab !== 'folders' && tab !== 'downloads'}><button className="primary" disabled={locked}>{saving ? 'Saving…' : 'Save settings'}</button><small>Saves folder and download preferences across both tabs.</small></div></form>}
     {message && <p role="status">{message}</p>}
-    {canManageFolders && browsing && <FolderBrowser api={api} initialPath={folders[browsing]} onClose={() => setBrowsing('')} onSelect={path => { edit(browsing, path); setBrowsing(''); }}/>}
   </section>;
 }
 
@@ -169,7 +106,6 @@ export function MoveTorrent({ api, torrent, Dialog, onClose, onMoved }) {
   const [moveEnabled, setMoveEnabled] = useState(false);
   const [folder, setFolder] = useState('moviesFolder');
   const [custom, setCustom] = useState('');
-  const [browsing, setBrowsing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
@@ -194,7 +130,6 @@ export function MoveTorrent({ api, torrent, Dialog, onClose, onMoved }) {
   return <Dialog label="Move torrent download" onClose={() => { if (!busy) onClose(); }}><h2>Move download</h2><p>{torrent.name || 'Torrent'}</p><p>{torrent.is_finished ? 'The downloaded files will move to this folder.' : 'The files will move to this folder when the download finishes.'}</p>
     {error && <p className="error-text" role="alert">{error}{!folders && <button className="text-button" onClick={() => setRetry(r => r + 1)}>Retry</button>}</p>}
     {folders && !moveEnabled && <p role="status">Folder moves are unavailable. Restart Couch Cue on your computer and try again.</p>}
-    {!folders ? <p role="status">{error ? 'Could not load folders.' : 'Loading folders…'}</p> : moveEnabled && <form onSubmit={move}><label htmlFor="move-destination">Destination on the PC</label><select id="move-destination" value={folder} disabled={busy || browsing} onChange={e => setFolder(e.target.value)}><option value="moviesFolder" disabled={!folders.moviesFolder}>Movies{!folders.moviesFolder ? ' — set in Settings' : ''}</option><option value="tvFolder" disabled={!folders.tvFolder}>TV Show{!folders.tvFolder ? ' — set in Settings' : ''}</option><option value="custom">Another folder…</option></select>{folder === 'custom' ? <div className="folder-path"><input aria-label="Destination folder path" value={custom} disabled={busy || browsing} onChange={e => setCustom(e.target.value)} placeholder="Absolute PC folder path"/><button type="button" className="secondary" disabled={busy || browsing} onClick={() => setBrowsing(true)}>Browse PC</button></div> : <p className="folder-current">{folders[folder]}</p>}<button className="primary full" disabled={busy || browsing || !(folder === 'custom' ? custom.trim() : folders[folder])}>{busy ? 'Requesting…' : torrent.is_finished ? 'Move download' : 'Move when finished'}</button></form>}
-    {browsing && <FolderBrowser api={api} initialPath={custom} onClose={() => setBrowsing(false)} onSelect={path => { setCustom(path); setBrowsing(false); }}/>}
+    {!folders ? <p role="status">{error ? 'Could not load folders.' : 'Loading folders…'}</p> : moveEnabled && <form onSubmit={move}><label htmlFor="move-destination">Destination on the PC</label><select id="move-destination" value={folder} disabled={busy} onChange={e => setFolder(e.target.value)}><option value="moviesFolder" disabled={!folders.moviesFolder}>Movies{!folders.moviesFolder ? ' — set in Settings' : ''}</option><option value="tvFolder" disabled={!folders.tvFolder}>TV Show{!folders.tvFolder ? ' — set in Settings' : ''}</option><option value="custom">Another folder…</option></select>{folder === 'custom' ? <div className="folder-path"><input aria-label="Destination folder path" value={custom} disabled={busy} onChange={e => setCustom(e.target.value)} placeholder="Absolute PC folder path"/></div> : <p className="folder-current">{folders[folder]}</p>}<button className="primary full" disabled={busy || !(folder === 'custom' ? custom.trim() : folders[folder])}>{busy ? 'Requesting…' : torrent.is_finished ? 'Move download' : 'Move when finished'}</button></form>}
   </Dialog>;
 }
