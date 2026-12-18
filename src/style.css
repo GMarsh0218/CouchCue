@@ -526,10 +526,40 @@ main > .search { margin-top: 28px; }
 }
 
 .download-box { border-top: 1px solid var(--line); padding: 18px 0; margin-top: 14px; }
-.download-box h3 { font-size: 14px; margin: 0 0 12px; color: var(--green); }
+.download-box-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+.download-box h3 { font-size: 14px; margin: 0; color: var(--green); }
+.download-box-actions { display: flex; align-items: center; gap: 8px; }
+.release-count { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.download-box .release-refresh { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; border-radius: 6px; flex-shrink: 0; }
 .download-box .season-picker { margin: 0 0 12px; }
 .download-box > small { display: block; font-size: 12px; line-height: 1.6; margin-top: 10px; color: var(--muted); }
 .download-status { font-size: 12px; color: var(--green); }
+.release-section { margin: 0 0 12px; }
+.release-status { display: block; font-size: 12px; color: var(--muted); line-height: 1.5; }
+.release-warning { margin: 0 0 10px; font-size: 12px; color: var(--notice-text); line-height: 1.5; }
+.release-filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.release-pill { border: 1px solid var(--border-card); background: transparent; color: var(--muted); font-size: 11.5px; font-weight: 550; padding: 6px 11px; border-radius: 99px; min-height: 30px; }
+.release-pill:hover:not(:disabled):not(.active) { background: var(--surface); color: var(--green); }
+.release-pill.active { background: var(--primary-fill); border-color: var(--primary-fill); color: var(--on-primary); }
+.release-pill.active:hover:not(:disabled) { background: var(--primary-hover); border-color: var(--primary-hover); }
+.release-list { display: flex; flex-direction: column; gap: 6px; max-height: 230px; overflow-y: auto; padding: 2px 2px 2px 0; }
+.release-row { width: 100%; text-align: left; background: var(--card); border: 1px solid var(--border-card); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; transition: border-color .12s, background .12s; }
+.release-row:hover:not(:disabled) { background: var(--surface); }
+.release-row.is-selected { border-color: var(--primary-fill); box-shadow: inset 0 0 0 1px var(--primary-fill); background: var(--surface); }
+.release-row-main { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; width: 100%; }
+.release-row-specs { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.release-quality { font-size: 11px; font-weight: 650; padding: 2px 7px; border-radius: 4px; background: var(--badge-bg); color: var(--badge-text); white-space: nowrap; }
+.release-specs { font-size: 12px; font-weight: 550; color: var(--green); overflow-wrap: anywhere; }
+.release-row-right { display: flex; align-items: center; gap: 10px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: auto; }
+.release-size { font-weight: 650; color: var(--green); }
+.release-seeds { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--muted); }
+.release-seed-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dot-online); flex-shrink: 0; }
+.release-seeds.is-low .release-seed-dot { background: var(--dot-starting); }
+.release-seeds.is-unknown .release-seed-dot { background: var(--muted-soft); }
+.release-advanced { border-top: 1px dashed var(--line); padding-top: 6px; display: flex; flex-direction: column; gap: 4px; width: 100%; }
+.release-raw-title { font-size: 11px; color: var(--muted); line-height: 1.4; overflow-wrap: anywhere; }
+.release-advanced-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 10.5px; color: var(--muted-soft); }
+.release-flag { font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 4px; background: var(--notice-bg); color: var(--notice-text); border: 1px solid var(--notice-border); }
 .season-picker { margin: 14px 0 20px; }
 .season-picker label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 8px; color: var(--green); }
 .season-picker select, .season-picker input { display: block; width: 100%; min-width: 0; min-height: 46px; padding: 10px 12px; border: 1px solid var(--border-input); border-radius: 5px; background: var(--card); color: var(--green); font-size: 12px; }
@@ -595,9 +625,6 @@ main > .search { margin-top: 28px; }
 @media (max-width: 700px), (hover: none) and (pointer: coarse) {
   .search input, .dialog form input#pair-code { font-size: 16px; }
 }
-.release-controls { display: flex; align-items: center; gap: 8px; }
-.release-controls .release-refresh { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 46px; height: 46px; padding: 0; }
-.release-controls select { flex: 1; width: 0; min-width: 0; }
 
 .folder-setting > select + input { margin-top: 10px; }
 .footer-github { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; flex-shrink: 0; }

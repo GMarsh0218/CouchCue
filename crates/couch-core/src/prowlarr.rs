@@ -49,11 +49,17 @@ pub struct PublicRelease {
     pub indexer: String,
     pub size_bytes: Option<u64>,
     pub seeds: Option<u64>,
+    pub leechers: Option<u64>,
     pub peers: Option<u64>,
     pub published_at: Option<String>,
     pub quality: Option<String>,
+    pub source: Option<String>,
     pub codec: Option<String>,
+    pub hdr: Option<String>,
     pub language: Option<String>,
+    pub files: Option<u64>,
+    #[serde(default)]
+    pub indexer_flags: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -497,6 +503,91 @@ fn hex64_re() -> &'static Regex {
 
 fn truncate_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+fn has_token(lower: &str, token: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let tlen = token.len();
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(token) {
+        let idx = start + pos;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_idx = idx + tlen;
+        let after_ok = after_idx >= bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn parse_release_source(lower: &str) -> Option<String> {
+    if has_token(lower, "remux") {
+        Some("REMUX".to_string())
+    } else if has_token(lower, "bluray")
+        || has_token(lower, "blu-ray")
+        || has_token(lower, "bdrip")
+        || has_token(lower, "brrip")
+    {
+        Some("BluRay".to_string())
+    } else if has_token(lower, "web-dl") || has_token(lower, "webdl") {
+        Some("WEB-DL".to_string())
+    } else if has_token(lower, "webrip") || has_token(lower, "web-rip") {
+        Some("WEBRip".to_string())
+    } else if has_token(lower, "hdtv") {
+        Some("HDTV".to_string())
+    } else if has_token(lower, "hdrip") {
+        Some("HDRip".to_string())
+    } else if has_token(lower, "dvdrip") {
+        Some("DVDRip".to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_release_hdr(lower: &str) -> Option<String> {
+    if has_token(lower, "dovi")
+        || has_token(lower, "dv")
+        || lower.contains("dolby vision")
+        || lower.contains("dolby.vision")
+    {
+        Some("DV".to_string())
+    } else if lower.contains("hdr10+") || has_token(lower, "hdr10plus") {
+        Some("HDR10+".to_string())
+    } else if has_token(lower, "hdr10") || has_token(lower, "hdr") {
+        Some("HDR".to_string())
+    } else {
+        None
+    }
+}
+
+fn format_indexer_flag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("G_")
+        .or_else(|| trimmed.strip_prefix("g_"))
+        .unwrap_or(trimmed);
+    let compact: String = stripped
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let label = match compact.as_str() {
+        "freeleech" => "Freeleech".to_string(),
+        "halfleech" => "Halfleech".to_string(),
+        "doubleupload" => "Double upload".to_string(),
+        "internal" => "Internal".to_string(),
+        "scene" => "Scene".to_string(),
+        "nuked" => "Nuked".to_string(),
+        "freeleech75" => "75% freeleech".to_string(),
+        "freeleech25" => "25% freeleech".to_string(),
+        _ => truncate_chars(&stripped.replace('_', " "), 40),
+    };
+    (!label.is_empty()).then_some(label)
 }
 
 pub struct ProwlarrClient {
@@ -1043,10 +1134,12 @@ impl ProwlarrClient {
                     .into_iter()
                     .find(|q| lower.contains(q))
                     .map(str::to_string);
+                let release_source = parse_release_source(&lower);
                 let codec = ["x265", "h.265", "hevc", "x264", "h.264", "av1"]
                     .into_iter()
                     .find(|c| lower.contains(c))
                     .map(str::to_string);
+                let hdr = parse_release_hdr(&lower);
                 let seeds = obj.get("seeders").and_then(Value::as_u64);
                 let leechers = obj.get("leechers").and_then(Value::as_u64);
                 let peers = match (seeds, leechers) {
@@ -1057,6 +1150,28 @@ impl ProwlarrClient {
                     .get("size")
                     .and_then(Value::as_u64)
                     .filter(|&v| v > 0);
+                let files = obj
+                    .get("files")
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0);
+                let indexer_flags = obj
+                    .get("indexerFlags")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        let mut flags = Vec::new();
+                        for val in arr.iter().take(10) {
+                            if let Some(s) = val.as_str().and_then(format_indexer_flag) {
+                                if !flags.contains(&s) {
+                                    flags.push(s);
+                                    if flags.len() >= 5 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        flags
+                    })
+                    .unwrap_or_default();
                 let published_at = obj
                     .get("publishDate")
                     .and_then(Value::as_str)
@@ -1078,11 +1193,16 @@ impl ProwlarrClient {
                         indexer: indexer_name.clone(),
                         size_bytes,
                         seeds,
+                        leechers,
                         peers,
                         published_at,
                         quality,
+                        source: release_source,
                         codec,
+                        hdr,
                         language: None,
+                        files,
+                        indexer_flags,
                     },
                     source_url: source.to_string(),
                     indexer_id: indexer,
