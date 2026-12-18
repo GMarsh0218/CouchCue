@@ -540,8 +540,8 @@ test('download adds the selected catalog version and handles a duplicate', async
     }
   });
   await page.getByRole('heading', { name: 'First movie', exact: true }).click();
-  await page.getByRole('combobox', { name: 'Release', exact: true }).selectOption('release-1');
-  await page.getByRole('button', { name: 'Download', exact: true }).click();
+  await page.getByRole('radiogroup', { name: 'Release' }).getByRole('radio').click();
+  await page.getByRole('button', { name: 'Download 1 KB', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Already in downloads.', exact: true })).toBeDisabled();
   expect(calls).toBe(1);
 });

@@ -44,7 +44,9 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
   const [errorCode, setErrorCode] = useState('');
   const [warnings, setWarnings] = useState([]);
   const [magnet, setMagnet] = useState('');
-  const [sent, setSent] = useState('');
+  const [manualStatus, setManualStatus] = useState('');
+  const [releaseStatuses, setReleaseStatuses] = useState(() => new Map());
+  const sent = mode === 'manual' ? manualStatus : releaseStatuses.get(choice);
   const controller = useRef(null);
   const generation = useRef(0);
   const mounted = useRef(true);
@@ -97,13 +99,12 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
 
   function resetMode(value) {
     generation.current += 1; controller.current?.abort();
-    setMode(value); setLoading(false); setReleases([]); setQualityFilter('all'); setChoice(''); setSearched(false); setWarnings([]); setError(''); setErrorCode(''); setSent('');
+    setMode(value); setLoading(false); setReleases([]); setQualityFilter('all'); setChoice(''); setSearched(false); setWarnings([]); setError(''); setErrorCode(''); setManualStatus('');
   }
 
   function changeFilter(nextFilter) {
     setQualityFilter(nextFilter);
     setError('');
-    setSent('');
     if (choice && nextFilter !== 'all') {
       const kept = sortedReleases.some(r => r.releaseId === choice && qualityBucket(r) === nextFilter);
       if (!kept) setChoice('');
@@ -121,14 +122,14 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
       if (cached && cached.expires > Date.now()) {
         cache.delete(cacheKey);
         cache.set(cacheKey, cached);
-        setQualityFilter('all'); setChoice(''); setReleases(cached.items); setWarnings(cached.warnings); setError(''); setErrorCode(''); setSent(''); setSearched(true); setLoading(false);
+        setQualityFilter('all'); setChoice(''); setReleases(cached.items); setWarnings(cached.warnings); setError(''); setErrorCode(''); setSearched(true); setLoading(false);
         return;
       }
     }
     if (refresh && cache) cache.delete(cacheKey);
     const next = new AbortController(); controller.current = next;
     const current = ++generation.current;
-    setLoading(true); setQualityFilter('all'); setChoice(''); setReleases([]); setWarnings([]); setError(''); setErrorCode(''); setSent(''); setSearched(true);
+    setLoading(true); setQualityFilter('all'); setChoice(''); setReleases([]); setWarnings([]); setError(''); setErrorCode(''); setReleaseStatuses(new Map()); setSearched(true);
     if (refresh) params.refresh = '1';
     try {
       const result = await api(`/releases?${new URLSearchParams(params)}`, { signal: next.signal });
@@ -154,7 +155,11 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
     setDownloadSending(true); setError(''); setErrorCode('');
     try {
       const result = await api('/downloads', { method: 'POST', body: JSON.stringify(payload) });
-      if (mounted.current) setSent(result.duplicate ? 'Already in downloads.' : 'Added to downloads.');
+      if (mounted.current) {
+        const status = result.duplicate ? 'Already in downloads.' : 'Added to downloads.';
+        if (mode === 'manual') setManualStatus(status);
+        else setReleaseStatuses(previous => new Map(previous).set(choice, status));
+      }
     } catch (err) {
       if (err.code === 'expired_release' || err.status === 409) {
         releasesCache?.current?.delete(cacheKeyOf(baseParams()));
@@ -190,7 +195,7 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
       </div>}
       {loading && <small className="release-status" role="status">Searching releases…</small>}
       {warnings.length > 0 && <p className="release-warning" role="status">{warnings.join(' ')}</p>}
-      {!loading && filteredReleases.length > 0 && <div className="release-list" role="radiogroup" aria-label="Release">
+      {!loading && filteredReleases.length > 0 && <div key={qualityFilter} className="release-list" role="radiogroup" aria-label="Release">
         {filteredReleases.map(r => {
           const isSelected = r.releaseId === choice;
           const specs = [r.source, r.codec, r.hdr, r.language].filter(Boolean);
@@ -204,7 +209,7 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
             aria-checked={isSelected}
             className={`release-row${isSelected ? ' is-selected' : ''}`}
             disabled={downloadSending}
-            onClick={() => { setChoice(r.releaseId); setError(''); setSent(''); }}
+            onClick={() => { setChoice(r.releaseId); setError(''); }}
           >
             <span className="release-row-main">
               <span className="release-row-specs">
@@ -233,7 +238,7 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
         })}
       </div>}
       {searched && !loading && !error && !releases.length && <small className="release-status">No releases found. Try refreshing or check your indexers.</small>}
-    </div> : <div className="season-picker"><label htmlFor="tv-magnet">TV magnet link</label><input id="tv-magnet" type="text" value={magnet} maxLength={3500} placeholder="magnet:?xt=urn:btih:…" autoComplete="off" spellCheck="false" disabled={downloadSending} onChange={e => { setMagnet(e.target.value); setSent(''); setError(''); }}/><small>Downloads all files included in this link.</small></div>}
+    </div> : <div className="season-picker"><label htmlFor="tv-magnet">TV magnet link</label><input id="tv-magnet" type="text" value={magnet} maxLength={3500} placeholder="magnet:?xt=urn:btih:…" autoComplete="off" spellCheck="false" disabled={downloadSending} onChange={e => { setMagnet(e.target.value); setManualStatus(''); setError(''); }}/><small>Downloads all files included in this link.</small></div>}
     <button className="primary full" disabled={!engineReady || downloadSending || Boolean(sent) || (mode === 'releases' ? !selectedRelease || loading || !canSearch : !magnet.trim() || seasonsLoading || Boolean(seasonId && !season))} onClick={download}>{downloadLabel}</button>
     {!engineReady && <small>{engineError}</small>}
     {sent && <p className="download-status" role="status">{sent}</p>}{error && <p className="error-text" role="alert">{error} {['setup_required', 'invalid_credentials'].includes(errorCode) && <button type="button" className="text-button" onClick={openSettings}>Open settings</button>}</p>}

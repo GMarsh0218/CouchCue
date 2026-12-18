@@ -112,6 +112,23 @@ test('resolution pills filter releases and advanced setting reveals raw torrent 
   await expect(page.getByRole('button', { name: 'Download', exact: true })).toBeDisabled();
 });
 
+test('changing resolution shows the top of a long release list', async ({ page }) => {
+  const items = Array.from({ length: 40 }, (_, i) => ({
+    ...(i % 2 ? release : release4k), releaseId: String(i), seeds: 100 - i
+  }));
+  await setup(page, url => {
+    if (url.pathname === '/api/releases') return { items, warnings: [] };
+  });
+  await page.getByRole('heading', { name: 'Movie', exact: true }).click();
+  const list = page.getByRole('radiogroup', { name: 'Release', exact: true });
+  await list.getByRole('radio').last().scrollIntoViewIfNeeded();
+  expect(await list.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+
+  await page.getByRole('button', { name: '1080p', exact: true }).click();
+  await expect(list.getByRole('radio')).toHaveCount(20);
+  await expect(list).toHaveJSProperty('scrollTop', 0);
+});
+
 test('YTS catalog movies can be saved and downloaded without a legacy receipt', async ({ page }) => {
   let params, add, save;
   await setup(page, (url, req) => {
@@ -247,4 +264,39 @@ test('catalog setup warnings link to settings and retry after returning', async 
   ready = true;
   await page.getByRole('navigation').getByRole('button', { name: 'Discover' }).click();
   await expect(page.getByRole('heading', { name: 'Movie', exact: true })).toBeVisible();
+});
+
+test('filtering and reselecting releases preserves each download result', async ({ page }) => {
+  const adds = [];
+  await setup(page, (url, req) => {
+    if (url.pathname === '/api/releases') return { items: [release, release4k] };
+    if (url.pathname === '/api/downloads' && req.method() === 'POST') {
+      const { releaseId } = req.postDataJSON();
+      adds.push(releaseId);
+      return { duplicate: releaseId === release4k.releaseId };
+    }
+  });
+  await page.getByRole('heading', { name: 'Movie', exact: true }).click();
+  const filter = name => page.getByRole('button', { name, exact: true }).click();
+  const select = quality => page.getByRole('radio').filter({ hasText: quality }).click();
+  const added = page.getByRole('button', { name: 'Added to downloads.' });
+  const duplicate = page.getByRole('button', { name: 'Already in downloads.' });
+  await filter('1080p');
+  await select('1080p');
+  await page.getByRole('button', { name: /^Download 1080p/ }).click();
+  await expect(added).toBeDisabled();
+  await filter('All');
+  await expect(added).toBeDisabled();
+  await select('1080p');
+  await expect(added).toBeDisabled();
+  await filter('2160p');
+  await select('2160p');
+  await page.getByRole('button', { name: /^Download 2160p/ }).click();
+  await expect(duplicate).toBeDisabled();
+  await filter('All');
+  await select('1080p');
+  await expect(added).toBeDisabled();
+  await select('2160p');
+  await expect(duplicate).toBeDisabled();
+  expect(adds).toEqual([release.releaseId, release4k.releaseId]);
 });
