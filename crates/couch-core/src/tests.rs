@@ -234,10 +234,11 @@ async fn prowlarr_search_fallback_and_redirect_security() {
          "imdbId": 999}
     ])));
     responses.push(json_ok(json!([
-        {"indexerId": 1, "protocol": "torrent", "title": "Example.2024.1080p.x264",
+        {"indexerId": 1, "protocol": "torrent", "title": "Example.2024.1080p.WEB-DL.HDR.x264",
          "downloadUrl": "http://localhost:9696/prefix/1/download?link=secret&file=x",
          "guid": "priv-guid", "infoHash": "ab".repeat(20), "size": 100,
-         "seeders": 3, "leechers": 2, "imdbId": 1234567}
+         "seeders": 3, "leechers": 2, "files": 4,
+         "indexerFlags": ["G_Freeleech", "internal"], "imdbId": 1234567}
     ])));
 
     let transport = FakeProwlarrTransport::new(responses);
@@ -257,8 +258,16 @@ async fn prowlarr_search_fallback_and_redirect_security() {
     let out = client.search(&item, None).await.unwrap();
     assert_eq!(out.items.len(), 1);
     assert_eq!(out.items[0].public.peers, Some(5));
+    assert_eq!(out.items[0].public.leechers, Some(2));
     assert_eq!(out.items[0].public.quality.as_deref(), Some("1080p"));
+    assert_eq!(out.items[0].public.source.as_deref(), Some("WEB-DL"));
     assert_eq!(out.items[0].public.codec.as_deref(), Some("x264"));
+    assert_eq!(out.items[0].public.hdr.as_deref(), Some("HDR"));
+    assert_eq!(out.items[0].public.files, Some(4));
+    assert_eq!(
+        out.items[0].public.indexer_flags,
+        vec!["Freeleech".to_string(), "Internal".to_string()]
+    );
     let pub_json = serde_json::to_string(&out.items[0].public).unwrap();
     assert!(!pub_json.contains("secret"));
 
@@ -459,11 +468,16 @@ async fn release_broker_expires_on_settings_change_and_checks_binding() {
                             indexer: "YTS".into(),
                             size_bytes: Some(1024),
                             seeds: Some(10),
+                            leechers: None,
                             peers: Some(12),
                             published_at: None,
                             quality: Some("1080p".into()),
+                            source: None,
                             codec: None,
+                            hdr: None,
                             language: None,
+                            files: None,
+                            indexer_flags: Vec::new(),
                         },
                         source_url: format!("magnet:?xt=urn:btih:{}", "a".repeat(40)),
                         indexer_id: 0,
@@ -1736,11 +1750,16 @@ async fn release_broker_attaches_poster_and_engine_persists_it_across_restarts()
                             indexer: "YTS".into(),
                             size_bytes: Some(1024),
                             seeds: Some(10),
+                            leechers: None,
                             peers: Some(12),
                             published_at: None,
                             quality: Some("2160p".into()),
+                            source: Some("WEB-DL".into()),
                             codec: None,
+                            hdr: None,
                             language: None,
+                            files: None,
+                            indexer_flags: Vec::new(),
                         },
                         source_url: format!("magnet:?xt=urn:btih:{}", "a".repeat(40)),
                         indexer_id: 0,

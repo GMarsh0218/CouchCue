@@ -3,10 +3,39 @@ import { test, expect } from '@playwright/test';
 const movie = { source: 'tmdb', kind: 'movie', id: '1', title: 'Movie', year: 2024 };
 const show = { source: 'tvmaze', kind: 'tv', id: '2', title: 'Show' };
 const legacy = { source: 'yts', kind: 'movie', id: '9', title: 'Old movie', receiptId: 'old-receipt', receivedAt: '2026-01-01T00:00:00Z' };
-const release = { releaseId: 'opaque', title: 'Movie.2024.1080p', indexer: 'Tracker', sizeBytes: 1024, seeds: 5 };
+const release = {
+  releaseId: 'opaque',
+  title: 'Movie.2024.1080p.WEB-DL.x265-GRP',
+  indexer: 'Tracker',
+  sizeBytes: 2 * 1024 ** 3,
+  seeds: 45,
+  leechers: 6,
+  quality: '1080p',
+  source: 'WEB-DL',
+  codec: 'x265',
+  hdr: 'HDR',
+  indexerFlags: ['Freeleech']
+};
+const release4k = {
+  releaseId: 'opaque-4k',
+  title: 'Movie.2024.2160p.BluRay.HEVC-GRP',
+  indexer: 'Tracker',
+  sizeBytes: 12 * 1024 ** 3,
+  seeds: 22,
+  leechers: 4,
+  quality: '2160p',
+  source: 'BluRay',
+  codec: 'hevc',
+  hdr: 'DV',
+  indexerFlags: []
+};
 
-async function setup(page, handler = () => null) {
-  await page.addInitScript(() => sessionStorage.setItem('couch-code', 'paired'));
+async function setup(page, handler = () => null, { advanced = false } = {}) {
+  await page.addInitScript(adv => {
+    sessionStorage.setItem('couch-code', 'paired');
+    if (adv) localStorage.setItem('couch-downloads-advanced', '1');
+    else localStorage.removeItem('couch-downloads-advanced');
+  }, advanced);
   await page.route('https://**/*', route => route.abort());
   await page.route('**/api/**', async route => {
     const req = route.request(), url = new URL(req.url());
@@ -28,7 +57,7 @@ async function setup(page, handler = () => null) {
   await expect(page.getByRole('heading', { name: 'Movie', exact: true })).toBeVisible();
 }
 
-test('opening a movie searches once without downloading, and saving stays independent', async ({ page }) => {
+test('opening a movie searches once without downloading, hides raw title by default, and saving stays independent', async ({ page }) => {
   let searches = 0, saves = [], adds = [];
   await setup(page, (url, req) => {
     if (url.pathname === '/api/releases') searches++;
@@ -41,12 +70,63 @@ test('opening a movie searches once without downloading, and saving stays indepe
   await expect.poll(() => searches).toBe(1);
   expect(adds).toEqual([]);
   expect(saves[0]).toMatchObject({ source: 'tmdb', kind: 'movie', id: '1' });
-  await expect(page.getByRole('combobox', { name: 'Release', exact: true })).toHaveValue('');
-  await expect(page.getByRole('button', { name: 'Download', exact: true })).toBeDisabled();
-  await page.getByRole('combobox', { name: 'Release', exact: true }).selectOption('opaque');
-  await page.getByRole('button', { name: 'Download', exact: true }).click();
+
+  const list = page.getByRole('radiogroup', { name: 'Release', exact: true });
+  const row = list.getByRole('radio').first();
+  await expect(row).toHaveAttribute('aria-checked', 'false');
+  await expect(row).toContainText('1080p');
+  await expect(row).toContainText('WEB-DL · x265 · HDR');
+  await expect(row).toContainText('2.00 GB');
+  await expect(row).not.toContainText(release.title);
+  await expect(row).not.toContainText('Freeleech');
+
+  const downloadBtn = page.getByRole('dialog').getByRole('button', { name: /^Download($| )/ });
+  await expect(downloadBtn).toBeDisabled();
+  await row.click();
+  await expect(row).toHaveAttribute('aria-checked', 'true');
+  await expect(downloadBtn).toHaveText('Download 1080p · 2.00 GB');
+  await downloadBtn.click();
   await expect(page.getByText('Added to downloads.', { exact: true }).first()).toBeVisible();
   expect(adds).toEqual([{ source: 'tmdb', kind: 'movie', id: '1', releaseId: 'opaque' }]);
+});
+
+test('resolution pills filter releases and advanced setting reveals raw torrent details', async ({ page }) => {
+  await setup(page, url => {
+    if (url.pathname === '/api/releases') return { items: [release, release4k], warnings: [] };
+  }, { advanced: true });
+  await page.getByRole('heading', { name: 'Movie', exact: true }).click();
+
+  const list = page.getByRole('radiogroup', { name: 'Release', exact: true });
+  await expect(list.getByRole('radio')).toHaveCount(2);
+  await expect(list).toContainText(release.title);
+  await expect(list).toContainText('Tracker');
+  await expect(list).toContainText('6 leech');
+  await expect(list).toContainText('Freeleech');
+
+  await list.getByRole('radio').first().click();
+  await expect(page.getByRole('button', { name: 'Download 1080p · 2.00 GB' })).toBeEnabled();
+
+  await page.getByRole('group', { name: 'Filter by resolution' }).getByRole('button', { name: '2160p', exact: true }).click();
+  await expect(list.getByRole('radio')).toHaveCount(1);
+  await expect(list.getByRole('radio').first()).toContainText('2160p');
+  await expect(page.getByRole('button', { name: 'Download', exact: true })).toBeDisabled();
+});
+
+test('changing resolution shows the top of a long release list', async ({ page }) => {
+  const items = Array.from({ length: 40 }, (_, i) => ({
+    ...(i % 2 ? release : release4k), releaseId: String(i), seeds: 100 - i
+  }));
+  await setup(page, url => {
+    if (url.pathname === '/api/releases') return { items, warnings: [] };
+  });
+  await page.getByRole('heading', { name: 'Movie', exact: true }).click();
+  const list = page.getByRole('radiogroup', { name: 'Release', exact: true });
+  await list.getByRole('radio').last().scrollIntoViewIfNeeded();
+  expect(await list.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+
+  await page.getByRole('button', { name: '1080p', exact: true }).click();
+  await expect(list.getByRole('radio')).toHaveCount(20);
+  await expect(list).toHaveJSProperty('scrollTop', 0);
 });
 
 test('YTS catalog movies can be saved and downloaded without a legacy receipt', async ({ page }) => {
@@ -60,39 +140,35 @@ test('YTS catalog movies can be saved and downloaded without a legacy receipt', 
   await page.getByRole('heading', { name: 'Movie', exact: true }).click();
   await page.getByRole('button', { name: 'Save to inbox', exact: true }).click();
   await expect.poll(() => save?.source).toBe('yts');
-  await page.getByRole('combobox', { name: 'Release', exact: true }).selectOption('opaque');
-  await page.getByRole('button', { name: 'Download', exact: true }).click();
+  await page.getByRole('radiogroup', { name: 'Release', exact: true }).getByRole('radio').first().click();
+  await page.getByRole('dialog').getByRole('button', { name: /^Download($| )/ }).click();
   await expect.poll(() => add).toEqual({ source: 'yts', kind: 'movie', id: '1', releaseId: 'opaque' });
   expect(params).toEqual({ source: 'yts', kind: 'movie', id: '1' });
 });
 
-test('refresh icon sits left of the accessible selector and clears stale choices', async ({ page }) => {
+test('refresh icon fits mobile width and clears stale choices', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 780 });
   let searches = 0;
   await setup(page, url => {
     if (url.pathname === '/api/releases') {
       searches++;
       if (searches > 1) expect(url.searchParams.get('refresh')).toBe('1');
-      return { items: [{ ...release, releaseId: `choice-${searches}` }], warnings: [] };
+      return { items: [{ ...release, releaseId: `choice-${searches}`, sizeBytes: searches * 1024 ** 3 }], warnings: [] };
     }
   });
   await page.getByRole('heading', { name: 'Movie', exact: true }).click();
-  const selector = page.getByRole('combobox', { name: 'Release', exact: true });
+  const list = page.getByRole('radiogroup', { name: 'Release', exact: true });
   const refresh = page.getByRole('button', { name: 'Refresh releases', exact: true });
-  await selector.selectOption('choice-1');
+  await list.getByRole('radio').first().click();
   await expect(refresh).toHaveText('');
   await expect(refresh.locator('svg')).toBeVisible();
   const buttonBox = await refresh.boundingBox();
-  const selectBox = await selector.boundingBox();
-  expect(buttonBox.x + buttonBox.width).toBeLessThanOrEqual(selectBox.x);
-  expect(Math.abs(buttonBox.y - selectBox.y)).toBeLessThan(1);
-  expect(selectBox.x + selectBox.width).toBeLessThanOrEqual(360);
-  await expect(page.getByText('Choose a release', { exact: true })).toHaveCount(0);
-  await expect(page.getByText('Review the full release name before choosing.', { exact: false })).toHaveCount(0);
-  await expect(page.getByText('Uses your download and seeding preferences in Settings.', { exact: true })).toHaveCount(0);
+  const listBox = await list.boundingBox();
+  expect(buttonBox.x + buttonBox.width).toBeLessThanOrEqual(360);
+  expect(listBox.x + listBox.width).toBeLessThanOrEqual(360);
   await refresh.click();
-  await expect(selector.locator('option[value="choice-2"]')).toHaveCount(1);
-  await expect(selector).toHaveValue('');
+  await expect(list.getByRole('radio').first()).toContainText('2.00 GB');
+  await expect(list.getByRole('radio').first()).toHaveAttribute('aria-checked', 'false');
   await expect(page.getByRole('button', { name: 'Download', exact: true })).toBeDisabled();
 });
 
@@ -102,7 +178,7 @@ test('season change discards pending releases and manual mode stays separate', a
   await setup(page, async (url, req) => {
     if (url.pathname === '/api/releases') {
       seen.push(url.searchParams.get('seasonId'));
-      if (url.searchParams.get('seasonId') === '20') { await pending; return { items: [{ ...release, title: 'Stale season' }] }; }
+      if (url.searchParams.get('seasonId') === '20') { await pending; return { items: [{ ...release, quality: '720p', title: 'Stale season' }] }; }
       return { items: [release] };
     }
     if (url.pathname === '/api/downloads' && req.method() === 'POST') adds.push(req.postDataJSON());
@@ -114,8 +190,9 @@ test('season change discards pending releases and manual mode stays separate', a
   await expect.poll(() => seen).toEqual(['20']);
   await page.getByLabel('Choose a season').selectOption('21');
   releaseFirst();
-  await expect(page.getByRole('combobox', { name: 'Release', exact: true })).toContainText(release.title);
-  await expect(page.getByRole('combobox', { name: 'Release', exact: true })).not.toContainText('Stale season');
+  const list = page.getByRole('radiogroup', { name: 'Release', exact: true });
+  await expect(list).toContainText('1080p');
+  await expect(list).not.toContainText('720p');
   expect(seen).toEqual(['20', '21']);
   await page.getByLabel('Download method').selectOption('manual');
   expect(seen).toEqual(['20', '21']);
@@ -135,8 +212,8 @@ test('legacy receipt uses server-owned identity and cannot be re-saved', async (
   await page.getByRole('heading', { name: 'Old movie', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Save to inbox' })).toBeDisabled();
   await expect(page.getByText('To save this movie again, find its current listing in Discover.')).toBeVisible();
-  await page.getByRole('combobox', { name: 'Release', exact: true }).selectOption('opaque');
-  await page.getByRole('button', { name: 'Download', exact: true }).click();
+  await page.getByRole('radiogroup', { name: 'Release', exact: true }).getByRole('radio').first().click();
+  await page.getByRole('dialog').getByRole('button', { name: /^Download($| )/ }).click();
   await expect.poll(() => add).toEqual({ receiptId: 'old-receipt', releaseId: 'opaque' });
   expect(params).toEqual({ receiptId: 'old-receipt' });
 });
@@ -156,8 +233,8 @@ test('setup and expired release errors allow refresh without starting automatica
   await expect(page.getByRole('alert')).toContainText('Set up Prowlarr on your computer.');
   await expect(page.getByRole('button', { name: 'Open settings' })).toBeVisible();
   await page.getByRole('button', { name: 'Refresh releases' }).click();
-  await page.getByRole('combobox', { name: 'Release', exact: true }).selectOption('opaque');
-  await page.getByRole('button', { name: 'Download', exact: true }).click();
+  await page.getByRole('radiogroup', { name: 'Release', exact: true }).getByRole('radio').first().click();
+  await page.getByRole('dialog').getByRole('button', { name: /^Download($| )/ }).click();
   await expect(page.getByRole('alert')).toHaveText('Release expired. Refresh releases.');
   await expect(page.getByRole('button', { name: 'Download', exact: true })).toBeDisabled();
   expect(addCount).toBe(1);
@@ -187,4 +264,39 @@ test('catalog setup warnings link to settings and retry after returning', async 
   ready = true;
   await page.getByRole('navigation').getByRole('button', { name: 'Discover' }).click();
   await expect(page.getByRole('heading', { name: 'Movie', exact: true })).toBeVisible();
+});
+
+test('filtering and reselecting releases preserves each download result', async ({ page }) => {
+  const adds = [];
+  await setup(page, (url, req) => {
+    if (url.pathname === '/api/releases') return { items: [release, release4k] };
+    if (url.pathname === '/api/downloads' && req.method() === 'POST') {
+      const { releaseId } = req.postDataJSON();
+      adds.push(releaseId);
+      return { duplicate: releaseId === release4k.releaseId };
+    }
+  });
+  await page.getByRole('heading', { name: 'Movie', exact: true }).click();
+  const filter = name => page.getByRole('button', { name, exact: true }).click();
+  const select = quality => page.getByRole('radio').filter({ hasText: quality }).click();
+  const added = page.getByRole('button', { name: 'Added to downloads.' });
+  const duplicate = page.getByRole('button', { name: 'Already in downloads.' });
+  await filter('1080p');
+  await select('1080p');
+  await page.getByRole('button', { name: /^Download 1080p/ }).click();
+  await expect(added).toBeDisabled();
+  await filter('All');
+  await expect(added).toBeDisabled();
+  await select('1080p');
+  await expect(added).toBeDisabled();
+  await filter('2160p');
+  await select('2160p');
+  await page.getByRole('button', { name: /^Download 2160p/ }).click();
+  await expect(duplicate).toBeDisabled();
+  await filter('All');
+  await select('1080p');
+  await expect(added).toBeDisabled();
+  await select('2160p');
+  await expect(duplicate).toBeDisabled();
+  expect(adds).toEqual([release.releaseId, release4k.releaseId]);
 });

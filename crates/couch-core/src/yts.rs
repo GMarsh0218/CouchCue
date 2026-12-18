@@ -531,23 +531,35 @@ impl YTSClient {
                 }
                 let magnet_uri = format!("magnet:?{}", ser.finish());
 
+                let release_source = kind_type.as_deref().and_then(|t| match t.to_ascii_lowercase().as_str() {
+                    "bluray" => Some("BluRay".to_string()),
+                    "web" => Some("WEB".to_string()),
+                    "" => None,
+                    _ => Some(t.to_string()),
+                });
+
                 releases.push(InternalRelease {
                     public: PublicRelease {
                         title,
                         indexer: "YTS".to_string(),
                         size_bytes: torrent.get("size_bytes").and_then(Value::as_u64),
                         seeds: torrent.get("seeds").and_then(Value::as_u64),
+                        leechers: None,
                         peers: torrent.get("peers").and_then(Value::as_u64),
                         published_at: torrent
                             .get("date_uploaded")
                             .and_then(Value::as_str)
                             .map(str::to_string),
                         quality,
+                        source: release_source,
                         codec: torrent
                             .get("video_codec")
                             .and_then(Value::as_str)
                             .map(str::to_string),
+                        hdr: None,
                         language: movie_lang.clone(),
+                        files: None,
+                        indexer_flags: Vec::new(),
                     },
                     source_url: magnet_uri,
                     indexer_id: 0,
