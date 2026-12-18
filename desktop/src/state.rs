@@ -4,11 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use rune::{
-    AppHandle, FileDialogOptions, LocalTime, Pixels, SecretInput, TextEdit, Tray, Tx,
-};
+use rune::{AppHandle, FileDialogOptions, Pixels, SecretInput, TextEdit, Tray, Tx};
 
 use crate::api::{
     self, IntegrationsData, MediaLibrariesData, OptionsData, OptionsErrorTab, ProwlarrIndexer,
@@ -252,7 +250,6 @@ pub struct DownloadsState {
     pub error: String,
     pub action_error: String,
     pub message: String,
-    pub updated_label: String,
     pub confirm: Option<ConfirmDownloadAction>,
     pub moving: Option<MoveDownloadForm>,
     pub data_gen: u64,
@@ -280,7 +277,6 @@ impl Default for DownloadsState {
             error: String::new(),
             action_error: String::new(),
             message: String::new(),
-            updated_label: String::new(),
             confirm: None,
             moving: None,
             data_gen: 0,
@@ -348,7 +344,6 @@ impl DownloadsState {
         fetch_gen: u64,
         status_res: Result<ServerStatusData, String>,
         downloads_res: Option<Result<Vec<TorrentItem>, String>>,
-        stamp: String,
     ) -> bool {
         self.loading = false;
         if fetch_gen != self.data_gen {
@@ -372,7 +367,6 @@ impl DownloadsState {
                 self.items = items;
                 self.loaded = true;
                 self.error.clear();
-                self.updated_label = stamp;
             }
             Some(Err(err)) => {
                 self.error = err;
@@ -381,7 +375,6 @@ impl DownloadsState {
             None => {
                 self.loaded = true;
                 self.error.clear();
-                self.updated_label = stamp;
             }
         }
 
@@ -457,15 +450,6 @@ pub fn validate_open_directory(raw: &str, require_existing: bool) -> Result<Path
         Err(_) if !require_existing => Ok(path),
         Err(_) => Err("Folder does not exist on this computer.".to_string()),
     }
-}
-
-pub fn current_local_time_label() -> String {
-    let epoch_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let lt = LocalTime::at(epoch_ms);
-    format!("{:02}:{:02}:{:02}", lt.hour, lt.minute, lt.second)
 }
 
 pub struct AppState {
@@ -781,7 +765,9 @@ impl AppState {
         let _ = rune::task::spawn("save connections", move || {
             let saved = api::save_integrations(&origin, &code, &payload);
             let test_res = match (&saved, test_provider) {
-                (Ok(_), Some(provider)) => Some((provider, api::test_integration(&origin, &code, provider))),
+                (Ok(_), Some(provider)) => {
+                    Some((provider, api::test_integration(&origin, &code, provider)))
+                }
                 _ => None,
             };
             handle.update(move |s, _| {
@@ -1011,7 +997,7 @@ impl AppState {
             .name("couch-downloads-poll".into())
             .spawn(move || {
                 while !stop.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_secs(3));
+                    std::thread::sleep(Duration::from_secs(2));
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
@@ -1050,7 +1036,6 @@ impl AppState {
             // Headless demo mode without a live server.
             self.downloads.loaded = true;
             self.downloads.error.clear();
-            self.downloads.updated_label = current_local_time_label();
             return;
         };
 
@@ -1069,11 +1054,10 @@ impl AppState {
                 Ok(_) => None,
                 Err(_) => Some(api::fetch_all_downloads(&origin, &code)),
             };
-            let stamp = current_local_time_label();
             handle.update(move |s, _| {
                 let needs_refetch =
                     s.downloads
-                        .apply_fetch_result(fetch_gen, status_res, downloads_res, stamp);
+                        .apply_fetch_result(fetch_gen, status_res, downloads_res);
                 s.ensure_download_posters();
                 if needs_refetch && s.ready && !s.shutting_down {
                     s.refresh_downloads(true);
@@ -1501,7 +1485,12 @@ impl AppState {
         let (movies_folder, tv_folder) = self
             .saved_options
             .as_ref()
-            .map(|o| (o.movies_folder.trim().to_string(), o.tv_folder.trim().to_string()))
+            .map(|o| {
+                (
+                    o.movies_folder.trim().to_string(),
+                    o.tv_folder.trim().to_string(),
+                )
+            })
             .unwrap_or_default();
         let default_key = if !movies_folder.is_empty() {
             "moviesFolder"
@@ -1859,7 +1848,6 @@ impl AppState {
             engine_error: String::new(),
             move_enabled: true,
             filter: "all".to_string(),
-            updated_label: "02:15:00".to_string(),
             ..Default::default()
         };
     }

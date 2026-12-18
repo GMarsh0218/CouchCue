@@ -5,7 +5,6 @@ const movie = (id, title, rating = 8, year = 2025) => ({
   genres: ['Drama'], summary: 'A test selection.', poster: null,
 });
 const firstMovie = movie(1, 'First movie');
-const folder = path => ({ path, parent: 'C:\\', items: [] });
 const reply = (body, status = 200) => ({ body, status });
 
 async function start(page, respond = () => undefined) {
@@ -21,7 +20,6 @@ async function start(page, respond = () => undefined) {
       else if (url.pathname === '/api/search') result = reply({ items: [firstMovie], hasMore: false, pageComplete: true, warnings: [] });
       else if (url.pathname === '/api/integrations') result = reply({ prowlarrConfigured: false, tmdbConfigured: false, environmentControlled: [] });
       else if (url.pathname === '/api/options') result = reply({ tvFolder: '', moviesFolder: 'C:\\Media', downloadFolder: 'C:\\Downloads\\CouchCue', downloadLimitKiB: 0, uploadLimitKiB: 0, maxDownloads: 3, seedingMode: 'ratio', seedRatio: 1 });
-      else if (url.pathname === '/api/folders') result = reply(folder(url.searchParams.get('path')));
       else if (url.pathname === '/api/selections') result = reply({ receiptId: 'test-receipt', handlerStatus: 'succeeded' });
       else if (['/api/inbox', '/api/seasons'].includes(url.pathname)) result = reply({ items: [] });
       else result = reply({ error: `Unexpected test endpoint: ${url.pathname}` }, 500);
@@ -30,12 +28,6 @@ async function start(page, respond = () => undefined) {
   });
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'First movie', exact: true })).toBeVisible();
-}
-
-async function openFolders(page) {
-  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
-  await page.getByRole('tab', { name: 'Folders', exact: true }).click();
-  await page.getByRole('button', { name: 'Browse PC', exact: true }).nth(1).click();
 }
 
 test('focus stays in the modal while Save disables and after it succeeds', async ({ page }) => {
@@ -157,49 +149,6 @@ test('an expired pairing code replaces the title modal with pairing', async ({ p
   await page.getByLabel('Connection code', { exact: true }).fill('replacement');
 });
 
-test('editing or failing a folder lookup cannot select the old folder', async ({ page }) => {
-  await start(page, url => url.pathname === '/api/folders' && url.searchParams.get('path') === 'C:\\Missing'
-    ? reply({ error: 'Folder does not exist.' }, 400) : undefined);
-  await openFolders(page);
-  const useFolder = page.getByRole('button', { name: 'Use this folder', exact: true });
-  await expect(useFolder).toBeEnabled();
-  const input = page.getByLabel('PC folder path', { exact: true });
-  await input.fill('C:\\Missing');
-  await expect(useFolder).toBeDisabled();
-  await page.getByRole('button', { name: 'Open', exact: true }).click();
-  await expect(page.getByRole('alert')).toContainText('Folder does not exist.');
-  await expect(useFolder).toBeDisabled();
-  await input.fill('C:\\New');
-  await page.getByRole('button', { name: 'Open', exact: true }).click();
-  await expect(useFolder).toBeEnabled();
-  await useFolder.click();
-  await expect(page.getByLabel('Movies folder', { exact: true })).toHaveValue('C:\\New');
-});
-
-test('a superseded folder response cannot replace the newly selected path', async ({ page }) => {
-  let releaseOld;
-  let oldStarted;
-  const pending = new Promise(resolve => { releaseOld = resolve; });
-  const started = new Promise(resolve => { oldStarted = resolve; });
-  await start(page, async url => {
-    if (url.pathname === '/api/folders' && url.searchParams.get('path') === 'C:\\Media') {
-      oldStarted();
-      await pending;
-      return reply(folder('C:\\Media'));
-    }
-  });
-  await openFolders(page);
-  await started;
-  try {
-    await page.getByLabel('PC folder path', { exact: true }).fill('C:\\New');
-    await page.getByRole('button', { name: 'Open', exact: true }).click();
-    await expect(page.getByRole('button', { name: 'Use this folder', exact: true })).toBeEnabled();
-    releaseOld();
-    await page.getByRole('button', { name: 'Use this folder', exact: true }).click();
-    await expect(page.getByLabel('Movies folder', { exact: true })).toHaveValue('C:\\New');
-  } finally { releaseOld(); }
-});
-
 for (const [sort, label, highRating, highYear] of [['rating', 'Top rated', 10, 2024], ['newest', 'Newest release', 7, 2026]]) {
   test(`${label} stays ordered after appending another catalog page`, async ({ page }) => {
     await start(page, url => {
@@ -240,12 +189,46 @@ test('partial catalog pages must be retried and retain healthy provider results'
   expect(requested).toEqual([1, 2, 2]);
 });
 
+test('Downloads keeps actions beside the filter and refreshes completed items', async ({ page }) => {
+  let polls = 0;
+  await start(page, url => {
+    if (url.pathname === '/api/downloads') {
+      polls++;
+      return reply({ items: [{ torrent_id: 'ab'.repeat(20), name: 'Test download', state: 'Paused', is_finished: true, pause_reason: 'seeding_stopped', download_location: 'C:\\Media' }], total: 1 });
+    }
+  });
+  await page.getByRole('navigation').getByRole('button', { name: 'Downloads' }).click();
+  await expect(page.getByRole('heading', { name: 'Test download' })).toBeVisible();
+  await expect(page.getByText(/Saved in |Sharing stopped by your preference|Refreshes every/)).toHaveCount(0);
+  await expect.poll(() => polls, { timeout: 3500 }).toBeGreaterThan(1);
+  const filter = page.getByLabel('Filter torrents');
+  const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+  await expect(page.getByRole('button', { name: 'Open download folder' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Open', exact: true })).toHaveCount(0);
+  for (const colorScheme of ['light', 'dark']) {
+    await page.emulateMedia({ colorScheme });
+    for (const width of [1280, 700, 370]) {
+      await page.setViewportSize({ width, height: 800 });
+      const box = await filter.boundingBox();
+      const action = await refresh.boundingBox();
+      const svg = await refresh.locator('svg').boundingBox();
+      expect(Math.abs(action.y - box.y)).toBeLessThan(10);
+      expect(action.x + action.width).toBeLessThanOrEqual(width);
+      expect(Math.abs((svg.x + svg.width / 2) - (action.x + action.width / 2))).toBeLessThanOrEqual(1);
+      expect(Math.abs((svg.y + svg.height / 2) - (action.y + action.height / 2))).toBeLessThanOrEqual(1);
+    }
+  }
+  await filter.focus();
+  await page.keyboard.press('Tab');
+  await expect(refresh).toBeFocused();
+});
+
 test('remote devices cannot open folder moves', async ({ page }) => {
   let moves = 0;
   await start(page, url => {
     if (url.pathname === '/api/status') return reply({ name: 'Test PC', online: true, torrentEngineReady: true, torrentEngineError: null, torrentMoveEnabled: false, canManageFolders: false });
     if (url.pathname === '/api/downloads') return reply({
-      items: [{ torrent_id: 'ab'.repeat(20), name: 'Test download', progress: 100, state: 'Seeding', is_finished: true }], total: 1,
+      items: [{ torrent_id: 'ab'.repeat(20), name: 'Test download', progress: 100, state: 'Seeding', is_finished: true, download_location: 'C:\\Media' }], total: 1,
     });
     if (url.pathname === '/api/downloads/move') { moves += 1; return reply({ message: 'Unexpected move' }); }
   });
@@ -253,6 +236,7 @@ test('remote devices cannot open folder moves', async ({ page }) => {
   await expect(page.getByRole('heading', { name: 'Test download', exact: true })).toBeVisible();
   await page.getByRole('button', { name: /More actions for/ }).click();
   await expect(page.getByRole('button', { name: 'Open download folder' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Open', exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Move download', exact: true })).toHaveCount(0);
   await expect(page.getByRole('dialog', { name: 'Move torrent download' })).toHaveCount(0);
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
@@ -432,10 +416,10 @@ test('pause and resume refresh the queue and explain a reached ratio', async ({ 
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
   await expect(page.getByText('1.25', { exact: true })).toBeVisible();
   await expect(page.getByText('Resume to continue sharing beyond the target ratio.', { exact: false })).toBeVisible();
-  await page.getByRole('button', { name: 'Resume', exact: true }).click();
+  await page.getByRole('button', { name: 'Resume Sharing movie', exact: true }).click();
   await expect(page.getByText('Download resumed.', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: 'Pause', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Pause Sharing movie', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Resume Sharing movie', exact: true })).toBeVisible();
   expect(actions).toEqual(['/api/downloads/resume', '/api/downloads/pause']);
 });
 
@@ -452,8 +436,8 @@ test('retry invokes resume for a recoverable torrent error', async ({ page }) =>
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
   await expect(page.getByRole('alert')).toHaveText('Download failed.');
-  await page.getByRole('button', { name: 'Retry', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Pause', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Retry Retry movie', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Pause Retry movie', exact: true })).toBeVisible();
   expect(actions).toEqual([{ torrentId: 'ab'.repeat(20) }]);
 });
 
@@ -463,7 +447,7 @@ test('an unrecoverable storage error offers no pause or retry action', async ({ 
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
   await expect(page.getByRole('alert')).toHaveText('Resolve storage first.');
-  await expect(page.getByRole('button', { name: /^(Pause|Resume|Retry)$/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^(Pause|Resume|Retry)\b/ })).toHaveCount(0);
 });
 
 test('move recovery waits for magnet metadata before choosing the folder again', async ({ page }) => {
@@ -486,7 +470,7 @@ test('move recovery waits for magnet metadata before choosing the folder again',
   fetching = false;
   await page.getByRole('button', { name: 'Refresh', exact: true }).click();
   await page.getByRole('button', { name: 'Use this folder' }).nth(1).click();
-  await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Resume Recover movie', exact: true })).toBeVisible();
   expect(choices).toEqual(['destination', 'destination']);
 });
 
@@ -539,9 +523,9 @@ test('a failed pause leaves controls available and shows the torrent error', asy
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Downloads', exact: true }).click();
   await expect(page.getByText('Disk is full.', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  await page.getByRole('button', { name: 'Pause Problem download', exact: true }).click();
   await expect(page.getByText('Could not pause this download.', { exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Pause', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Pause Problem download', exact: true })).toBeEnabled();
 });
 
 
@@ -606,7 +590,7 @@ test('phone settings show read-only folders and save only download preferences',
   await page.locator('.mobile-nav').getByRole('button', { name: 'Downloads', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Test download', exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Move download', exact: true })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Resume Test download', exact: true })).toBeEnabled();
 });
 
 test('local library choices fill destinations and save only when requested', async ({ page }) => {
@@ -725,7 +709,7 @@ test('download cards put resolution beside the title and fall back cleanly when 
   await expect(tvCard.locator('.torrent-quality')).toContainText('1080p');
 });
 
-test('compact download actions fit long releases and open the current folder', async ({ page }) => {
+test('compact download actions fit long releases without folder browsing', async ({ page }) => {
   const location = 'D:\\Media\\' + 'folder'.repeat(18);
   await start(page, url => {
     if (url.pathname === '/api/downloads') return reply({ items: [{
@@ -748,9 +732,13 @@ test('compact download actions fit long releases and open the current folder', a
   }
   await page.keyboard.press('Escape');
   await expect(more).toBeFocused();
-  const open = card.getByRole('button', { name: 'Open', exact: true });
-  await open.click();
-  await expect(page.getByLabel('PC folder path')).toHaveValue(location);
-  await page.keyboard.press('Escape');
-  await expect(open).toBeFocused();
+  const titleFont = await card.locator('.torrent-title h2').evaluate(el => getComputedStyle(el).fontFamily);
+  const badgeFont = await card.locator('.torrent-quality').evaluate(el => getComputedStyle(el).fontFamily);
+  expect(titleFont).toContain('DM Sans');
+  expect(badgeFont).toContain('DM Sans');
+  await expect(page.getByRole('button', { name: 'Open download folder' })).toHaveCount(0);
+  await expect(card.getByRole('button', { name: 'Open', exact: true })).toHaveCount(0);
+  await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Folders', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Browse PC' })).toHaveCount(0);
 });

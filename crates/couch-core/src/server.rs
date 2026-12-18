@@ -1842,17 +1842,6 @@ async fn handle_api_get(
                 .map_err(|e| ApiFailure::Internal(e.to_string()))?;
             Ok(serde_json::to_value(libs).unwrap())
         }
-        "/api/folders" => {
-            if !can_manage {
-                return Err(ApiFailure::Forbidden(
-                    "Change folder locations in Settings on the computer running Couch Cue."
-                        .to_string(),
-                ));
-            }
-            let p = first_arg(args, "path").unwrap_or("");
-            let res = browse_folders(p).map_err(ApiFailure::BadRequest)?;
-            Ok(res)
-        }
         "/api/releases" | "/api/details" => {
             let allowed = ["source", "kind", "id", "seasonId", "receiptId", "refresh"];
             if args.keys().any(|k| !allowed.contains(&k.as_str()))
@@ -2597,55 +2586,6 @@ pub fn matches_filters(item: &Value, filters: &CatalogFilters) -> bool {
         }
     }
     true
-}
-
-pub fn browse_folders(value: &str) -> Result<Value, String> {
-    if value.is_empty() {
-        let mut items = Vec::new();
-        #[cfg(windows)]
-        {
-            for drive in b'A'..=b'Z' {
-                let p = format!("{}:\\", drive as char);
-                if Path::new(&p).is_dir() {
-                    items.push(json!({ "name": p, "path": p }));
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            items.push(json!({ "name": "/", "path": "/" }));
-        }
-        return Ok(json!({ "path": "", "parent": Value::Null, "items": items }));
-    }
-
-    let resolved = checked_folder(value)?;
-    let path = Path::new(&resolved);
-    let entries = std::fs::read_dir(path)
-        .map_err(|_| "This folder cannot be browsed. Check PC permissions.".to_string())?;
-    let mut children: Vec<(String, String)> = Vec::new();
-    for entry in entries.flatten() {
-        if let Ok(meta) = std::fs::metadata(entry.path()) {
-            if meta.is_dir() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let full = entry.path().to_string_lossy().into_owned();
-                children.push((name, full));
-            }
-        }
-    }
-    children.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
-    let parent = match path.parent() {
-        Some(p) if p != path => p.to_string_lossy().into_owned(),
-        _ => String::new(),
-    };
-    let items: Vec<Value> = children
-        .into_iter()
-        .map(|(name, p)| json!({ "name": name, "path": p }))
-        .collect();
-    Ok(json!({
-        "path": resolved,
-        "parent": parent,
-        "items": items,
-    }))
 }
 
 fn tv_item(s: &Value) -> Value {

@@ -3,15 +3,15 @@
 //! and responsive layout.
 
 use rune::{
-    Align, ChromeInsets, Color, Cursor, Cx, El, Icon, ImageFilter, ScrollSpec, Side, SurfaceFit,
-    TextEdit, Tx, col, el, icon, row, secret_input, text, text_input,
+    col, el, icon, row, secret_input, text, text_input, Align, ChromeInsets, Color, Cursor, Cx, El,
+    Icon, ImageFilter, ScrollSpec, Side, SurfaceFit, TextEdit, Tx,
 };
 
 use crate::api::{self, SecretAction, TorrentItem};
 use crate::state::{
     AppState, ConfirmDownloadAction, DropdownId, FolderField, SettingsTab, ViewTab,
 };
-use crate::theme::{self as t, Colors, palette};
+use crate::theme::{self as t, palette, Colors};
 
 pub const TITLEBAR_HEIGHT: f32 = 52.0;
 pub const TITLEBAR_HEIGHT_COMPACT: f32 = 44.0;
@@ -60,7 +60,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         ViewTab::Downloads => downloads_panel(s, pad_x, narrow, pal, &mut overlays),
         ViewTab::Settings => settings_panel(s, pad_x, narrow, pal, &mut overlays),
     };
-    let settings_btn = settings_gear_button(s, compact, narrow, dark, pal);
 
     let mut root = col()
         .key("tray-app")
@@ -69,8 +68,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .fill(root_bg)
         .child(header)
         .child(nav)
-        .child(main)
-        .child(settings_btn);
+        .child(main);
 
     for overlay in overlays {
         root = root.child(overlay);
@@ -134,7 +132,13 @@ fn header_bar(
                 .items_start()
                 .child(text("Couch ").font(brand_bold).color(pal.green))
                 .child(text("Cue").font(brand_regular).color(pal.green))
-                .child(text("®").font(t::BRAND_SUP).color(pal.green).pl(2.0).pt(2.0)),
+                .child(
+                    text("®")
+                        .font(t::BRAND_SUP)
+                        .color(pal.green)
+                        .pl(2.0)
+                        .pt(2.0),
+                ),
         );
 
     let dot_color = if s.ready && !s.shutting_down && s.error.is_empty() {
@@ -186,7 +190,11 @@ fn nav_bar(s: &AppState, pad_x: f32, compact: bool, narrow: bool, pal: &'static 
         let active = s.view == id;
         let mut inner = row().items_center().gap(6.0).child(
             text(label)
-                .font(if active { t::NAV_TAB_ACTIVE } else { t::NAV_TAB })
+                .font(if active {
+                    t::NAV_TAB_ACTIVE
+                } else {
+                    t::NAV_TAB
+                })
                 .color(if active { pal.green } else { pal.muted })
                 .a11y_hidden(),
         );
@@ -196,17 +204,17 @@ fn nav_bar(s: &AppState, pad_x: f32, compact: bool, narrow: bool, pal: &'static 
                     .px(6.0)
                     .py(1.0)
                     .radius(9.0)
-                    .fill(if active { pal.primary_fill } else { pal.badge_bg })
+                    .fill(if active {
+                        pal.primary_fill
+                    } else {
+                        pal.badge_bg
+                    })
                     .a11y_hidden()
-                    .child(
-                        text(count.to_string())
-                            .font(t::BADGE)
-                            .color(if active {
-                                pal.on_primary
-                            } else {
-                                pal.badge_text
-                            }),
-                    ),
+                    .child(text(count.to_string()).font(t::BADGE).color(if active {
+                        pal.on_primary
+                    } else {
+                        pal.badge_text
+                    })),
             );
         }
 
@@ -219,7 +227,11 @@ fn nav_bar(s: &AppState, pad_x: f32, compact: bool, narrow: bool, pal: &'static 
             .py(if compact { 9.0 } else { 13.0 })
             .border_sides(
                 [0.0, 0.0, 2.0, 0.0],
-                if active { pal.green } else { Color::TRANSPARENT },
+                if active {
+                    pal.green
+                } else {
+                    Color::TRANSPARENT
+                },
             )
             .focus_ring(2.0, 2.0, pal.focus_ring)
             .on_press(move |s: &mut AppState| s.switch_view(id))
@@ -228,21 +240,27 @@ fn nav_bar(s: &AppState, pad_x: f32, compact: bool, narrow: bool, pal: &'static 
 
     let downloads_count = s.downloads.items.len();
 
-    row()
-        .key("nav")
+    let tabs = row()
         .role("tablist")
         .label("Desktop navigation")
-        .w_full()
-        .px(pad_x)
         .gap(if narrow { 18.0 } else { 28.0 })
-        .border_sides([0.0, 0.0, 1.0, 0.0], pal.border)
         .child(tab(ViewTab::Connect, "nav-connect", "Connect phone", None))
         .child(tab(
             ViewTab::Downloads,
             "nav-downloads",
             "Downloads",
             Some(downloads_count),
-        ))
+        ));
+
+    row()
+        .key("nav")
+        .w_full()
+        .px(pad_x)
+        .items_center()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], pal.border)
+        .child(tabs)
+        .child(settings_gear_button(s, pal))
 }
 
 fn connect_panel(
@@ -282,7 +300,11 @@ fn connect_panel(
         col()
             .key("connect-heading")
             .items_center()
-            .child(text("Scan to open Couch Cue").font(h1_font).color(pal.green))
+            .child(
+                text("Scan to open Couch Cue")
+                    .font(h1_font)
+                    .color(pal.green),
+            )
             .padding(10.0),
     );
 
@@ -435,7 +457,11 @@ fn connect_panel(
                 .justify_center()
                 .flex_wrap()
                 .child(text("Enter this code in ").font(t::BODY).color(pal.muted))
-                .child(text("Connect computer").font(t::BODY_STRONG).color(pal.green))
+                .child(
+                    text("Connect computer")
+                        .font(t::BODY_STRONG)
+                        .color(pal.green),
+                )
                 .child(text(" on your phone.").font(t::BODY).color(pal.muted)),
         );
     content = content.child(wifi_note);
@@ -510,7 +536,7 @@ fn downloads_panel(
             let folder_clone = dl_folder.clone();
             header_actions = header_actions.child(compact_button(
                 "downloads-open-folder",
-                "Open folder",
+                if narrow { "📂" } else { "Open folder" },
                 "Open download folder",
                 false,
                 false,
@@ -520,30 +546,19 @@ fn downloads_panel(
         }
         header_actions = header_actions.child(compact_button(
             "downloads-refresh",
-            if d.loading { "Updating…" } else { "Refresh" },
+            if narrow {
+                "↻"
+            } else if d.loading {
+                "Updating…"
+            } else {
+                "Refresh"
+            },
             "Refresh downloads",
             d.loading,
             false,
             pal,
             |s, _| s.refresh_downloads(false),
         ));
-
-        inner = inner.child(
-            row()
-                .key("downloads-header")
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(12.0)
-                .flex_wrap()
-                .child(
-                    text("Downloads")
-                        .key("downloads-title")
-                        .font(t::SETTINGS_H2)
-                        .color(pal.green),
-                )
-                .child(header_actions),
-        );
 
         if !d.engine_ready {
             let err_text = if d.engine_error.is_empty() {
@@ -602,71 +617,37 @@ fn downloads_panel(
                 ("Queued", "Queued"),
                 ("Error", "Error"),
             ];
-            let updated_text = if !d.error.is_empty() {
-                "Updates unavailable. Displayed values may be out of date.".to_string()
-            } else if !d.updated_label.is_empty() {
-                format!("Updated {} · Auto-refreshes", d.updated_label)
-            } else {
-                "Connecting to downloads…".to_string()
-            };
-
             let filter_control = row()
                 .items_center()
                 .gap(8.0)
                 .child(text("Show").font(t::LABEL).color(pal.green))
                 .child(
-                    el().w(188.0).child(select_dropdown(
-                        s,
-                        DropdownId::DownloadFilter,
-                        "downloads-filter",
-                        "Filter downloads",
-                        &d.filter,
-                        filter_options,
-                        false,
-                        pal,
-                        |s, val| s.set_downloads_filter(val),
-                        overlays,
-                    )),
+                    el().w(if narrow { 150.0 } else { 188.0 })
+                        .child(select_dropdown(
+                            s,
+                            DropdownId::DownloadFilter,
+                            "downloads-filter",
+                            "Filter downloads",
+                            &d.filter,
+                            filter_options,
+                            false,
+                            pal,
+                            |s, val| s.set_downloads_filter(val),
+                            overlays,
+                        )),
                 );
 
-            let toolbar_controls = row()
-                .items_center()
-                .flex_wrap()
-                .gap(12.0)
-                .child(filter_control);
-
-            let toolbar = if narrow {
-                col()
-                    .key("downloads-toolbar")
-                    .w_full()
-                    .gap(8.0)
-                    .child(toolbar_controls)
-                    .child(
-                        text(updated_text)
-                            .key("downloads-updated")
-                            .role("status")
-                            .font(t::SMALL)
-                            .color(pal.muted)
-                            .wrap(),
-                    )
-            } else {
+            inner = inner.child(
                 row()
                     .key("downloads-toolbar")
                     .w_full()
                     .items_center()
                     .justify_between()
                     .flex_wrap()
-                    .gap(10.0)
-                    .child(toolbar_controls)
-                    .child(
-                        text(updated_text)
-                            .key("downloads-updated")
-                            .role("status")
-                            .font(t::SMALL)
-                            .color(pal.muted),
-                    )
-            };
-            inner = inner.child(toolbar);
+                    .gap(8.0)
+                    .child(filter_control)
+                    .child(header_actions),
+            );
 
             if !d.error.is_empty() {
                 inner = inner.child(
@@ -699,11 +680,7 @@ fn downloads_panel(
             }
 
             if !d.action_error.is_empty() {
-                inner = inner.child(error_banner(
-                    "downloads-action-error",
-                    &d.action_error,
-                    pal,
-                ));
+                inner = inner.child(error_banner("downloads-action-error", &d.action_error, pal));
             }
 
             if !d.message.is_empty() {
@@ -913,15 +890,15 @@ fn move_download_card(
         );
     }
     card = card.child(
-            text(if mv.is_finished {
-                "The downloaded files will move to this folder."
-            } else {
-                "The files will move to this folder when the download finishes."
-            })
-            .font(t::SMALL)
-            .color(pal.muted)
-            .wrap(),
-        );
+        text(if mv.is_finished {
+            "The downloaded files will move to this folder."
+        } else {
+            "The files will move to this folder when the download finishes."
+        })
+        .font(t::SMALL)
+        .color(pal.muted)
+        .wrap(),
+    );
 
     if mv.loading_options {
         return card.child(
@@ -1070,11 +1047,7 @@ fn media_sleeve_icon(kind: api::MediaKind, fg: Color) -> El {
         api::MediaKind::Tv => col()
             .items_center()
             .gap(2.0)
-            .child(
-                el().size(20.0, 13.0)
-                    .radius(2.5)
-                    .border(1.4, fg.alpha(0.9)),
-            )
+            .child(el().size(20.0, 13.0).radius(2.5).border(1.4, fg.alpha(0.9)))
             .child(el().size(10.0, 1.5).radius(1.0).fill(fg.alpha(0.8))),
         api::MediaKind::Media => text("↓").font(t::SLEEVE_ICON).color(fg.alpha(0.9)),
     }
@@ -1155,12 +1128,14 @@ fn download_button(
         .gap(8.0)
         .items_center()
         .radius(9.0)
-        .border(1.0, pal.border_card)
         .disabled(disabled)
         .opacity(if disabled { 0.5 } else { 1.0 })
         .focusable(!disabled)
         .focus_ring(2.0, 2.0, pal.focus_ring)
         .child(icon(symbol, 17.0).color(fg).a11y_hidden());
+    if !matches!(style, DownloadButton::Primary) {
+        button = button.border(1.0, pal.border_card);
+    }
     button = if label.is_empty() {
         button.w(36.0).justify_center()
     } else {
@@ -1499,7 +1474,7 @@ fn torrent_card(
                 .wrap_anywhere(),
         );
     }
-    if advanced && (parsed.has_raw_release || details) {
+    if advanced && parsed.has_raw_release {
         content = content.child(
             text(parsed.raw.clone())
                 .key(format!("torrent-raw-{tid}"))
@@ -1516,9 +1491,10 @@ fn torrent_card(
                 .color(pal.muted)
                 .wrap_anywhere(),
         );
-    } else if details && !t.download_location.is_empty() && (dest.primary.is_empty() || t.moving) {
+    } else if advanced && !t.download_location.is_empty() && (dest.primary.is_empty() || t.moving) {
         content = content.child(
             text(format!("Current folder · {}", t.download_location))
+                .key(format!("torrent-folder-{tid}"))
                 .font(t::SMALL)
                 .color(pal.muted)
                 .wrap_anywhere(),
@@ -1566,23 +1542,26 @@ fn torrent_card(
                 button.w(0.0).grow(1.0)
             }
         };
-        let detail_label = if details {
-            "Hide details"
-        } else {
-            "View details"
-        };
-        let mut first = menu_row().child(menu_button(download_button(
-            format!("torrent-details-{tid}"),
-            (&INFO_ICON, DownloadButton::Standard),
-            detail_label,
-            format!("{detail_label} for {a11y_name}"),
-            false,
-            pal,
-            |s, _| s.downloads.show_details = !s.downloads.show_details,
-        )));
+        let mut first_buttons: Vec<El> = Vec::new();
+        if !d.show_advanced {
+            let detail_label = if details {
+                "Hide details"
+            } else {
+                "View details"
+            };
+            first_buttons.push(menu_button(download_button(
+                format!("torrent-details-{tid}"),
+                (&INFO_ICON, DownloadButton::Standard),
+                detail_label,
+                format!("{detail_label} for {a11y_name}"),
+                false,
+                pal,
+                |s, _| s.downloads.show_details = !s.downloads.show_details,
+            )));
+        }
         if d.move_enabled {
             let id = tid.clone();
-            first = first.child(menu_button(download_button(
+            first_buttons.push(menu_button(download_button(
                 format!("torrent-move-{tid}"),
                 (&MOVE_ICON, DownloadButton::Standard),
                 "Move download",
@@ -1591,6 +1570,13 @@ fn torrent_card(
                 pal,
                 move |s, _| s.open_move_dialog(id.clone()),
             )));
+        }
+        if !first_buttons.is_empty() {
+            let mut first = menu_row();
+            for btn in first_buttons {
+                first = first.child(btn);
+            }
+            menu = menu.child(first);
         }
         let keep = tid.clone();
         let delete = tid.clone();
@@ -1613,7 +1599,7 @@ fn torrent_card(
                 pal,
                 move |s, _| s.request_remove_download(delete.clone(), true),
             )));
-        menu = menu.child(first).child(last);
+        menu = menu.child(last);
         card = card.child(menu);
     }
 
@@ -1699,47 +1685,72 @@ fn torrent_card(
                 name,
                 delete_files,
             } if torrent_id == &t.torrent_id => {
-                card = card.child(
-                    col()
-                        .key("confirm-delete-banner")
-                        .role("alert")
-                        .w_full()
-                        .padding(12.0)
-                        .gap(8.0)
-                        .radius(8.0)
-                        .fill(pal.error_bg)
-                        .border(1.0, pal.error_border)
-                        .child(
-                            text(if *delete_files {
-                                format!("Permanently delete the downloaded files for {name} and remove it from Downloads? This cannot be undone.")
+                let (bg, border, fg, proceed_label, proceed_a11y, prompt) = if *delete_files {
+                    (
+                        pal.error_bg,
+                        pal.error_border,
+                        pal.error_text,
+                        "Delete files",
+                        format!("Confirm delete files for {name}"),
+                        format!("Permanently delete the downloaded files for {name} and remove it from Downloads? This cannot be undone."),
+                    )
+                } else {
+                    (
+                        pal.surface,
+                        pal.border_input,
+                        pal.green,
+                        "Remove from Downloads",
+                        format!("Remove {name} and keep files"),
+                        format!("Remove {name} from Downloads? The transfer will stop and the files will stay on disk."),
+                    )
+                };
+                let mut banner = col()
+                    .key("confirm-delete-banner")
+                    .role("alert")
+                    .w_full()
+                    .padding(12.0)
+                    .gap(8.0)
+                    .radius(8.0)
+                    .fill(bg)
+                    .border(1.0, border)
+                    .child(text(prompt).font(t::SMALL).color(fg).wrap_anywhere());
+                if !t.download_location.is_empty() {
+                    banner = banner.child(
+                        text(t.download_location.clone())
+                            .key("confirm-delete-folder")
+                            .font(t::SMALL)
+                            .color(if *delete_files {
+                                pal.error_text
                             } else {
-                                format!("Remove {name} from Downloads? The transfer will stop and the files will stay on disk.")
+                                pal.muted
                             })
-                            .font(t::SMALL).color(pal.error_text).wrap_anywhere(),
-                        )
-                        .child(
-                            row()
-                                .gap(8.0)
-                                .child(compact_button(
-                                    "confirm-delete-proceed",
-                                    if *delete_files { "Delete files" } else { "Remove" },
-                                    if *delete_files { format!("Confirm delete files for {name}") } else { format!("Remove {name} and keep files") },
-                                    any_busy,
-                                    true,
-                                    pal,
-                                    |s, _| s.confirm_pending_action(),
-                                ))
-                                .child(compact_button(
-                                    "confirm-delete-cancel",
-                                    "Cancel",
-                                    format!("Cancel removal of {name}"),
-                                    any_busy,
-                                    false,
-                                    pal,
-                                    |s, _| s.cancel_confirm_action(),
-                                )),
-                        ),
+                            .wrap_anywhere(),
+                    );
+                }
+                banner = banner.child(
+                    row()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .child(compact_button(
+                            "confirm-delete-proceed",
+                            proceed_label,
+                            proceed_a11y,
+                            any_busy,
+                            *delete_files,
+                            pal,
+                            |s, _| s.confirm_pending_action(),
+                        ))
+                        .child(compact_button(
+                            "confirm-delete-cancel",
+                            "Cancel",
+                            format!("Cancel removal of {name}"),
+                            any_busy,
+                            false,
+                            pal,
+                            |s, _| s.cancel_confirm_action(),
+                        )),
                 );
+                card = card.child(banner);
             }
             ConfirmDownloadAction::RecoverStorage {
                 torrent_id,
@@ -1803,10 +1814,7 @@ fn settings_panel(
     pal: &'static Colors,
     overlays: &mut Vec<El>,
 ) -> El {
-    let mut inner = col()
-        .key("options-page")
-        .w_full()
-        .gap(16.0);
+    let mut inner = col().key("options-page").w_full().gap(16.0);
 
     if !s.error.is_empty() {
         inner = inner.child(error_banner("tray-error", &s.error, pal));
@@ -1827,7 +1835,12 @@ fn settings_panel(
         );
     } else {
         inner = inner
-            .child(text("Settings").key("settings-title").font(t::SETTINGS_H2).color(pal.green))
+            .child(
+                text("Settings")
+                    .key("settings-title")
+                    .font(t::SETTINGS_H2)
+                    .color(pal.green),
+            )
             .child(settings_tabs_bar(s, narrow, pal));
 
         inner = match s.settings_tab {
@@ -1837,8 +1850,10 @@ fn settings_panel(
             SettingsTab::Credits => inner.child(credits_tab(pal)),
         };
 
-        if matches!(s.settings_tab, SettingsTab::Folders | SettingsTab::Downloads)
-            && s.options.loaded
+        if matches!(
+            s.settings_tab,
+            SettingsTab::Folders | SettingsTab::Downloads
+        ) && s.options.loaded
         {
             inner = inner.child(options_save_bar(s, pal));
         }
@@ -1938,9 +1953,14 @@ fn connections_tab(s: &AppState, pal: &'static Colors, overlays: &mut Vec<El>) -
                 .wrap(),
         );
         if c.snapshot.is_none() {
-            err_row = err_row.child(text_link_button("connections-retry", "Retry", pal, |s, _| {
-                s.load_connections();
-            }));
+            err_row = err_row.child(text_link_button(
+                "connections-retry",
+                "Retry",
+                pal,
+                |s, _| {
+                    s.load_connections();
+                },
+            ));
         }
         panel = panel.child(err_row);
     }
@@ -2088,7 +2108,11 @@ fn connections_tab(s: &AppState, pal: &'static Colors, overlays: &mut Vec<El>) -
             .key("field-indexers")
             .w_full()
             .gap(6.0)
-            .child(text("Indexer IDs (optional)").font(t::LABEL).color(pal.green))
+            .child(
+                text("Indexer IDs (optional)")
+                    .font(t::LABEL)
+                    .color(pal.green),
+            )
             .child(styled_text_input(
                 "integration-indexers",
                 "Indexer IDs (optional)",
@@ -2287,8 +2311,12 @@ fn folders_tab(s: &AppState, pal: &'static Colors) -> El {
             |s: &mut AppState| &mut s.options.tv_folder,
         ));
 
-    let mut lib_section = col().key("media-libraries").w_full().gap(10.0).pt(4.0).child(
-        row().child(secondary_button(
+    let mut lib_section = col()
+        .key("media-libraries")
+        .w_full()
+        .gap(10.0)
+        .pt(4.0)
+        .child(row().child(secondary_button(
             "find-libraries",
             if o.finding {
                 "Finding libraries…"
@@ -2298,8 +2326,7 @@ fn folders_tab(s: &AppState, pal: &'static Colors) -> El {
             locked,
             pal,
             |s, _| s.find_libraries(),
-        )),
-    );
+        )));
 
     if let Some(libs) = &o.libraries {
         let summary = if !libs.items.is_empty() {
@@ -2376,12 +2403,7 @@ fn folders_tab(s: &AppState, pal: &'static Colors) -> El {
     panel.child(lib_section)
 }
 
-fn downloads_tab(
-    s: &AppState,
-    narrow: bool,
-    pal: &'static Colors,
-    overlays: &mut Vec<El>,
-) -> El {
+fn downloads_tab(s: &AppState, narrow: bool, pal: &'static Colors, overlays: &mut Vec<El>) -> El {
     let o = &s.options;
     let locked = o.locked();
     let d = &s.downloads;
@@ -2427,11 +2449,19 @@ fn downloads_tab(
         .child(
             text("Show detailed torrent info")
                 .font(t::SMALL)
-                .color(if d.show_advanced { pal.green } else { pal.muted })
+                .color(if d.show_advanced {
+                    pal.green
+                } else {
+                    pal.muted
+                })
                 .a11y_hidden(),
         );
 
-    let mut panel = col().key("settings-panel-downloads").w_full().gap(14.0).child(advanced_toggle);
+    let mut panel = col()
+        .key("settings-panel-downloads")
+        .w_full()
+        .gap(14.0)
+        .child(advanced_toggle);
 
     if !o.error.is_empty() {
         let mut err_row = row().items_center().gap(8.0).flex_wrap().child(
@@ -2460,7 +2490,11 @@ fn downloads_tab(
     }
 
     panel = panel
-        .child(text("Download limits").font(t::SETTINGS_H3).color(pal.green))
+        .child(
+            text("Download limits")
+                .font(t::SETTINGS_H3)
+                .color(pal.green),
+        )
         .child(
             text("Control transfer speeds and how many downloads run at once.")
                 .font(t::BODY)
@@ -2530,7 +2564,12 @@ fn downloads_tab(
     ));
 
     panel = panel
-        .child(text("Sharing").font(t::SETTINGS_H3).color(pal.green).pt(6.0))
+        .child(
+            text("Sharing")
+                .font(t::SETTINGS_H3)
+                .color(pal.green)
+                .pt(6.0),
+        )
         .child(
             text("Choose how long to share files after downloading.")
                 .font(t::BODY)
@@ -2596,7 +2635,11 @@ fn options_save_bar(s: &AppState, pal: &'static Colors) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], pal.border_card)
         .child(row().child(primary_button(
             "save-settings",
-            if o.saving { "Saving…" } else { "Save settings" },
+            if o.saving {
+                "Saving…"
+            } else {
+                "Save settings"
+            },
             o.locked(),
             pal,
             |s, _| s.save_options(),
@@ -2667,49 +2710,23 @@ fn credits_tab(pal: &'static Colors) -> El {
         )
 }
 
-fn settings_gear_button(
-    s: &AppState,
-    compact: bool,
-    narrow: bool,
-    dark: bool,
-    pal: &'static Colors,
-) -> El {
+fn settings_gear_button(s: &AppState, pal: &'static Colors) -> El {
     let active = s.view == ViewTab::Settings;
-    let inset_x = if narrow { 14.0 } else { 18.0 };
-    let inset_y = if compact { 12.0 } else { 16.0 };
 
     el().key("nav-settings")
         .role("button")
         .label("Settings")
         .checked(active)
         .help(if active { "Close settings" } else { "Settings" })
-        .pin(None, None, Some(inset_x), Some(inset_y))
         .size(36.0, 36.0)
-        .radius(18.0)
         .center()
-        .fill(if active { pal.primary_fill } else { pal.card })
-        .border(1.5, pal.green.alpha(if dark { 0.45 } else { 0.6 }))
-        .hover(if active {
-            pal.primary_hover
-        } else {
-            pal.surface_hover
-        })
-        .shadow(
-            3.0,
-            12.0,
-            if dark {
-                Color::BLACK.alpha(0.35)
-            } else {
-                pal.green.alpha(0.10)
-            },
-        )
         .focusable(true)
         .cursor(Cursor::Pointer)
         .focus_ring(2.0, 2.0, pal.focus_ring)
         .on_press(|s: &mut AppState| s.toggle_settings())
         .child(
             icon(&SETTINGS_GEAR_ICON, 18.0)
-                .color(if active { pal.on_primary } else { pal.green })
+                .color(if active { pal.green } else { pal.muted })
                 .a11y_hidden(),
         )
 }
@@ -2970,9 +2987,11 @@ fn select_dropdown(
         );
 
     if !disabled {
-        trigger = trigger.hover(pal.surface).on_press(move |s: &mut AppState| {
-            s.toggle_dropdown(id);
-        });
+        trigger = trigger
+            .hover(pal.surface)
+            .on_press(move |s: &mut AppState| {
+                s.toggle_dropdown(id);
+            });
     }
 
     if is_open {

@@ -597,7 +597,7 @@ pub fn format_pause_reason(reason: &str) -> Option<String> {
     let base = match trimmed {
         "manual" => "Paused by you.".to_string(),
         "ratio" | "ratio_reached" => "Target share ratio reached.".to_string(),
-        "seeding_stopped" => "Sharing stopped by your preference.".to_string(),
+        "seeding_stopped" => return None,
         other => other.replace('_', " "),
     };
     if trimmed.to_ascii_lowercase().contains("ratio") {
@@ -1079,18 +1079,6 @@ pub fn transfer_destination(t: &TorrentItem) -> TransferDestination {
             staging: String::new(),
         };
     }
-    if t.is_finished && !t.download_location.is_empty() {
-        return TransferDestination {
-            primary: format!("Saved in {}", t.download_location),
-            staging: String::new(),
-        };
-    }
-    if !t.download_location.is_empty() {
-        return TransferDestination {
-            primary: format!("Transfers to {}", t.download_location),
-            staging: String::new(),
-        };
-    }
     TransferDestination {
         primary: String::new(),
         staging: String::new(),
@@ -1161,12 +1149,11 @@ mod tests {
         );
         assert_eq!(
             format_pause_reason("ratio").as_deref(),
-            Some("Target share ratio reached. · Resume to continue sharing beyond the target ratio.")
+            Some(
+                "Target share ratio reached. · Resume to continue sharing beyond the target ratio."
+            )
         );
-        assert_eq!(
-            format_pause_reason("seeding_stopped").as_deref(),
-            Some("Sharing stopped by your preference.")
-        );
+        assert_eq!(format_pause_reason("seeding_stopped"), None);
     }
 
     #[test]
@@ -1363,7 +1350,7 @@ mod tests {
             ..Default::default()
         };
         let dest_done = transfer_destination(&finished);
-        assert_eq!(dest_done.primary, r"Saved in D:\Media\Movies");
+        assert!(dest_done.primary.is_empty());
         assert!(dest_done.staging.is_empty());
     }
 }

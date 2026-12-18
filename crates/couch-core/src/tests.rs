@@ -830,24 +830,17 @@ async fn server_auth_rate_limit_origin_static_and_options_api() {
         .unwrap();
     assert_eq!(saved_opts["maxDownloads"], 5);
 
-    // Browse folders lists subdirectories.
+    // Folder browsing endpoint is removed and returns 404.
     let folder_query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("path", tmp.path().to_string_lossy().as_ref())
         .finish();
-    let listed: Value = client
+    let folder_resp = client
         .get(format!("{base}/api/folders?{folder_query}"))
         .header("X-Pairing-Code", "Test99")
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert!(listed["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|i| i["name"] == "movies"));
+    assert_eq!(folder_resp.status().as_u16(), 404);
 
     // Oversized POST body returns 413.
     let huge = "x".repeat(5000);
