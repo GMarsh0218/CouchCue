@@ -641,3 +641,18 @@ main > .search { margin-top: 28px; }
 .catalog-filter-fields select { min-width: 140px; padding: 9px; border: 1px solid var(--border-input); border-radius: 5px; background: var(--card); color: var(--green); }
 .catalog-filter-note { font-size: 12px; line-height: 1.6; color: var(--muted); margin: 12px 0 0; }
 .catalog-sort-note { color: var(--muted); }
+
+.library-badge {
+  display: inline-block;
+  max-width: 100%;
+  margin-top: 6px;
+  padding: 3px 7px;
+  border: 1px solid var(--border-card);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--green);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}

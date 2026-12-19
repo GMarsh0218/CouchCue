@@ -10,6 +10,7 @@ pub mod paths;
 pub mod errors;
 pub mod integration_settings;
 pub mod magnets;
+pub mod library_index;
 pub mod media_libraries;
 pub mod prowlarr;
 pub mod qr_encode;

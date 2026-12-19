@@ -790,6 +790,7 @@ async fn server_auth_rate_limit_origin_static_and_options_api() {
         phone_host: Some("192.0.2.10".into()),
         start_torrent_engine: false,
         isolated_torrent_engine: true,
+        discover_media_libraries: false,
     };
     let srv = RunningServer::start(opts).await.unwrap();
     let base = srv.desktop_origin.clone();
@@ -843,6 +844,71 @@ async fn server_auth_rate_limit_origin_static_and_options_api() {
         .await
         .unwrap();
     assert_eq!(saved_opts["maxDownloads"], 5);
+
+    std::fs::write(movies.join("Forest (2024).mkv"), b"video").unwrap();
+    let library = || {
+        client
+            .get(format!("{base}/api/library?refresh=1"))
+            .header("X-Pairing-Code", "Test99")
+    };
+    let status: Value = client
+        .get(format!("{base}/api/status"))
+        .header("X-Pairing-Code", "Test99")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["libraryIndexAvailable"], true);
+    let cold: Value = library().send().await.unwrap().json().await.unwrap();
+    assert_eq!(cold["scanning"], true);
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let data: Value = library().send().await.unwrap().json().await.unwrap();
+            if data["ready"] == true {
+                break data;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ready["movieCount"], 1);
+    assert_eq!(ready["warnings"], json!([]));
+    let lookup = |items: Value| {
+        client
+            .post(format!("{base}/api/library/match"))
+            .header("X-Pairing-Code", "Test99")
+            .json(&json!({"items":items}))
+    };
+    let film = json!({"key":"found","kind":"movie","title":"Forest","year":2024});
+    let matches: Value =
+        lookup(json!([film, {"key":"other","kind":"movie","title":"Forest","year":1990}]))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(matches["matches"]["found"]["inLibrary"], true);
+    assert!(matches["matches"].get("other").is_none());
+    assert_eq!(
+        lookup(json!([{"invalid":true}]))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        lookup(json!(vec![film; 101]))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
 
     // Folder browsing endpoint is removed and returns 404.
     let folder_query = url::form_urlencoded::Serializer::new(String::new())
@@ -1727,6 +1793,7 @@ async fn loopback_bind_without_override_does_not_advertise_lan_phone_link() {
         phone_host: None,
         start_torrent_engine: false,
         isolated_torrent_engine: true,
+        discover_media_libraries: false,
     };
     let server = RunningServer::start(opts).await.unwrap();
     assert_eq!(server.phone_link, None);
@@ -1929,6 +1996,7 @@ async fn download_poster_endpoint_proxies_stored_poster_and_validates_id() {
         phone_host: None,
         start_torrent_engine: true,
         isolated_torrent_engine: true,
+        discover_media_libraries: false,
     };
     let server = RunningServer::start(opts).await.unwrap();
     let torrent_bytes =

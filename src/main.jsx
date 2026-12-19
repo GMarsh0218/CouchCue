@@ -113,7 +113,59 @@ const Poster = React.memo(function Poster({ item, variant = 'detail', priority =
     : <div className="poster-fallback"><Icon name={item.kind === 'tv' ? 'tv' : 'film'} size={40}/><span>{item.title}</span></div>;
 });
 
-const MediaCard = React.memo(function MediaCard({ item, index, isInbox, onOpen, onRemove, removingReceipt }) {
+function libraryItem(item) {
+  const { kind, title, imdbId, tvdbId } = item;
+  const tmdbId = item.tmdbId || (item.source === 'tmdb' ? item.id : undefined);
+  return {
+    key: keyOf(item), kind, title, year: Number(item.year) || undefined,
+    imdbId: /^tt\d+$/.test(imdbId) ? imdbId : undefined,
+    tmdbId: Number(tmdbId) || undefined,
+    tvdbId: kind === 'tv' ? Number(tvdbId) || undefined : undefined,
+    seasonNumber: item.season?.number,
+  };
+}
+
+function useLibraryMatches(api, list, code) {
+  const [result, setResult] = useState(null);
+  useEffect(() => {
+    if (!code || !list?.length) {
+      setResult(null);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer;
+    async function check(retry) {
+      const matches = {};
+      let scanning = false;
+      for (let start = 0; start < list.length; start += 100) {
+        const items = list.slice(start, start + 100).map(libraryItem);
+        const data = await api('/library/match', { method: 'POST', signal, body: JSON.stringify({ items }) });
+        if (signal.aborted) return;
+        Object.assign(matches, data.matches);
+        scanning ||= data.scanning;
+      }
+      setResult({ list, code, matches });
+      if (scanning && retry) timer = setTimeout(() => check(false).catch(() => {}), 1500);
+    }
+    // Missing library data should never prevent browsing or opening a title.
+    check(true).catch(() => {});
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [api, list, code]);
+  return result?.list === list && result?.code === code ? result.matches : {};
+}
+
+function LibraryBadge({ match, detail = false }) {
+  if (!match?.inLibrary) return null;
+  const seasons = detail && match.kind === 'tv' ? match.seasons : null;
+  return <span className="library-badge">In library{seasons?.length > 0 &&
+    ' · ' + (seasons.length === 1 ? (seasons[0] === 0 ? 'Specials' : 'Season ' + seasons[0]) : 'Seasons ' + seasons.join(', '))}</span>;
+}
+
+const MediaCard = React.memo(function MediaCard({ item, match, index, isInbox, onOpen, onRemove, removingReceipt }) {
   const removing = Boolean(removingReceipt);
   const isRemovingThis = removingReceipt === item.receiptId;
   return <div className="card-container">
@@ -127,6 +179,7 @@ const MediaCard = React.memo(function MediaCard({ item, index, isInbox, onOpen, 
       <div className="card-meta">
         <h3>{item.title}</h3>
         <p>{item.year || 'Year unknown'}<span>·</span>{item.genres?.[0] || (item.kind === 'tv' ? 'TV series' : 'Movie')}</p>
+        <LibraryBadge match={match}/>
         {item.season && <small className="inbox-season">{seasonLabel(item.season)}</small>}
         {isInbox && <><small>Saved {new Date(item.receivedAt).toLocaleString()}</small>{item.handlerWarning && <small className="error-text handler-warning">{item.handlerWarning}</small>}</>}
       </div>
@@ -138,7 +191,7 @@ const MediaCard = React.memo(function MediaCard({ item, index, isInbox, onOpen, 
 const INITIAL_CARDS = 36;
 const CARD_BATCH = 60;
 
-const CatalogGrid = React.memo(function CatalogGrid({ list, loading, page, isInbox, onOpen, onRemove, removingReceipt }) {
+const CatalogGrid = React.memo(function CatalogGrid({ list, matches, loading, page, isInbox, onOpen, onRemove, removingReceipt }) {
   const [rendered, setRendered] = useState(() => Math.min(list.length, INITIAL_CARDS));
   useEffect(() => {
     if (list.length <= INITIAL_CARDS) {
@@ -157,7 +210,7 @@ const CatalogGrid = React.memo(function CatalogGrid({ list, loading, page, isInb
   const effective = list.length <= INITIAL_CARDS ? list.length : Math.max(rendered, INITIAL_CARDS);
   const shown = effective < list.length ? list.slice(0, effective) : list;
   return <div className="grid" aria-busy={loading}>
-    {shown.map((item, index) => <MediaCard key={item.receiptId || keyOf(item)} item={item} index={index} isInbox={isInbox} onOpen={onOpen} onRemove={onRemove} removingReceipt={removingReceipt}/>)}
+    {shown.map((item, index) => <MediaCard key={item.receiptId || keyOf(item)} item={item} match={matches[keyOf(item)]} index={index} isInbox={isInbox} onOpen={onOpen} onRemove={onRemove} removingReceipt={removingReceipt}/>)}
     {loading && page === 1 && Array.from({ length: 6 }, (_, i) => <div className="skeleton" key={`sk-${i}`}><div/><span/><span/></div>)}
   </div>;
 });
@@ -585,6 +638,7 @@ function App() {
   const [sent, setSent] = useState(false);
   const [sendError, setSendError] = useState('');
   const [sendWarning, setSendWarning] = useState('');
+  const [libraryAvailable, setLibraryAvailable] = useState(false);
   const [canManageFolders, setCanManageFolders] = useState(false);
   const [engineReady, setEngineReady] = useState(false);
   const [engineError, setEngineError] = useState('');
@@ -620,7 +674,7 @@ function App() {
     sessionStorage.removeItem('couch-code');
     localStorage.removeItem('couch-device-token');
     clearCaches();
-    setAuth(currentAuth.current); setComputer(''); setDeviceStatus(null); setReconnecting(false);
+    setAuth(currentAuth.current); setComputer(''); setDeviceStatus(null); setLibraryAvailable(false); setReconnecting(false);
     setItems([]); setInbox([]); setRemember(false); setPairError(message); setPairOpen(Boolean(message));
   }, [clearCaches]);
 
@@ -649,7 +703,8 @@ function App() {
       try {
         const data = await api('/status', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) });
         if (active && currentAuth.current === auth) {
-          setDeviceStatus(data); setReconnecting(false); setComputer(data.name); setCanManageFolders(data.canManageFolders === true);
+          setDeviceStatus(data); setLibraryAvailable(data.libraryIndexAvailable === true);
+          setReconnecting(false); setComputer(data.name); setCanManageFolders(data.canManageFolders === true);
           setEngineReady(data.torrentEngineReady === true);
           setEngineError(data.torrentEngineError || 'Downloads are unavailable. Restart Couch Cue on your computer and try again.');
         }
@@ -801,6 +856,7 @@ function App() {
       currentAuth.current = credentials;
       setDeviceStatus(data); setAuth(credentials); setRemember(false);
       setCanManageFolders(data.canManageFolders === true); setEngineReady(data.torrentEngineReady === true); setEngineError(data.torrentEngineError || 'Downloads are unavailable. Restart Couch Cue on your computer and try again.');
+      setLibraryAvailable(data.libraryIndexAvailable === true);
       setComputer(data.name); setReconnecting(false); setPairOpen(false); setCodeInput('');
     } catch (err) { setPairError(err.message); }
     finally { setPairing(false); }
@@ -843,6 +899,12 @@ function App() {
   const openSettings = useCallback(() => { setSelected(null); setView('options'); setPage(1); setError(''); }, []);
   const list = view === 'inbox' ? inbox : items;
   const isInbox = view === 'inbox';
+  const libraryCode = connected && libraryAvailable ? code : '';
+  const matches = useLibraryMatches(api, isInbox || view === 'discover' ? list : null, libraryCode);
+  const detailList = useMemo(() => selected ? [selected] : null, [selected]);
+  const detailMatches = useLibraryMatches(api, detailList, libraryCode);
+  const detailMatch = selected && detailMatches[keyOf(selected)];
+  const chosenSeason = seasons.find(s => s.id === seasonId) || (seasonId && selected?.season);
 
   return <>
     <header className="header"><a href={connected ? "/" : undefined} className="brand" aria-label="Couch Cue home"><img className="brand-icon" src="/couch-cue.svg" width="37" height="37" alt=""/>Couch<span className="brand-light">Cue</span><span className="brand-dot">®</span></a><nav aria-label="Main navigation"><button disabled={!connected} className={view === 'discover' ? 'nav-active' : ''} onClick={() => changeView('discover')}>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'nav-active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox" size={17}/>Inbox</button><button disabled={!connected} className={view === 'torrents' ? 'nav-active' : ''} onClick={() => changeView('torrents')}><Icon name="download" size={17}/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'nav-active' : ''} onClick={() => changeView('options')}>Settings</button></nav><div className="header-actions"><button className={`connection ${computer && !reconnecting ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{reconnecting ? 'Reconnecting…' : computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button><button type="button" className="theme-toggle" aria-label="Dark mode" aria-pressed={isDark} title={isDark ? 'Switch to light mode' : 'Switch to dark mode'} onClick={toggleTheme}><Icon name={isDark ? 'sun' : 'moon'} size={17}/></button></div></header>
@@ -869,7 +931,7 @@ function App() {
       <>
         {warnings.length > 0 && <div className="notice" role="status">{warnings.join(' ')} {view === 'discover' && !pageComplete && 'Retry this page to load the missing titles before exploring more.'} <button disabled={loading} onClick={() => setCatalogRefresh(r => r + 1)}>Retry</button> <button onClick={openSettings}>Open settings</button></div>}
         {error && <div className="notice error" role="alert">{error} <button onClick={() => view === 'inbox' ? setInboxRefresh(r => r + 1) : setCatalogRefresh(r => r + 1)}>Try again</button></div>}
-        <CatalogGrid list={list} loading={loading} page={page} isInbox={isInbox} onOpen={openItem} onRemove={removeSaved} removingReceipt={removingReceipt}/>
+        <CatalogGrid list={list} matches={matches} loading={loading} page={page} isInbox={isInbox} onOpen={openItem} onRemove={removeSaved} removingReceipt={removingReceipt}/>
         {!loading && !error && list.length === 0 && <div className="empty"><Icon name={view === 'inbox' ? 'inbox' : 'search'} size={32}/><h3>{view === 'inbox' ? 'Your next movie night starts here.' : 'No titles found.'}</h3><p>{view === 'inbox' ? 'Choose a title in Discover and save it to your inbox. Saving does not start a download.' : filtersActive ? (more ? 'No matches on the pages loaded so far. Explore more or change your filters.' : 'Try changing or clearing your filters.') : 'Try another title or switch between movies and TV shows.'}</p></div>}
         {view === 'discover' && more && !error && <div className="load-more"><button className="secondary" disabled={loading || !pageComplete} onClick={() => { if (!loading && pageComplete) setPage(p => p + 1); }}>{loading ? 'Finding more…' : 'Explore more'}<Icon name="arrow" size={18}/></button></div>}
       </>
@@ -896,13 +958,14 @@ function App() {
         {auth.token ? 'Forget this device' : 'Disconnect this browser'}
       </button>}
     </Dialog>}
-    {connected && selected && <Dialog wide label={selected.title} onClose={() => { if (!sending && !downloadSending) setSelected(null); }}><div className="detail-poster"><Poster item={selected} variant="detail" priority/></div><div className="detail-content">{reconnecting && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}<div className="eyebrow">{selected.kind === 'tv' ? 'TV SHOW' : 'FILM'}</div><h2>{selected.title}</h2><div className="detail-meta">{selected.year || 'Year unknown'}{selected.runtime > 0 && <> · {selected.runtime} min{selected.kind === 'tv' ? ' / episode' : ''}</>}{selected.rating > 0 && <span className="detail-rating">★ {Number(selected.rating).toFixed(1)}</span>}</div><div className="genre-list">{selected.genres?.map(g => <span key={g}>{g}</span>)}</div><p className="synopsis">{selected.summary || 'The catalog hasn’t added a synopsis for this title yet.'}</p>{selected.imdbId && <a className="imdb-link" href={`https://www.imdb.com/title/${selected.imdbId}/`} target="_blank" rel="noreferrer">View on IMDb ↗</a>}{selected.kind === 'tv' && <div className="season-picker">
+    {connected && selected && <Dialog wide label={selected.title} onClose={() => { if (!sending && !downloadSending) setSelected(null); }}><div className="detail-poster"><Poster item={selected} variant="detail" priority/></div><div className="detail-content">{reconnecting && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}<div className="eyebrow">{selected.kind === 'tv' ? 'TV SHOW' : 'FILM'}</div><h2>{selected.title}</h2><LibraryBadge match={detailMatch} detail/><div className="detail-meta">{selected.year || 'Year unknown'}{selected.runtime > 0 && <> · {selected.runtime} min{selected.kind === 'tv' ? ' / episode' : ''}</>}{selected.rating > 0 && <span className="detail-rating">★ {Number(selected.rating).toFixed(1)}</span>}</div><div className="genre-list">{selected.genres?.map(g => <span key={g}>{g}</span>)}</div><p className="synopsis">{selected.summary || 'The catalog hasn’t added a synopsis for this title yet.'}</p>{selected.imdbId && <a className="imdb-link" href={`https://www.imdb.com/title/${selected.imdbId}/`} target="_blank" rel="noreferrer">View on IMDb ↗</a>}{selected.kind === 'tv' && <div className="season-picker">
   <label htmlFor="season-select">Choose a season</label>
   <select id="season-select" value={seasonId} disabled={seasonsLoading || sending || downloadSending} onChange={e => changeSeason(e.target.value)}>
     <option value="">All seasons</option>
     {seasonId && !seasons.some(s => s.id === seasonId) && <option value={seasonId}>{selected.season ? seasonLabel(selected.season) : 'Selected season'}</option>}
     {seasons.map(season => <option key={season.id} value={season.id}>{seasonLabel(season)}{season.episodeCount != null ? ` · ${season.episodeCount} episodes` : ''}</option>)}
   </select>
+  {chosenSeason && detailMatch?.seasons?.includes(chosenSeason.number) && <small role="status">{seasonLabel(chosenSeason)} is in your library.</small>}
   {seasonsLoading && <small role="status">Loading seasons…</small>}
   {seasonError && <div className="error-text" role="alert">Could not load seasons. <button className="season-retry" onClick={() => setSeasonRetry(r => r + 1)}>Try again</button></div>}
   {!seasonsLoading && !seasonError && seasons.length === 0 && <small>No individual seasons are listed for this show yet.</small>}

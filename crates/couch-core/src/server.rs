@@ -40,6 +40,7 @@ use crate::device_auth::{DeviceAuthStore, DeviceRecord, valid_id};
 use crate::embedded_dist::{get_embedded_asset, has_embedded_dist};
 use crate::errors::{ApiFailure, IntegrationError, TorrentError};
 use crate::integration_settings::IntegrationSettings;
+use crate::library_index::{LibraryIndex, Request as LibraryRequest};
 use crate::magnets::tv_magnet;
 use crate::media_libraries::{discover_libraries, resolve_clean_path};
 use crate::prowlarr::{ProwlarrClient, ResolvedTorrentSource};
@@ -109,6 +110,7 @@ pub fn post_body_limit(path: &str) -> Option<usize> {
         "/api/integrations" => Some(16 * 1024),
         "/api/downloads/move" => Some(32 * 1024),
         "/api/downloads" => Some(48 * 1024),
+        "/api/library/match" => Some(64 * 1024),
         "/api/options" => Some(96 * 1024),
         _ => None,
     }
@@ -216,6 +218,7 @@ pub struct ServerOptions {
     pub phone_host: Option<String>,
     pub start_torrent_engine: bool,
     pub isolated_torrent_engine: bool,
+    pub discover_media_libraries: bool,
 }
 
 impl ServerOptions {
@@ -238,11 +241,13 @@ impl ServerOptions {
             phone_host: None,
             start_torrent_engine: true,
             isolated_torrent_engine: false,
+            discover_media_libraries: !cfg!(test),
         }
     }
 }
 
 pub struct AppBackend {
+    library_index: Arc<parking_lot::Mutex<LibraryIndex>>,
     pub root: PathBuf,
     pub data_dir: PathBuf,
     dist_dir: Option<PathBuf>,
@@ -354,6 +359,7 @@ impl AppBackend {
             engine_error,
             stopping: AtomicBool::new(false),
             inbox: Arc::new(AsyncMutex::new(inbox)),
+            library_index: LibraryIndex::new(&initial_options, opts.discover_media_libraries),
             options: Arc::new(Mutex::new(initial_options)),
             options_lock: AsyncMutex::new(()),
             failures: Mutex::new(HashMap::new()),
@@ -518,6 +524,7 @@ impl AppBackend {
             }
         }
 
+        self.library_index.lock().update(&next);
         Ok(next)
     }
 
@@ -1844,6 +1851,19 @@ async fn handle_api_get(
             }
             Ok(json!({"items":state.devices.list()}))
         }
+        "/api/library" => {
+            if args
+                .iter()
+                .any(|(key, values)| key != "refresh" || values != &["1"])
+            {
+                return Err(ApiFailure::BadRequest("Invalid library query.".into()));
+            }
+            Ok(LibraryIndex::query(
+                &state.library_index,
+                args.contains_key("refresh"),
+                None,
+            ))
+        }
         "/api/status" => {
             let (mode, current) = match auth {
                 AuthContext::Device(record) => ("device", Some(record)),
@@ -1862,6 +1882,7 @@ async fn handle_api_get(
                 "devicePairingAvailable": true,
                 "authMode": mode,
                 "currentDevice": current,
+                "libraryIndexAvailable": true,
                 "torrentEngineReady": ready,
                 "torrentEngineError": err,
                 "canManageFolders": can_manage,
@@ -1879,6 +1900,9 @@ async fn handle_api_get(
                     "Change folder locations in Settings on the computer running Couch Cue."
                         .to_string(),
                 ));
+            }
+            if !state.library_index.lock().discovers_media_servers() {
+                return Ok(json!({"items": [], "servers": [], "warnings": []}));
             }
             let libs = tokio::task::spawn_blocking(discover_libraries)
                 .await
@@ -2104,6 +2128,20 @@ async fn handle_api_post(
             } else {
                 json!({"revoked":true,"deviceId":id})
             })
+        }
+        "/api/library/match" => {
+            let request: LibraryRequest = serde_json::from_value(Value::Object(payload.clone()))
+                .map_err(|_| ApiFailure::BadRequest("Invalid library request.".into()))?;
+            if !request.valid() {
+                return Err(ApiFailure::BadRequest(
+                    "Check up to 100 valid library items.".into(),
+                ));
+            }
+            Ok(LibraryIndex::query(
+                &state.library_index,
+                request.refresh,
+                Some(request.items),
+            ))
         }
         "/api/options" => {
             let touches_folders = ["tvFolder", "moviesFolder", "downloadFolder"]
@@ -2728,6 +2766,7 @@ fn tv_item(s: &Value) -> Value {
         "poster": original,
         "posterThumb": thumb,
         "summary": plain_html(s.get("summary").and_then(Value::as_str).unwrap_or("")),
+        "tvdbId": s.get("externals").and_then(|e| e.get("thetvdb")).cloned().unwrap_or(Value::Null),
         "imdbId": s.get("externals").and_then(|e| e.get("imdb")).cloned().unwrap_or(Value::Null),
         "language": s.get("language").cloned().unwrap_or(Value::Null),
         "status": s.get("status").cloned().unwrap_or(Value::Null),

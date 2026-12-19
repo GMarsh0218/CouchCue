@@ -342,9 +342,16 @@ pub fn discover_libraries_in(jellyfin_roots: &[PathBuf], plex_roots: &[PathBuf])
             result.servers.push("Plex".to_string());
         }
         let read_res = (|| -> Result<Vec<(String, i64, String)>, rusqlite::Error> {
+            // Even read-only SQLite connections can create WAL shared-memory files.
+            // Read the last checkpoint without touching Plex's live sidecars.
+            let mut uri = url::Url::from_file_path(&database)
+                .map_err(|_| rusqlite::Error::InvalidPath(database.clone()))?;
+            uri.set_query(Some("immutable=1"));
             let conn = Connection::open_with_flags(
-                &database,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                uri.as_str(),
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             conn.busy_timeout(std::time::Duration::from_secs(1))?;
             let mut stmt = conn.prepare(

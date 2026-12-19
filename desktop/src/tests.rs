@@ -583,6 +583,7 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
         phone_host: Some("192.0.2.10".to_string()),
         start_torrent_engine: true,
         isolated_torrent_engine: true,
+        discover_media_libraries: false,
     };
 
     let (tx, rx) = mpsc::channel();
