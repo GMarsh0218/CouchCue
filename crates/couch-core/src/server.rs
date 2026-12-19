@@ -264,7 +264,7 @@ pub struct AppBackend {
     inbox: Arc<AsyncMutex<Connection>>,
     options: Arc<Mutex<DownloadOptions>>,
     options_lock: AsyncMutex<()>,
-    failures: Mutex<HashMap<IpAddr, Vec<Instant>>>,
+    failures: Mutex<HashMap<(IpAddr, bool), Vec<Instant>>>,
     dist_root: OnceLock<PathBuf>,
     static_cache: Mutex<(HashMap<PathBuf, Arc<CachedStaticAsset>>, Vec<PathBuf>)>,
     remote_cache: Mutex<RemoteJsonCache>,
@@ -1359,8 +1359,10 @@ impl AppBackend {
         }
 
         let now = Instant::now();
+        let is_device = headers.contains_key("x-device-token");
+        let bucket = (peer_ip, is_device);
         let mut failures = self.failures.lock();
-        if let Some(attempts) = failures.get_mut(&peer_ip) {
+        if let Some(attempts) = failures.get_mut(&bucket) {
             attempts.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
             if attempts.len() >= 10 {
                 return Err(json_response(
@@ -1387,11 +1389,11 @@ impl AppBackend {
             .then_some(AuthContext::PairingCode)
         };
         if let Some(auth) = auth {
-            failures.remove(&peer_ip);
+            failures.remove(&bucket);
             return Ok(auth);
         }
-        failures.entry(peer_ip).or_default().push(now);
-        let error = if headers.contains_key("x-device-token") {
+        failures.entry(bucket).or_default().push(now);
+        let error = if is_device {
             json!({"error":"This device is no longer paired. Enter the connection code from your computer.", "code":"device_revoked"})
         } else {
             json!({"error":"Enter the pairing code shown on your computer."})
@@ -3312,8 +3314,44 @@ mod hot_path_tests {
         assert!(current().stalled, "{:?}", current());
         engine.pause(&original).await.unwrap();
         assert!(!current().stalled);
+        assert!(engine.rescue_reference(&original).is_none());
         engine.resume(&original).await.unwrap();
         assert!(!current().stalled);
+        // Reject rescue if the replacement hash already exists in Downloads without mutating either torrent.
+        let existing_hash = "d".repeat(40);
+        let existing_magnet = format!(
+            "magnet:?xt=urn:btih:{existing_hash}&tr=udp%3A%2F%2F127.0.0.1%3A1%2Fannounce"
+        );
+        engine
+            .add(
+                ResolvedTorrentSource {
+                    magnet_uri: Some(existing_magnet.clone()),
+                    title: Some("Other item".into()),
+                    ..Default::default()
+                },
+                "tv",
+            )
+            .await
+            .unwrap();
+        engine.pause(&existing_hash).await.unwrap();
+        let dup_ref = engine.rescue_reference(&original).unwrap();
+        assert!(
+            engine
+                .replace(
+                    &original,
+                    ResolvedTorrentSource {
+                        magnet_uri: Some(existing_magnet),
+                        ..Default::default()
+                    },
+                    dup_ref,
+                    true,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(engine.list_torrents(10, 0).unwrap().total, 2);
+        assert!(engine.rescue_reference(&existing_hash).is_none());
+        engine.remove(&existing_hash, false).await.unwrap();
         let reference = engine.rescue_reference(&original).unwrap();
         assert!(
             engine
@@ -3453,9 +3491,15 @@ mod hot_path_tests {
         for ip in [peer, other] {
             assert!(state.check_authorized(&HeaderMap::new(), ip).is_err());
         }
+        // Valid device auth from the same IP must not clear pairing-code failures.
+        let (_, token) = state.devices.pair("Phone").unwrap();
+        let mut device_headers = HeaderMap::new();
+        device_headers.insert("x-device-token", token.parse().unwrap());
+        state.check_authorized(&device_headers, peer).unwrap();
+        assert_eq!(state.failures.lock()[&(peer, false)].len(), 1);
         state.check_authorized(&valid, peer).unwrap();
         let failures = state.failures.lock();
-        assert!(!failures.contains_key(&peer));
-        assert_eq!(failures[&other].len(), 1);
+        assert!(!failures.contains_key(&(peer, false)));
+        assert_eq!(failures[&(other, false)].len(), 1);
     }
 }

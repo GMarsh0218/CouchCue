@@ -195,9 +195,17 @@ when complete, seed to a ratio, or seed indefinitely. Downloads waiting for a sl
 are queued. A ratio-limited completion pauses when its upload ratio reaches the
 configured value; **Resume** can explicitly continue it.
 
-The **Torrents** page shows this app's queue, progress, speeds, ETA, peers, and
+The **Downloads** page shows this app's queue, progress, speeds, ETA, peers, and
 states, with filters and refresh. Use **Pause**, **Resume**, **Move download**, or
-**Remove torrent (keep files)**. Removal preserves complete and partial files.
+**Remove from Downloads** / **Delete files**. Removing from Downloads preserves
+complete and partial files; **Delete files** permanently removes them.
+
+Active incomplete downloads that make no progress for two minutes are marked
+**Stalled**. When catalog metadata is available, choose **Try another release**
+to pick an alternative release (already-tried releases are marked and excluded)
+and choose whether to **Replace & delete incomplete files** or **Replace & keep
+incomplete files**. The replacement is added before the stalled download is
+removed.
 
 The torrent engine runs directly inside `Couch Cue.exe` (or `couch-server`).
 Closing the browser has no effect; quitting the tray or terminal stops transfers.
@@ -234,3 +242,10 @@ Settings or browser Settings on the server PC, choose **Find Jellyfin / Plex
 folders**, pick a TV/movie destination, then **Save settings**. Detection reads
 Jellyfin library options and Plex's database in read-only mode; neither server
 needs to be running or signed in.
+
+Couch Cue also scans configured movie/TV folders (and detected Jellyfin/Plex
+folders) in read-only mode in the background to show **In library** badges on
+Discover, Inbox, and title details (including detected TV seasons). Matching is
+conservative (embedded IDs/sidecar `.nfo` metadata, or normalized title plus
+release year for movies) to avoid false positives, and caches results for five
+minutes without blocking requests.

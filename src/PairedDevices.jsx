@@ -45,7 +45,7 @@ export function PairedDevices({ api, status, onForget, onDisconnect }) {
           <p>Paired {new Date(device.createdAt).toLocaleString()}</p>
           <p>Last seen {new Date(device.lastSeenAt).toLocaleString()}</p>
         </div>
-        <button className="secondary" disabled={busy} onClick={() => remove(device)}>Revoke access</button>
+        <button className="secondary" disabled={busy} aria-label={`Revoke access for ${device.label}`} onClick={() => remove(device)}>Revoke access</button>
       </div>)}
     </> : <>
       <p>Manage other paired devices in Settings on the server PC.</p>

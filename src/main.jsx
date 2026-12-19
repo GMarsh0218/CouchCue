@@ -126,6 +126,8 @@ function libraryItem(item) {
   };
 }
 
+const LIBRARY_RETRY_DELAYS_MS = [1500, 2500, 4000, 6000, 6000];
+
 function useLibraryMatches(api, list, code) {
   const [result, setResult] = useState(null);
   useEffect(() => {
@@ -136,7 +138,7 @@ function useLibraryMatches(api, list, code) {
     const controller = new AbortController();
     const { signal } = controller;
     let timer;
-    async function check(retry) {
+    async function check(attempt) {
       const matches = {};
       let scanning = false;
       for (let start = 0; start < list.length; start += 100) {
@@ -147,10 +149,12 @@ function useLibraryMatches(api, list, code) {
         scanning ||= data.scanning;
       }
       setResult({ list, code, matches });
-      if (scanning && retry) timer = setTimeout(() => check(false).catch(() => {}), 1500);
+      if (scanning && attempt < LIBRARY_RETRY_DELAYS_MS.length) {
+        timer = setTimeout(() => check(attempt + 1).catch(() => {}), LIBRARY_RETRY_DELAYS_MS[attempt]);
+      }
     }
     // Missing library data should never prevent browsing or opening a title.
-    check(true).catch(() => {});
+    check(0).catch(() => {});
     return () => {
       controller.abort();
       clearTimeout(timer);
@@ -683,13 +687,20 @@ function App() {
     if (!connected) { setSelected(null); setView('discover'); }
   }, [connected]);
 
+  const closePairDialog = useCallback(() => {
+    setPairOpen(false);
+    setCodeInput('');
+    setRemember(false);
+    setPairError('');
+  }, []);
+
   const disconnect = useCallback((message = '') => {
     currentAuth.current = {};
     sessionStorage.removeItem('couch-code');
     localStorage.removeItem('couch-device-token');
     clearCaches();
     setAuth(currentAuth.current); setComputer(''); setDeviceStatus(null); setLibraryAvailable(false); setReconnecting(false);
-    setItems([]); setInbox([]); setRemember(false); setPairError(message); setPairOpen(Boolean(message));
+    setItems([]); setInbox([]); setCodeInput(''); setRemember(false); setPairError(message); setPairOpen(Boolean(message));
   }, [clearCaches]);
 
   const api = useCallback(async (path, options = {}, credentials = currentAuth.current) => {
@@ -954,7 +965,7 @@ function App() {
     <footer><span className="footer-brand">CouchCue</span><a className="footer-github" href="https://github.com/GMarsh0218/CouchCue" target="_blank" rel="noreferrer" aria-label="CouchCue on GitHub" title="CouchCue on GitHub"><Icon name="github" size={22}/></a></footer>
     <div className="mobile-nav"><button disabled={!connected} className={view === 'discover' ? 'active' : ''} onClick={() => { changeView('discover'); window.scrollTo({top: 0, behavior: 'smooth'}); }}><Icon name="search"/>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox"/>Inbox</button><button disabled={!connected} className={view === 'torrents' ? 'active' : ''} onClick={() => changeView('torrents')}><Icon name="download"/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'active' : ''} onClick={() => changeView('options')}><Icon name="computer"/>Settings</button></div>
 
-    {pairOpen && <Dialog onClose={() => setPairOpen(false)} label="Connect your computer"><span className="dialog-symbol"><Icon name="computer" size={32}/></span><h2>{computer ? 'Computer connected' : 'Connect to your computer'}</h2><p>Enter the connection code shown in Couch Cue on your computer. Keep both devices on the same Wi-Fi network.</p>{computer && <div className="paired-note"><span className="status-dot"/> Connected to <b>{computer}</b></div>}
+    {pairOpen && <Dialog onClose={closePairDialog} label="Connect your computer"><span className="dialog-symbol"><Icon name="computer" size={32}/></span><h2>{computer ? 'Computer connected' : 'Connect to your computer'}</h2><p>Enter the connection code shown in Couch Cue on your computer. Keep both devices on the same Wi-Fi network.</p>{computer && <div className="paired-note"><span className="status-dot"/> Connected to <b>{computer}</b></div>}
       {auth.token && computer ? <p className="device-label">{deviceStatus?.currentDevice?.label}</p> :
         <form onSubmit={pair}>
           <label htmlFor="pair-code">Connection code</label>

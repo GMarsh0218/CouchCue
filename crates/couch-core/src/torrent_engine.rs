@@ -205,12 +205,13 @@ struct TorrentRow {
 }
 
 impl TorrentRow {
-    fn rescuable(&self, finished: bool) -> bool {
+    fn rescuable(&self, finished: bool, down_rate: u64) -> bool {
         !finished
+            && down_rate == 0
+            && self.pause_reason.is_empty()
             && !self.deletion_pending
             && self.moving_to.is_empty()
             && self.storage_error.is_empty()
-            && self.pause_reason != "storage_error"
             && self
                 .catalog_ref
                 .as_ref()
@@ -1103,7 +1104,7 @@ impl TorrentEngine {
         catalog_ref: Option<DownloadCatalogRef>,
     ) -> Result<AddTorrentAck, TorrentError> {
         let _op = self.op_lock.lock().await;
-        self.add_locked(torrent, kind, initial_peers, catalog_ref)
+        self.add_locked(torrent, kind, initial_peers, catalog_ref, false)
             .await
     }
 
@@ -1131,7 +1132,7 @@ impl TorrentEngine {
         next.tried_hashes = old.tried_hashes;
         next.tried_release_titles = old.tried_release_titles;
         let added = self
-            .add_locked(torrent, &old.kind, None, Some(next))
+            .add_locked(torrent, &old.kind, None, Some(next), true)
             .await?;
         if added.torrent_id == tid {
             return Err(TorrentError::new("Choose a different torrent."));
@@ -1153,6 +1154,7 @@ impl TorrentEngine {
         kind: &str,
         initial_peers: Option<Vec<SocketAddr>>,
         mut catalog_ref: Option<DownloadCatalogRef>,
+        reject_duplicate: bool,
     ) -> Result<AddTorrentAck, TorrentError> {
         self.ensure_running()?;
         if kind != "movie" && kind != "tv" {
@@ -1248,6 +1250,11 @@ impl TorrentEngine {
                 matches.then(|| existing_id.clone())
             });
             if let Some(existing_id) = dup_id {
+                if reject_duplicate {
+                    return Err(TorrentError::new(
+                        "That release is already in Downloads. Choose a different release.",
+                    ));
+                }
                 let existing = st.rows.get(&existing_id).unwrap();
                 if existing.deletion_pending {
                     return Err(TorrentError::new(
@@ -1563,11 +1570,14 @@ impl TorrentEngine {
     pub fn rescue_reference(&self, tid: &str) -> Option<DownloadCatalogRef> {
         let st = self.state.lock();
         let row = st.rows.get(tid)?;
-        let finished = st
-            .handles
-            .get(tid)
-            .is_some_and(|e| e.handle.stats().finished);
-        if !row.rescuable(finished) {
+        let stats = st.handles.get(tid).map(|e| e.handle.stats());
+        let finished = stats.as_ref().is_some_and(|s| s.finished);
+        let down_rate = stats
+            .as_ref()
+            .and_then(|s| s.live.as_ref())
+            .map(|l| l.download_speed.as_bytes())
+            .unwrap_or(0);
+        if !row.rescuable(finished, down_rate) {
             return None;
         }
         let mut catalog = row.catalog_ref.clone()?;
@@ -2584,7 +2594,7 @@ impl TorrentEngine {
             items.push(TorrentItemView {
                 stalled,
                 stalled_seconds,
-                can_rescue: row.rescuable(complete),
+                can_rescue: row.rescuable(complete, down_rate),
                 catalog_ref: row.catalog_ref.clone().map(|mut catalog| {
                     // Release matching stays server-side.
                     catalog.tried_hashes.clear();

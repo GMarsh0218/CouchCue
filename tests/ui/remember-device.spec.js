@@ -102,7 +102,7 @@ test('PC lists devices and confirms revocation', async ({ page }) => {
     expect(dialog.message()).toContain(`Revoke access for ${state.device.label}?`);
     await dialog.accept();
   });
-  await button(page, 'Revoke access').click();
+  await button(page, `Revoke access for ${state.device.label}`).click();
   await expect(page.getByText('No remembered devices.')).toBeVisible();
   expect(state.body).toEqual({ deviceId: 'phone' });
 });
