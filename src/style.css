@@ -656,3 +656,23 @@ main > .search { margin-top: 28px; }
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
+
+.torrent-stalled {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px;
+  background: var(--error-bg);
+  color: var(--error-text);
+  border-radius: 10px;
+  font-size: .9rem;
+}
+.rescue-picker { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; overflow-wrap: anywhere; }
+.rescue-picker h2 { padding-right: 36px; }
+.rescue-picker p, .rescue-picker small { color: var(--muted); }
+.rescue-picker .release-row { flex-shrink: 0; white-space: normal; }
+.rescue-picker .release-row:disabled { opacity: 1; color: var(--muted); }
+.rescue-picker button { height: auto; white-space: normal; min-height: 42px; }
+.rescue-picker .delete-incomplete { color: var(--error-text); background: var(--error-bg); }

@@ -135,6 +135,12 @@ pub struct ServerStatusData {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct TorrentItem {
     #[serde(default)]
+    pub stalled: bool,
+    #[serde(default)]
+    pub stalled_seconds: u64,
+    #[serde(default)]
+    pub can_rescue: bool,
+    #[serde(default)]
     pub torrent_id: String,
     #[serde(default)]
     pub name: String,

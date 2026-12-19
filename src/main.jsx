@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
 import './style.css';
 import { OptionsPage, MoveTorrent } from './FolderOptions';
+import RescueReleaseDialog from './RescueReleaseDialog';
 import ReleasePicker from './ReleasePicker';
 
 const paths = {
@@ -315,7 +316,7 @@ function transferDestination(t) {
   return { primary: '', staging: '' };
 }
 
-const TorrentCard = React.memo(function TorrentCard({ t, showAdvanced, menuOpen, onToggleMenu, canManageFolders, removingId, actionId, onPauseResume, onMove, onRemove, onRecover }) {
+const TorrentCard = React.memo(function TorrentCard({ t, showAdvanced, menuOpen, onToggleMenu, canManageFolders, removingId, actionId, onPauseResume, onMove, onRemove, onRecover, onRescue }) {
   const progress = Math.min(100, Math.max(0, Number(t.progress) || 0));
   const parsed = useMemo(() => parseReleaseName(t.name, t.kind), [t.name, t.kind]);
   const dest = useMemo(() => transferDestination(t), [t.moving, t.moving_to, t.is_finished, t.move_completed, t.move_completed_path, t.download_location]);
@@ -373,6 +374,10 @@ const TorrentCard = React.memo(function TorrentCard({ t, showAdvanced, menuOpen,
         <progress max="100" value={progress} aria-label={`${parsed.title} progress`}/>
         <span className="torrent-progress-label"><strong>{Number(progress.toFixed(1))}%</strong></span>
       </div>
+      {t.stalled && <div className="torrent-stalled">
+        <span><strong>Stalled</strong> &mdash; no progress for {Math.floor(t.stalled_seconds / 60)} min &middot; {t.num_peers ?? 0} peers</span>
+        {t.can_rescue && <button className="primary" disabled={controlsDisabled} onClick={() => onRescue(t)}>Try another release</button>}
+      </div>}
       {t.error && <p className="error-text torrent-alert" role="alert">{t.error}</p>}
       {t.pause_reason && t.pause_reason !== 'seeding_stopped' && <p className="torrent-pause-reason">{{ manual: 'Paused by you.', ratio: 'Target share ratio reached.', ratio_reached: 'Target share ratio reached.' }[t.pause_reason] || String(t.pause_reason).replaceAll('_', ' ')}{String(t.pause_reason).toLowerCase().includes('ratio') && ' · Resume to continue sharing beyond the target ratio.'}</p>}
       {t.recovery_paths?.length === 2 && canManageFolders && <div className="torrent-recovery"><p>Reconcile the files in both folders first, then choose the folder to use. Both folders will be kept and the chosen files rechecked.</p>{t.recovery_metadata_fetching && <p role="status">Fetching torrent metadata. Choose the folder again when it is ready.</p>}{t.recovery_metadata_error && <p className="error-text" role="alert">{t.recovery_metadata_error}</p>}{t.recovery_paths.map((path, i) => <p key={i}>{path} <button className="secondary" disabled={actionId !== null || t.deletion_pending || t.recovery_metadata_fetching} onClick={() => onRecover(t, i === 0 ? 'source' : 'destination')}>Use this folder</button></p>)}</div>}
@@ -387,6 +392,7 @@ const TorrentCard = React.memo(function TorrentCard({ t, showAdvanced, menuOpen,
       </div>
     </div>
     {menuOpen && <div className="torrent-menu">
+      {t.stalled && t.can_rescue && <button disabled={controlsDisabled} onClick={() => onRescue(t)}>Try another release</button>}
       <button onClick={() => setDetailsOpen(true)}><Icon name="info" size={17}/>View details</button>
       {canManageFolders && <button disabled={controlsDisabled} onClick={() => onMove(t)}><Icon name="move" size={17}/>Move download</button>}
       <button disabled={removeDisabled} onClick={() => onRemove(t)}><Icon name="remove" size={17}/>{isRemoving ? 'Removing…' : 'Remove from Downloads'}</button>
@@ -410,6 +416,7 @@ function DownloadsPage({ showAdvanced, api, code, configured, engineError, canMa
   const [removingId, setRemovingId] = useState(null);
   const [removeError, setRemoveError] = useState('');
   const removalBusy = useRef(false);
+  const [rescue, setRescue] = useState(null);
   const [movingTorrent, setMovingTorrent] = useState(null);
   const [moveMessage, setMoveMessage] = useState('');
   const [actionId, setActionId] = useState(null);
@@ -525,7 +532,7 @@ function DownloadsPage({ showAdvanced, api, code, configured, engineError, canMa
       if (isActive) transferringCount++;
       down += d;
       up += u;
-      if (filter === 'all' || (filter === 'active' ? isActive : t.state === filter)) filtered.push(t);
+      if (filter === 'all' || (filter === 'stalled' ? t.stalled === true : filter === 'active' ? isActive : t.state === filter)) filtered.push(t);
     }
     return { transferring: transferringCount, totalDown: down, totalUp: up, visible: filtered };
   }, [items, filter]);
@@ -533,7 +540,7 @@ function DownloadsPage({ showAdvanced, api, code, configured, engineError, canMa
     {!configured ? <div className="empty"><Icon name="download" size={32}/><h3>Downloads are unavailable.</h3><p role="alert">{engineError}</p></div> : <>
       <div className="torrent-summary"><div><span>Downloads</span><strong>{items.length}</strong></div><div><span>Transferring</span><strong>{transferring}</strong></div><div><span>Download speed</span><strong>{bytes(totalDown)}/s</strong></div><div><span>Upload speed</span><strong>{bytes(totalUp)}/s</strong></div></div>
       <div className="torrent-toolbar">
-        <label className="sort">Show <select aria-label="Filter torrents" value={filter} onChange={e => setFilter(e.target.value)}>{[['all','All torrents'],['active','Actively transferring'],['Downloading','Downloading'],['Seeding','Seeding'],['Paused','Paused'],['Queued','Queued'],['Error','Error']].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+        <label className="sort">Show <select aria-label="Filter torrents" value={filter} onChange={e => setFilter(e.target.value)}>{[['all','All torrents'],['active','Actively transferring'],['stalled', 'Stalled'],['Downloading','Downloading'],['Seeding','Seeding'],['Paused','Paused'],['Queued','Queued'],['Error','Error']].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label>
         <div className="torrent-toolbar-actions">
           <button className="secondary" aria-label="Refresh" title="Refresh" disabled={loading} onClick={() => setRefresh(r => r + 1)}><Icon name="refresh"/></button>
         </div>
@@ -541,9 +548,16 @@ function DownloadsPage({ showAdvanced, api, code, configured, engineError, canMa
       {loading && <p role="status">Updating downloads…</p>}
       {error && <div className="notice error" role="alert">{error} <button onClick={() => setRefresh(r => r + 1)}>Try again</button></div>}
       {removeError && <div className="notice error" role="alert">{removeError}</div>}
-      <p role="status">{moveMessage}</p><div className="torrent-list" aria-busy={loading}>{visible.map(t => <TorrentCard key={t.torrent_id} t={t} showAdvanced={showAdvanced} menuOpen={openMenuId === t.torrent_id} onToggleMenu={toggleMenu} canManageFolders={canManageFolders} removingId={removingId} actionId={actionId} onPauseResume={changePaused} onMove={startMove} onRemove={removeTorrent} onRecover={recoverStorage}/>)}</div>
+      <p role="status">{moveMessage}</p><div className="torrent-list" aria-busy={loading}>{visible.map(t => <TorrentCard key={t.torrent_id} t={t} showAdvanced={showAdvanced} menuOpen={openMenuId === t.torrent_id} onToggleMenu={toggleMenu} canManageFolders={canManageFolders} removingId={removingId} actionId={actionId} onPauseResume={changePaused} onMove={startMove} onRemove={removeTorrent} onRecover={recoverStorage} onRescue={setRescue}/>)}</div>
       {!loading && !error && visible.length === 0 && <div className="empty"><Icon name="download" size={32}/><h3>{items.length ? 'No torrents match this filter.' : 'Your download queue is empty.'}</h3><p>{items.length ? 'Choose another filter to see more torrents.' : 'Start a download from Discover to see it here.'}</p></div>}
     </>}
+    {rescue && <RescueReleaseDialog Dialog={Dialog} torrent={rescue} api={api} showAdvanced={showAdvanced}
+      onClose={() => setRescue(null)} onReplaced={message => {
+        setRescue(null);
+        setOpenMenuId(null);
+        setMoveMessage(message);
+        setRefresh(r => r + 1);
+      }}/>}
     {canManageFolders && movingTorrent && <MoveTorrent api={api} torrent={movingTorrent} Dialog={Dialog} onClose={() => setMovingTorrent(null)} onMoved={message => { setMoveMessage(message); setMovingTorrent(null); setRefresh(r => r + 1); }}/>}
   </section>;
 }

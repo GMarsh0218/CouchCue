@@ -1,10 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 
-const QUALITY_ORDER = ['2160p', '1080p', '720p', '480p'];
+export const QUALITY_ORDER = ['2160p', '1080p', '720p', '480p'];
 const RELEASE_CACHE_TTL_MS = 60000;
 const RELEASE_CACHE_MAX = 32;
 
-function formatSize(n) {
+export function formatSize(n) {
   if (n == null) return 'Size unknown';
   const bytes = Number(n);
   if (!Number.isFinite(bytes) || bytes <= 0) return 'Size unknown';
@@ -28,7 +28,7 @@ function formatAge(value) {
   return `${Math.floor(months / 12)}y ago`;
 }
 
-function qualityBucket(release) {
+export function qualityBucket(release) {
   const q = (release.quality || '').toLowerCase();
   return QUALITY_ORDER.includes(q) ? q : 'other';
 }

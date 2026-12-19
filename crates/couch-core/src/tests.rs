@@ -966,25 +966,17 @@ async fn torrent_engine_lock_excludes_second_owner_and_releases_on_close() {
         download_folder: tmp.path().join("downloads").to_string_lossy().into_owned(),
         ..Default::default()
     };
-    let eng1 = TorrentEngine::start_with_config(
-        &data,
-        opts.clone(),
-        EngineConfig { isolated: true },
-    )
-    .await
-    .unwrap();
-    let err = TorrentEngine::start_with_config(
-        &data,
-        opts.clone(),
-        EngineConfig { isolated: true },
-    )
-    .await
-    .err()
-    .expect("second engine must fail lock");
+    let eng1 = TorrentEngine::start_with_config(&data, opts.clone(), EngineConfig::isolated())
+        .await
+        .unwrap();
+    let err = TorrentEngine::start_with_config(&data, opts.clone(), EngineConfig::isolated())
+        .await
+        .err()
+        .expect("second engine must fail lock");
     assert!(err.0.contains("Another Couch Cue"));
     eng1.close().await;
 
-    let eng2 = TorrentEngine::start_with_config(&data, opts, EngineConfig { isolated: true })
+    let eng2 = TorrentEngine::start_with_config(&data, opts, EngineConfig::isolated())
         .await
         .unwrap();
     eng2.close().await;
@@ -1046,7 +1038,10 @@ async fn torrent_engine_local_transfer_move_pause_restart_keep_and_delete() {
     let engine = TorrentEngine::start_with_config(
         &data_dir,
         eng_opts.clone(),
-        EngineConfig { isolated: true },
+        EngineConfig {
+            isolated: true,
+            stall_grace: Duration::ZERO,
+        },
     )
     .await
     .unwrap();
@@ -1094,11 +1089,15 @@ async fn torrent_engine_local_transfer_move_pause_restart_keep_and_delete() {
     loop {
         let list = engine.list_torrents(100, 0).unwrap();
         let row = &list.items[0];
-        assert!(row.error.is_empty(), "unexpected torrent error: {}", row.error);
-        if row.is_finished
-            && !row.moving
-            && PathBuf::from(&row.download_location) == movies_dir
-        {
+        assert!(
+            row.error.is_empty(),
+            "unexpected torrent error: {}",
+            row.error
+        );
+        if row.is_finished {
+            assert!(!row.stalled && !row.can_rescue);
+        }
+        if row.is_finished && !row.moving && PathBuf::from(&row.download_location) == movies_dir {
             break;
         }
         assert!(
@@ -1129,13 +1128,10 @@ async fn torrent_engine_local_transfer_move_pause_restart_keep_and_delete() {
     engine.pause(&expected_v1).await.unwrap();
     engine.close().await;
 
-    let restarted = TorrentEngine::start_with_config(
-        &data_dir,
-        eng_opts.clone(),
-        EngineConfig { isolated: true },
-    )
-    .await
-    .unwrap();
+    let restarted =
+        TorrentEngine::start_with_config(&data_dir, eng_opts.clone(), EngineConfig::isolated())
+            .await
+            .unwrap();
     let row = &restarted.list_torrents(100, 0).unwrap().items[0];
     assert_eq!(row.pause_reason, "manual");
     assert_eq!(PathBuf::from(&row.download_location), movies_dir);
@@ -1230,7 +1226,10 @@ async fn torrent_engine_interrupted_move_recovery_and_max_downloads_queue() {
     let engine = TorrentEngine::start_with_config(
         &data_dir,
         opts.clone(),
-        EngineConfig { isolated: true },
+        EngineConfig {
+            isolated: true,
+            stall_grace: Duration::ZERO,
+        },
     )
     .await
     .unwrap();
@@ -1269,6 +1268,7 @@ async fn torrent_engine_interrupted_move_recovery_and_max_downloads_queue() {
     assert_eq!(list.total, 2);
     let second = list.items.iter().find(|i| i.torrent_id == t2_id).unwrap();
     assert_eq!(second.state, "Queued");
+    assert!(!second.stalled);
     engine.close().await;
 
     // Simulate an interrupted move leaving files in both staging and recovered_dir for t1.
@@ -1290,13 +1290,9 @@ async fn torrent_engine_interrupted_move_recovery_and_max_downloads_queue() {
         .unwrap();
     }
 
-    let recovered = TorrentEngine::start_with_config(
-        &data_dir,
-        opts,
-        EngineConfig { isolated: true },
-    )
-    .await
-    .unwrap();
+    let recovered = TorrentEngine::start_with_config(&data_dir, opts, EngineConfig::isolated())
+        .await
+        .unwrap();
     let t1_row = recovered
         .list_torrents(100, 0)
         .unwrap()
@@ -1491,13 +1487,10 @@ async fn sqlite_write_failures_propagate_and_rollback_in_memory_state() {
         download_folder: downloads_dir.to_string_lossy().into_owned(),
         ..Default::default()
     };
-    let engine = TorrentEngine::start_with_config(
-        &data_dir,
-        opts.clone(),
-        EngineConfig { isolated: true },
-    )
-    .await
-    .unwrap();
+    let engine =
+        TorrentEngine::start_with_config(&data_dir, opts.clone(), EngineConfig::isolated())
+            .await
+            .unwrap();
 
     let torrent_bytes =
         b"d4:infod6:lengthi4e4:name7:one.bin12:piece lengthi16384e6:pieces20:01234567890123456789ee";
@@ -1582,13 +1575,9 @@ async fn torrent_parser_and_delete_align_with_librqbit_name_and_path_fields() {
         download_folder: downloads_dir.to_string_lossy().into_owned(),
         ..Default::default()
     };
-    let engine = TorrentEngine::start_with_config(
-        tmp.path(),
-        opts,
-        EngineConfig { isolated: true },
-    )
-    .await
-    .unwrap();
+    let engine = TorrentEngine::start_with_config(tmp.path(), opts, EngineConfig::isolated())
+        .await
+        .unwrap();
     let ack = engine
         .add(
             ResolvedTorrentSource {
@@ -1708,13 +1697,9 @@ async fn migrates_legacy_python_resume_blob_for_magnet_downloads_without_peers()
         seeding_mode: "unlimited".to_string(),
         ..Default::default()
     };
-    let engine = TorrentEngine::start_with_config(
-        &data_dir,
-        opts,
-        EngineConfig { isolated: true },
-    )
-    .await
-    .unwrap();
+    let engine = TorrentEngine::start_with_config(&data_dir, opts, EngineConfig::isolated())
+        .await
+        .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1905,13 +1890,10 @@ async fn release_broker_attaches_poster_and_engine_persists_it_across_restarts()
     };
     let torrent_bytes =
         b"d4:infod6:lengthi4e4:name7:one.bin12:piece lengthi16384e6:pieces20:01234567890123456789ee";
-    let engine = TorrentEngine::start_with_config(
-        &data_dir,
-        opts.clone(),
-        EngineConfig { isolated: true },
-    )
-    .await
-    .unwrap();
+    let engine =
+        TorrentEngine::start_with_config(&data_dir, opts.clone(), EngineConfig::isolated())
+            .await
+            .unwrap();
     engine
         .add(
             ResolvedTorrentSource {
@@ -1943,13 +1925,9 @@ async fn release_broker_attaches_poster_and_engine_persists_it_across_restarts()
     );
     engine.close().await;
 
-    let restarted = TorrentEngine::start_with_config(
-        &data_dir,
-        opts,
-        EngineConfig { isolated: true },
-    )
-    .await
-    .unwrap();
+    let restarted = TorrentEngine::start_with_config(&data_dir, opts, EngineConfig::isolated())
+        .await
+        .unwrap();
     assert_eq!(
         restarted.list_torrents(10, 0).unwrap().items[0].poster,
         "https://image.tmdb.org/t/p/w342/dune.jpg"

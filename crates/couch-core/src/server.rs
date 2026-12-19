@@ -47,7 +47,7 @@ use crate::prowlarr::{ProwlarrClient, ResolvedTorrentSource};
 use crate::qr_encode::encode_qr_bits;
 use crate::releases::{BindingKey, ReleaseBroker};
 use crate::tmdb::{CatalogFilters, JsonHttpError, TMDBClient, fetch_bounded_json};
-use crate::torrent_engine::{DownloadOptions, EngineConfig, TorrentEngine};
+use crate::torrent_engine::{DownloadCatalogRef, DownloadOptions, EngineConfig, TorrentEngine};
 use crate::yts::{YTSClient, plain_html};
 
 fn pairing_re() -> &'static Regex {
@@ -109,7 +109,7 @@ pub fn post_body_limit(path: &str) -> Option<usize> {
         | "/api/integrations/test" => Some(4096),
         "/api/integrations" => Some(16 * 1024),
         "/api/downloads/move" => Some(32 * 1024),
-        "/api/downloads" => Some(48 * 1024),
+        "/api/downloads" | "/api/downloads/rescue" => Some(48 * 1024),
         "/api/library/match" => Some(64 * 1024),
         "/api/options" => Some(96 * 1024),
         _ => None,
@@ -326,6 +326,7 @@ impl AppBackend {
                 initial_options.clone(),
                 EngineConfig {
                     isolated: opts.isolated_torrent_engine,
+                    ..Default::default()
                 },
             )
             .await
@@ -1835,6 +1836,20 @@ async fn handle_download_poster(
     }
 }
 
+fn rescue_target(
+    engine: &TorrentEngine,
+    id: Option<&str>,
+) -> Result<(String, DownloadCatalogRef), ApiFailure> {
+    let tid = id
+        .filter(|s| hex_hash_re().is_match(s))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let catalog = engine.rescue_reference(&tid).ok_or_else(|| {
+        ApiFailure::BadRequest("This download cannot be replaced. Refresh Downloads.".into())
+    })?;
+    Ok((tid, catalog))
+}
+
 async fn handle_api_get(
     state: &Arc<AppBackend>,
     path: &str,
@@ -1928,8 +1943,45 @@ async fn handle_api_get(
                 return Ok(item);
             }
             let refresh = first_arg(args, "refresh") == Some("1");
-            let found = state.releases.search(item, season, binding, refresh).await?;
+            let found = state
+                .releases
+                .search(item, season, binding, refresh)
+                .await?;
             Ok(serde_json::to_value(found).unwrap())
+        }
+        "/api/downloads/rescue-releases" => {
+            if args
+                .iter()
+                .any(|(k, v)| !matches!(k.as_str(), "torrentId" | "refresh") || v.len() != 1)
+                || first_arg(args, "refresh").is_some_and(|v| v != "1")
+            {
+                return Err(ApiFailure::BadRequest("Invalid release search.".into()));
+            }
+            let (tid, catalog) =
+                rescue_target(state.require_engine()?, first_arg(args, "torrentId"))?;
+            let mut reference = if catalog.receipt_id.is_empty() {
+                json!({"source":catalog.source,"kind":catalog.kind,"id":catalog.id})
+            } else {
+                json!({"receiptId":catalog.receipt_id})
+            };
+            if !catalog.season_id.is_empty() && catalog.receipt_id.is_empty() {
+                reference["seasonId"] = json!(catalog.season_id);
+            }
+            let (item, season, binding) = state
+                .resolved_reference(reference.as_object().unwrap(), true)
+                .await?;
+            let found = state
+                .releases
+                .search(item, season, binding, args.contains_key("refresh"))
+                .await?;
+            Ok(json!({
+                "torrentId": tid,
+                "title": catalog.title,
+                "kind": catalog.kind,
+                "seasonNumber": catalog.season_number,
+                "items": state.releases.rescue_items(&found, &catalog),
+                "warnings": found.warnings,
+            }))
         }
         "/api/downloads" => {
             let offset_raw = first_arg(args, "offset").unwrap_or("0");
@@ -2215,6 +2267,47 @@ async fn handle_api_post(
                 .await
                 .map_err(ApiFailure::Internal)
         }
+        "/api/downloads/rescue" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Rescue {
+                torrent_id: String,
+                release_id: String,
+                delete_files: bool,
+            }
+            let request: Rescue =
+                serde_json::from_value(Value::Object(payload.clone())).map_err(|_| {
+                    ApiFailure::BadRequest(
+                        "Choose a download, release and whether to delete files.".into(),
+                    )
+                })?;
+            let engine = state.require_engine()?;
+            let (tid, old) = rescue_target(engine, Some(&request.torrent_id))?;
+            let binding = (old.source, old.kind, old.id, old.season_id, old.receipt_id);
+            let next = state.releases.catalog(&request.release_id, &binding)?;
+            let eng = Arc::clone(engine);
+            let target = tid.clone();
+            let ack = state
+                .releases
+                .submit_rescue(&request.release_id, binding, move |torrent| async move {
+                    eng.replace(&target, torrent, next, request.delete_files)
+                        .await
+                        .map_err(|e| ApiFailure::BadRequest(e.0))
+                })
+                .await?;
+            let message = if request.delete_files {
+                "Download replaced. Incomplete files deleted."
+            } else {
+                "Download replaced. Incomplete files kept."
+            };
+            Ok(json!({
+                "replacedTorrentId": tid,
+                "torrentId": ack.torrent_id,
+                "duplicate": ack.duplicate,
+                "deletedOldFiles": request.delete_files,
+                "message": message,
+            }))
+        }
         "/api/downloads/pause" | "/api/downloads/resume" => {
             let torrent_id = payload
                 .get("torrentId")
@@ -2363,8 +2456,10 @@ async fn handle_api_post(
                     })?;
                 let validated =
                     tv_magnet(raw_magnet, "TV selection").map_err(ApiFailure::BadRequest)?;
-                let (item, season, _) = state.resolved_reference(payload, false).await?;
-                let base_title = item.get("title").and_then(Value::as_str).unwrap_or("TV");
+                let (item, season, binding) = state.resolved_reference(payload, false).await?;
+                let base_title = crate::releases::display_title(
+                    item.get("title").and_then(Value::as_str).unwrap_or("TV"),
+                );
                 let title = if let Some(num) = season
                     .as_ref()
                     .and_then(|s| s.get("number"))
@@ -2375,8 +2470,17 @@ async fn handle_api_post(
                     base_title.to_string()
                 };
                 let poster = crate::releases::extract_poster_url(&item);
+                let catalog = DownloadCatalogRef {
+                    source: binding.0,
+                    kind: binding.1,
+                    id: binding.2,
+                    season_id: binding.3,
+                    title: base_title.into(),
+                    season_number: season.as_ref().and_then(|s| s["number"].as_i64()),
+                    ..Default::default()
+                };
                 let ack = eng
-                    .add(
+                    .add_with_catalog(
                         ResolvedTorrentSource {
                             magnet_uri: Some(validated.magnet_uri),
                             torrent_bytes: None,
@@ -2386,6 +2490,8 @@ async fn handle_api_post(
                             poster,
                         },
                         "tv",
+                        None,
+                        Some(catalog),
                     )
                     .await?;
                 return Ok(serde_json::to_value(ack).unwrap());
@@ -2400,10 +2506,13 @@ async fn handle_api_post(
                 .await
                 .map_err(ApiFailure::BadRequest)?;
             let kind = binding.1.clone();
+            let catalog = state.releases.catalog(release_id, &binding)?;
             let ack = state
                 .releases
                 .submit(release_id, binding, move |torrent| async move {
-                    eng.add(torrent, &kind).await.map_err(ApiFailure::Torrent)
+                    eng.add_with_catalog(torrent, &kind, None, Some(catalog))
+                        .await
+                        .map_err(ApiFailure::Torrent)
                 })
                 .await?;
             Ok(serde_json::to_value(ack).unwrap())
@@ -3118,6 +3227,173 @@ mod hot_path_tests {
         let rotated = AppBackend::initialize(&opts).await.unwrap();
         assert!(rotated.devices.list().is_empty());
         device_request(&rotated, true, third["token"].as_str(), "status", None, 401).await;
+    }
+
+    #[tokio::test]
+    async fn rescue_preserves_history_and_only_removes_the_original_after_a_successful_add() {
+        use crate::prowlarr::{InternalRelease, ReleaseSearchOutput};
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = backend(temp.path()).await;
+        let opts = DownloadOptions {
+            download_folder: temp.path().join("downloads").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let config = EngineConfig {
+            isolated: true,
+            stall_grace: Duration::from_millis(250),
+        };
+        let engine = TorrentEngine::start_with_config(temp.path(), opts.clone(), config.clone())
+            .await
+            .unwrap();
+        let state = Arc::get_mut(&mut app).unwrap();
+        state.engine = Some(engine.clone());
+        state.releases = Arc::new(ReleaseBroker::with_providers(
+            state.integrations.clone(),
+            Arc::new(|_, _, _| {
+                Box::pin(async {
+                    let items = ["a", "b", "c"]
+                        .into_iter()
+                        .map(|letter| {
+                            let hash = letter.repeat(40);
+                            InternalRelease {
+                                public: serde_json::from_value(
+                                    json!({"title":format!("Series {letter}"),"indexer":"Fixture"}),
+                                )
+                                .unwrap(),
+                                source_url: format!("magnet:?xt=urn:btih:{hash}"),
+                                indexer_id: 0,
+                                expected_hashes: HashMap::from([("v1".into(), hash)]),
+                                magnet_only: true,
+                            }
+                        })
+                        .collect();
+                    Ok(ReleaseSearchOutput {
+                        items,
+                        warnings: vec![],
+                    })
+                })
+            }),
+            Arc::new(|_, rel| {
+                Box::pin(async move {
+                    Ok(ResolvedTorrentSource {
+                        magnet_uri: Some(rel.source_url),
+                        ..Default::default()
+                    })
+                })
+            }),
+        ));
+        for (path, data) in [
+            ("1", json!({"id":1,"name":"Series"})),
+            ("1/seasons", json!([{"id":2,"number":1}])),
+        ] {
+            state.remote_cache.lock().entries.insert(
+                format!("https://api.tvmaze.com/shows/{path}"),
+                (Instant::now() + Duration::from_secs(120), data),
+            );
+        }
+        let original = "a".repeat(40);
+        // A loopback tracker keeps the isolated resolver waiting for metadata.
+        let body = json!({
+            "source": "tvmaze", "kind": "tv", "id": "1", "seasonId": "2",
+            "magnetUri": format!("magnet:?xt=urn:btih:{original}&tr=udp%3A%2F%2F127.0.0.1%3A1%2Fannounce"),
+        });
+        handle_api_post(
+            &app,
+            "/api/downloads",
+            body.as_object().unwrap(),
+            true,
+            AuthContext::PairingCode,
+        )
+        .await
+        .unwrap();
+        let current = || engine.list_torrents(10, 0).unwrap().items.remove(0);
+        assert!(!current().stalled);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(current().stalled, "{:?}", current());
+        engine.pause(&original).await.unwrap();
+        assert!(!current().stalled);
+        engine.resume(&original).await.unwrap();
+        assert!(!current().stalled);
+        let reference = engine.rescue_reference(&original).unwrap();
+        assert!(
+            engine
+                .replace(&original, ResolvedTorrentSource::default(), reference, true)
+                .await
+                .is_err()
+        );
+        assert_eq!(current().torrent_id, original);
+        assert!(Path::new(&current().download_location).exists());
+        for (id, index, delete) in [(original.clone(), 1, true), ("b".repeat(40), 2, false)] {
+            let path = PathBuf::from(current().download_location);
+            if !delete {
+                std::fs::write(path.join("partial.bin"), b"partial").unwrap();
+            }
+            let args = HashMap::from([("torrentId".into(), vec![id.clone()])]);
+            let found = handle_api_get(
+                &app,
+                "/api/downloads/rescue-releases",
+                &args,
+                true,
+                AuthContext::PairingCode,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found["items"][0]["alreadyTried"], true);
+            assert_eq!(found["items"][index - 1]["alreadyTried"], true);
+            assert_eq!(found["seasonNumber"], 1);
+            assert_eq!(found["items"][index]["alreadyTried"], false);
+            assert!(!found["items"].to_string().contains(&original));
+            let invalid = json!({"torrentId":id,"releaseId":found["items"][index]["releaseId"],"deleteFiles":"false"});
+            assert!(matches!(
+                handle_api_post(
+                    &app,
+                    "/api/downloads/rescue",
+                    invalid.as_object().unwrap(),
+                    true,
+                    AuthContext::PairingCode,
+                )
+                .await,
+                Err(ApiFailure::BadRequest(_))
+            ));
+            let mut payload = json!({"torrentId":id,"releaseId":found["items"][index-1]["releaseId"],"deleteFiles":delete});
+            assert!(matches!(
+                handle_api_post(
+                    &app,
+                    "/api/downloads/rescue",
+                    payload.as_object().unwrap(),
+                    true,
+                    AuthContext::PairingCode,
+                )
+                .await,
+                Err(ApiFailure::BadRequest(_))
+            ));
+            assert_eq!(current().torrent_id, id);
+            payload["releaseId"] = found["items"][index]["releaseId"].clone();
+            let ack = handle_api_post(
+                &app,
+                "/api/downloads/rescue",
+                payload.as_object().unwrap(),
+                true,
+                AuthContext::PairingCode,
+            )
+            .await
+            .unwrap();
+            assert_eq!(ack["deletedOldFiles"], delete);
+            assert_eq!(path.exists(), !delete);
+            if !delete {
+                assert_eq!(std::fs::read(path.join("partial.bin")).unwrap(), b"partial");
+            }
+            assert_eq!(engine.list_torrents(10, 0).unwrap().total, 1);
+        }
+        engine.close().await;
+        let restarted = TorrentEngine::start_with_config(temp.path(), opts, config)
+            .await
+            .unwrap();
+        let catalog = restarted.rescue_reference(&"c".repeat(40)).unwrap();
+        assert_eq!(catalog.tried_hashes.len(), 3);
+        assert_eq!(catalog.tried_release_titles, ["Series b", "Series c"]);
+        assert_eq!(catalog.season_number, Some(1));
+        restarted.close().await;
     }
 
     #[tokio::test]

@@ -29,7 +29,7 @@ async fn isolated(root: &Path, mode: &str) -> Arc<TorrentEngine> {
         seeding_mode: mode.into(),
         ..Default::default()
     };
-    TorrentEngine::start_with_config(root, settings, EngineConfig { isolated: true })
+    TorrentEngine::start_with_config(root, settings, EngineConfig::isolated())
         .await
         .unwrap()
 }

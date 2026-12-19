@@ -19,6 +19,7 @@ use crate::integration_settings::{IntegrationConfig, IntegrationSettings};
 use crate::prowlarr::{
     InternalRelease, ProwlarrClient, PublicRelease, ReleaseSearchOutput, ResolvedTorrentSource,
 };
+use crate::torrent_engine::DownloadCatalogRef;
 use crate::yts::YTSClient;
 
 const MAX_CHOICES: usize = 1000;
@@ -70,6 +71,19 @@ pub type ResolveProviderFn = Arc<
         + Sync,
 >;
 
+// Provider labels are public. Never use a tracker link as a display title.
+pub(crate) fn display_title(title: &str) -> &str {
+    let lower = title.to_ascii_lowercase();
+    if ["://", "magnet:", "passkey=", "apikey="]
+        .iter()
+        .any(|part| lower.contains(part))
+    {
+        ""
+    } else {
+        title
+    }
+}
+
 pub(crate) fn extract_poster_url(item: &Value) -> Option<String> {
     ["posterThumb", "poster"].into_iter().find_map(|key| {
         let url = item.get(key).and_then(Value::as_str)?.trim();
@@ -82,6 +96,8 @@ pub(crate) fn extract_poster_url(item: &Value) -> Option<String> {
 
 #[derive(Clone)]
 struct StoredChoice {
+    title: String,
+    season_number: Option<i64>,
     release: InternalRelease,
     binding: BindingKey,
     generation: String,
@@ -267,12 +283,17 @@ impl ReleaseBroker {
 
         let res = async {
             let poster = extract_poster_url(&item);
+            let title = display_title(item["title"].as_str().unwrap_or_default()).to_owned();
+            let season_number = season.as_ref().and_then(|s| s["number"].as_i64());
             let found = (self.search_fn)(config.clone(), item, season).await?;
             let _gen_guard = self.settings.lock_generation(&config.generation).await?;
             let mut st = self.state.lock();
             Self::prune(&mut st);
             let mut public_items = Vec::new();
-            for release in found.items.into_iter().take(200) {
+            for mut release in found.items.into_iter().take(200) {
+                if display_title(&release.public.title).is_empty() {
+                    release.public.title.clear();
+                }
                 while st.choices.len() >= MAX_CHOICES {
                     if let Some(evicted) = st.choice_order.first().cloned() {
                         st.choice_order.remove(0);
@@ -290,6 +311,8 @@ impl ReleaseBroker {
                 st.choices.insert(
                     release_id.clone(),
                     StoredChoice {
+                        title: title.clone(),
+                        season_number,
                         release,
                         binding: binding.clone(),
                         generation: config.generation.clone(),
@@ -331,6 +354,134 @@ impl ReleaseBroker {
         guard.disarm();
         let _ = tx.send(res.clone());
         res
+    }
+
+    pub(crate) fn rescue_items(
+        &self,
+        found: &ReleaseSearchResponse,
+        catalog: &DownloadCatalogRef,
+    ) -> Vec<Value> {
+        let st = self.state.lock();
+        found
+            .items
+            .iter()
+            .map(|item| {
+                let tried = !item.release.title.is_empty()
+                    && catalog
+                        .tried_release_titles
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&item.release.title))
+                    || st.choices.get(&item.release_id).is_some_and(|choice| {
+                        let matches =
+                            |h: &String| catalog.tried_hashes.contains(&h.to_ascii_lowercase());
+                        choice.release.expected_hashes.values().any(matches)
+                            || crate::magnets::parse_magnet_identities(
+                                &choice.release.source_url,
+                                16384,
+                            )
+                            .is_ok_and(|m| m.to_map().values().any(matches))
+                    });
+                let mut value = serde_json::to_value(item).unwrap();
+                value["alreadyTried"] = Value::Bool(tried);
+                value
+            })
+            .collect()
+    }
+
+    pub(crate) fn catalog(
+        &self,
+        id: &str,
+        binding: &BindingKey,
+    ) -> Result<DownloadCatalogRef, ApiFailure> {
+        if id.is_empty() || id.len() > 100 {
+            return Err(ApiFailure::BadRequest(
+                "Choose a release from the current search.".into(),
+            ));
+        }
+        let mut st = self.state.lock();
+        Self::prune(&mut st);
+        let choice = st
+            .choices
+            .get(id)
+            .filter(|c| &c.binding == binding)
+            .ok_or_else(|| {
+                ApiFailure::Integration(IntegrationError::new(
+                    "This release expired. Find releases again.",
+                    "expired_release",
+                    409,
+                ))
+            })?;
+        Ok(DownloadCatalogRef {
+            source: binding.0.clone(),
+            kind: binding.1.clone(),
+            id: binding.2.clone(),
+            season_id: binding.3.clone(),
+            receipt_id: binding.4.clone(),
+            title: choice.title.clone(),
+            season_number: choice.season_number,
+            release_title: choice.release.public.title.clone(),
+            ..Default::default()
+        })
+    }
+
+    // A rescue must run its own callback even when the same release is being
+    // submitted elsewhere. Each original has distinct history and file choices.
+    pub(crate) async fn submit_rescue<F, Fut>(
+        &self,
+        release_id: &str,
+        binding: BindingKey,
+        add_fn: F,
+    ) -> Result<AddTorrentAck, ApiFailure>
+    where
+        F: FnOnce(ResolvedTorrentSource) -> Fut,
+        Fut: Future<Output = Result<AddTorrentAck, ApiFailure>>,
+    {
+        let choice = {
+            let mut st = self.state.lock();
+            Self::prune(&mut st);
+            st.choices
+                .get(release_id)
+                .filter(|c| c.binding == binding)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiFailure::Integration(IntegrationError::new(
+                        "This release expired. Find releases again.",
+                        "expired_release",
+                        409,
+                    ))
+                })?
+        };
+        self.resolve_and_add(choice, add_fn).await
+    }
+
+    async fn resolve_and_add<F, Fut>(
+        &self,
+        choice: StoredChoice,
+        add_fn: F,
+    ) -> Result<AddTorrentAck, ApiFailure>
+    where
+        F: FnOnce(ResolvedTorrentSource) -> Fut,
+        Fut: Future<Output = Result<AddTorrentAck, ApiFailure>>,
+    {
+        if choice.generation != self.settings.config().await.generation {
+            return Err(ApiFailure::Integration(IntegrationError::new(
+                "Settings changed. Find releases again.",
+                "expired_release",
+                409,
+            )));
+        }
+        let mut torrent = (self.resolve_fn)(choice.config.clone(), choice.release.clone())
+            .await
+            .map_err(ApiFailure::Integration)?;
+        if torrent.poster.is_none() {
+            torrent.poster = choice.poster.clone();
+        }
+        let _gen_guard = self
+            .settings
+            .lock_generation(&choice.generation)
+            .await
+            .map_err(ApiFailure::Integration)?;
+        add_fn(torrent).await
     }
 
     pub async fn submit<F, Fut>(
@@ -419,28 +570,7 @@ impl ReleaseBroker {
             }
         });
 
-        let res = async {
-            if choice.generation != self.settings.config().await.generation {
-                return Err(ApiFailure::Integration(IntegrationError::new(
-                    "Settings changed. Find releases again.",
-                    "expired_release",
-                    409,
-                )));
-            }
-            let mut torrent = (self.resolve_fn)(choice.config.clone(), choice.release.clone())
-                .await
-                .map_err(ApiFailure::Integration)?;
-            if torrent.poster.is_none() {
-                torrent.poster = choice.poster.clone();
-            }
-            let _gen_guard = self
-                .settings
-                .lock_generation(&choice.generation)
-                .await
-                .map_err(ApiFailure::Integration)?;
-            add_fn(torrent).await
-        }
-        .await;
+        let res = self.resolve_and_add(choice, add_fn).await;
 
         {
             let mut st = self.state.lock();
