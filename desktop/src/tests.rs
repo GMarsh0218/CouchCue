@@ -623,6 +623,26 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
         assert_eq!(page, index);
     }
 
+    assert!(
+        api::fetch_devices(&state.desktop_origin, &state.code)
+            .unwrap()
+            .is_empty()
+    );
+
+    ureq::post(format!("{}/api/devices/pair", state.desktop_origin))
+        .header("X-Pairing-Code", state.code.as_str())
+        .send(r#"{"label":"Test phone"}"#)
+        .unwrap();
+    let devices = api::fetch_devices(&state.desktop_origin, &state.code).unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].label, "Test phone");
+    api::revoke_device(&state.desktop_origin, &state.code, &devices[0].device_id).unwrap();
+    assert!(
+        api::fetch_devices(&state.desktop_origin, &state.code)
+            .unwrap()
+            .is_empty()
+    );
+
     // Fetch & save integrations through the real loopback Axum API.
     let loaded = api::fetch_integrations(&state.desktop_origin, &state.code).unwrap();
     let payload = api::build_integrations_payload(
@@ -729,4 +749,14 @@ fn download_posters_allowlist_decode_and_render_without_strips_headlessly() {
             .is_some());
         assert!(rt.find(&format!("torrent-strip-{id_b}")).is_none());
     }
+}
+
+#[test]
+fn device_requests_are_limited_to_listing_and_revocation() {
+    assert!(api::is_allowed_request("GET", "/devices"));
+    assert!(api::is_allowed_request("POST", "/devices/revoke"));
+    for path in ["/devices", "/devices/pair", "/devices/forget"] {
+        assert!(!api::is_allowed_request("POST", path));
+    }
+    assert!(!api::is_allowed_request("GET", "/devices/revoke"));
 }

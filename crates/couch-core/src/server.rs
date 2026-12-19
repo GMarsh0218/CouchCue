@@ -36,6 +36,7 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio_util::sync::CancellationToken;
 use url::{Url, form_urlencoded};
 
+use crate::device_auth::{DeviceAuthStore, DeviceRecord, valid_id};
 use crate::embedded_dist::{get_embedded_asset, has_embedded_dist};
 use crate::errors::{ApiFailure, IntegrationError, TorrentError};
 use crate::integration_settings::IntegrationSettings;
@@ -95,7 +96,10 @@ fn rating_re() -> &'static Regex {
 
 pub fn post_body_limit(path: &str) -> Option<usize> {
     match path {
-        "/api/selections"
+        "/api/devices/pair"
+        | "/api/devices/revoke"
+        | "/api/devices/forget"
+        | "/api/selections"
         | "/api/inbox/remove"
         | "/api/downloads/recover-storage"
         | "/api/downloads/remove"
@@ -244,6 +248,7 @@ pub struct AppBackend {
     dist_dir: Option<PathBuf>,
     pub inbox_db_path: PathBuf,
     pub pairing_code: String,
+    devices: Arc<DeviceAuthStore>,
     pairing_digest: [u8; 32],
     hostname: String,
     pub integrations: Arc<IntegrationSettings>,
@@ -259,6 +264,11 @@ pub struct AppBackend {
     static_cache: Mutex<(HashMap<PathBuf, Arc<CachedStaticAsset>>, Vec<PathBuf>)>,
     remote_cache: Mutex<RemoteJsonCache>,
     poster_cache: Mutex<PosterCache>,
+}
+
+enum AuthContext {
+    PairingCode,
+    Device(DeviceRecord),
 }
 
 impl AppBackend {
@@ -329,6 +339,10 @@ impl AppBackend {
         Ok(Arc::new(Self {
             root: opts.root.clone(),
             dist_dir: opts.dist_dir.clone(),
+            devices: Arc::new(
+                DeviceAuthStore::open(&data_dir, &pairing_digest)
+                    .map_err(|e| format!("Could not open paired devices: {e}"))?,
+            ),
             data_dir,
             inbox_db_path,
             pairing_code,
@@ -1309,7 +1323,11 @@ impl AppBackend {
         Ok(json!({ "removed": true }))
     }
 
-    fn check_authorized(&self, headers: &HeaderMap, peer_ip: IpAddr) -> Result<(), Response> {
+    fn check_authorized(
+        &self,
+        headers: &HeaderMap,
+        peer_ip: IpAddr,
+    ) -> Result<AuthContext, Response> {
         let accepts_gz = accepts_gzip(headers);
         if let Some(origin_raw) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
             let origin_netloc = Url::parse(origin_raw)
@@ -1333,13 +1351,6 @@ impl AppBackend {
         }
 
         let now = Instant::now();
-        let provided = headers
-            .get("x-pairing-code")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let provided_digest = Sha256::digest(provided.as_bytes());
-        let matches = bool::from(provided_digest.as_slice().ct_eq(&self.pairing_digest));
-
         let mut failures = self.failures.lock();
         if let Some(attempts) = failures.get_mut(&peer_ip) {
             attempts.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
@@ -1350,19 +1361,34 @@ impl AppBackend {
                     accepts_gz,
                 ));
             }
-            if matches {
-                failures.remove(&peer_ip);
-            }
         }
-        if !matches {
-            failures.entry(peer_ip).or_default().push(now);
-            return Err(json_response(
-                StatusCode::UNAUTHORIZED,
-                &json!({ "error": "Enter the pairing code shown on your computer." }),
-                accepts_gz,
-            ));
+        let auth = if let Some(token) = headers.get("x-device-token") {
+            self.devices
+                .verify(token.as_bytes())
+                .map(AuthContext::Device)
+        } else {
+            let provided = headers
+                .get("x-pairing-code")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            bool::from(
+                Sha256::digest(provided.as_bytes())
+                    .as_slice()
+                    .ct_eq(&self.pairing_digest),
+            )
+            .then_some(AuthContext::PairingCode)
+        };
+        if let Some(auth) = auth {
+            failures.remove(&peer_ip);
+            return Ok(auth);
         }
-        Ok(())
+        failures.entry(peer_ip).or_default().push(now);
+        let error = if headers.contains_key("x-device-token") {
+            json!({"error":"This device is no longer paired. Enter the connection code from your computer.", "code":"device_revoked"})
+        } else {
+            json!({"error":"Enter the pairing code shown on your computer."})
+        };
+        Err(json_response(StatusCode::UNAUTHORIZED, &error, accepts_gz))
     }
 
     fn load_static_asset(
@@ -1734,14 +1760,15 @@ async fn handle_get(
     }
 
     if path.starts_with("/api/") {
-        if let Err(resp) = state.check_authorized(headers, peer_ip) {
-            return resp;
-        }
+        let auth = match state.check_authorized(headers, peer_ip) {
+            Ok(auth) => auth,
+            Err(resp) => return resp,
+        };
         let args = parse_query_map(query);
         if path == "/api/downloads/poster" {
             return handle_download_poster(state, &args, accepts_gz).await;
         }
-        let outcome = handle_api_get(state, path, &args, can_manage).await;
+        let outcome = handle_api_get(state, path, &args, can_manage, auth).await;
         return match outcome {
             Ok(val) => json_response(StatusCode::OK, &val, accepts_gz),
             Err(err) => api_failure_response(err, accepts_gz, false),
@@ -1806,9 +1833,22 @@ async fn handle_api_get(
     path: &str,
     args: &HashMap<String, Vec<String>>,
     can_manage: bool,
+    auth: AuthContext,
 ) -> Result<Value, ApiFailure> {
     match path {
+        "/api/devices" => {
+            if !can_manage {
+                return Err(ApiFailure::Forbidden(
+                    "Manage devices on the server PC.".into(),
+                ));
+            }
+            Ok(json!({"items":state.devices.list()}))
+        }
         "/api/status" => {
+            let (mode, current) = match auth {
+                AuthContext::Device(record) => ("device", Some(record)),
+                AuthContext::PairingCode => ("pairing_code", None),
+            };
             let ready = state.engine.as_ref().is_some_and(|e| e.is_ready());
             let err = state
                 .engine
@@ -1819,6 +1859,9 @@ async fn handle_api_get(
             Ok(json!({
                 "name": state.hostname,
                 "online": true,
+                "devicePairingAvailable": true,
+                "authMode": mode,
+                "currentDevice": current,
                 "torrentEngineReady": ready,
                 "torrentEngineError": err,
                 "canManageFolders": can_manage,
@@ -1933,9 +1976,10 @@ async fn handle_post(
             accepts_gz,
         );
     };
-    if let Err(resp) = state.check_authorized(headers, peer_ip) {
-        return resp;
-    }
+    let auth = match state.check_authorized(headers, peer_ip) {
+        Ok(auth) => auth,
+        Err(resp) => return resp,
+    };
     if state.stopping.load(Ordering::Acquire) {
         return json_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1991,7 +2035,7 @@ async fn handle_post(
         }
     };
 
-    let outcome = handle_api_post(state, path, &payload, can_manage).await;
+    let outcome = handle_api_post(state, path, &payload, can_manage, auth).await;
     match outcome {
         Ok(val) => json_response(StatusCode::OK, &val, accepts_gz),
         Err(err) => api_failure_response(err, accepts_gz, path == "/api/downloads"),
@@ -2003,8 +2047,64 @@ async fn handle_api_post(
     path: &str,
     payload: &Map<String, Value>,
     can_manage: bool,
+    auth: AuthContext,
 ) -> Result<Value, ApiFailure> {
     match path {
+        "/api/devices/pair" => {
+            if !matches!(auth, AuthContext::PairingCode) {
+                return Err(ApiFailure::Forbidden(
+                    "Use the connection code to pair a device.".into(),
+                ));
+            }
+            let label = match payload.get("label") {
+                None if payload.is_empty() => String::new(),
+                Some(Value::String(label)) if payload.len() == 1 => label.clone(),
+                _ => return Err(ApiFailure::BadRequest("Invalid device name.".into())),
+            };
+            let store = state.devices.clone();
+            let (record, token) = tokio::task::spawn_blocking(move || store.pair(&label))
+                .await
+                .map_err(|e| ApiFailure::Internal(e.to_string()))?
+                .map_err(ApiFailure::BadRequest)?;
+            let mut response = json!(record);
+            response["token"] = Value::String(token);
+            Ok(response)
+        }
+        "/api/devices/revoke" | "/api/devices/forget" => {
+            let forget = path == "/api/devices/forget";
+            let id = if forget {
+                if !payload.is_empty() {
+                    return Err(ApiFailure::BadRequest("Expected an empty object.".into()));
+                }
+                match auth {
+                    AuthContext::Device(device) => device.device_id,
+                    AuthContext::PairingCode => return Ok(json!({"forgotten":true})),
+                }
+            } else {
+                if !can_manage {
+                    return Err(ApiFailure::Forbidden(
+                        "Manage devices on the server PC.".into(),
+                    ));
+                }
+                payload
+                    .get("deviceId")
+                    .and_then(Value::as_str)
+                    .filter(|id| payload.len() == 1 && valid_id(id))
+                    .ok_or_else(|| ApiFailure::BadRequest("Invalid device ID.".into()))?
+                    .to_owned()
+            };
+            let store = state.devices.clone();
+            let target = id.clone();
+            tokio::task::spawn_blocking(move || store.revoke(&target))
+                .await
+                .map_err(|e| ApiFailure::Internal(e.to_string()))?
+                .map_err(|_| ApiFailure::Internal("Could not revoke device.".into()))?;
+            Ok(if forget {
+                json!({"forgotten":true})
+            } else {
+                json!({"revoked":true,"deviceId":id})
+            })
+        }
         "/api/options" => {
             let touches_folders = ["tvFolder", "moviesFolder", "downloadFolder"]
                 .iter()
@@ -2875,6 +2975,110 @@ mod hot_path_tests {
         opts.start_torrent_engine = false;
         opts.pairing_code = Some("Test99".into());
         AppBackend::initialize(&opts).await.unwrap()
+    }
+
+    async fn device_request(
+        state: &Arc<AppBackend>,
+        remote: bool,
+        token: Option<&str>,
+        path: &str,
+        body: Option<Value>,
+        expected: u16,
+    ) -> Value {
+        let peer = if remote {
+            "192.0.2.1:1234"
+        } else {
+            "127.0.0.1:1234"
+        };
+        let mut req = Request::builder()
+            .uri(format!("/api/{path}"))
+            .header("x-pairing-code", "Test99");
+        // A revoked token must win even if the code is valid.
+        if let Some(token) = token {
+            req = req.header("x-device-token", token);
+        }
+        let req = match body {
+            Some(body) => req.method("POST").body(Body::from(body.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let response = dispatch_request(
+            State(state.clone()),
+            ConnectInfo(peer.parse().unwrap()),
+            req,
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), expected, "{path}");
+        serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn remembered_device_lifecycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = backend(tmp.path()).await;
+        let empty = Some(json!({}));
+        let status = device_request(&state, true, None, "status", None, 200).await;
+        assert_eq!(status["authMode"], "pairing_code");
+        assert!(status["currentDevice"].is_null());
+        device_request(
+            &state,
+            true,
+            None,
+            "devices/pair",
+            Some(json!({"extra":true})),
+            400,
+        )
+        .await;
+        let paired = device_request(
+            &state,
+            true,
+            None,
+            "devices/pair",
+            Some(json!({"label":"  My\nphone "})),
+            200,
+        )
+        .await;
+        let token = paired["token"].as_str();
+        let db = Connection::open(state.data_dir.join("devices.sqlite3")).unwrap();
+        let hash: Vec<u8> = db
+            .query_row("SELECT token_hash FROM paired_devices", [], |r| r.get(0))
+            .unwrap();
+        assert!(hash == Sha256::digest(token.unwrap().as_bytes()).as_slice());
+        drop(db);
+        drop(state);
+        let state = backend(tmp.path()).await;
+        let status = device_request(&state, true, token, "status", None, 200).await;
+        assert_eq!(status["authMode"], "device");
+        assert_eq!(status["currentDevice"]["label"], "Myphone");
+        device_request(&state, true, token, "devices/pair", empty.clone(), 403).await;
+        device_request(&state, true, token, "devices", None, 403).await;
+        let listed = device_request(&state, false, None, "devices", None, 200).await;
+        assert_eq!(listed["items"][0].as_object().unwrap().len(), 4);
+        assert!(!listed.to_string().contains(token.unwrap()));
+        let target = Some(json!({"deviceId":paired["deviceId"]}));
+        device_request(&state, true, token, "devices/revoke", target.clone(), 403).await;
+        device_request(&state, false, None, "devices/revoke", target, 200).await;
+        assert_eq!(
+            device_request(&state, true, token, "status", None, 401).await["code"],
+            "device_revoked"
+        );
+        let second = device_request(&state, true, None, "devices/pair", empty.clone(), 200).await;
+        let token = second["token"].as_str();
+        device_request(&state, true, token, "devices/forget", empty.clone(), 200).await;
+        device_request(&state, true, token, "status", None, 401).await;
+        let third = device_request(&state, true, None, "devices/pair", empty, 200).await;
+        drop(state);
+        let mut opts = ServerOptions::for_root(tmp.path().to_owned());
+        opts.start_torrent_engine = false;
+        opts.pairing_code = Some("Changed88".into());
+        let rotated = AppBackend::initialize(&opts).await.unwrap();
+        assert!(rotated.devices.list().is_empty());
+        device_request(&rotated, true, third["token"].as_str(), "status", None, 401).await;
     }
 
     #[tokio::test]

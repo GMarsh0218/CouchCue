@@ -40,3 +40,20 @@
 .settings-credits { max-width: 640px; }
 .settings-credits p { line-height: 1.7; color: var(--muted); }
 .settings-credits a { text-decoration: underline; text-underline-offset: 3px; color: var(--green); }
+
+.paired-devices {
+  margin-top: 24px;
+  border-top: 1px solid var(--border-card);
+  overflow-wrap: anywhere;
+}
+.device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 0;
+}
+.device-row + .device-row { border-top: 1px solid var(--border-card); }
+.device-row > * { min-width: 0; }
+.paired-devices p:not(.error-text) { color: var(--muted); margin: 5px 0; font-size: 14px; }

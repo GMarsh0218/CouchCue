@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { IntegrationSettings } from './IntegrationSettings';
+import { PairedDevices } from './PairedDevices';
 import './settings.css';
 
 function TMDBLogo() {
@@ -10,7 +11,7 @@ function TMDBLogo() {
 const settingsTabs = [['connections', 'Connections'], ['folders', 'Folders'], ['downloads', 'Downloads'], ['credits', 'Credits']];
 
 const defaults = { tvFolder: '', moviesFolder: '', downloadFolder: '', downloadLimitKiB: 0, uploadLimitKiB: 0, maxDownloads: 3, seedingMode: 'ratio', seedRatio: 1 };
-export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolders = false, onIntegrationsChanged }) {
+export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolders = false, onIntegrationsChanged, deviceStatus, onForget, onDisconnect }) {
   const [tab, setTab] = useState('connections');
   function tabKeyDown(event, index) {
     let next;
@@ -66,6 +67,7 @@ export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolder
     <div className="settings-tabs" role="tablist" aria-label="Settings categories">{settingsTabs.map(([id, label], index) => <button key={id} type="button" role="tab" id={`settings-tab-${id}`} aria-controls={`settings-panel-${id}`} aria-selected={tab === id} tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)} onKeyDown={event => tabKeyDown(event, index)}>{label}</button>)}</div>
     <div role="tabpanel" id="settings-panel-connections" aria-labelledby="settings-tab-connections" hidden={tab !== 'connections'} tabIndex={0}>
       <IntegrationSettings api={api} canManageIntegrations={canManageFolders} onSaved={onIntegrationsChanged}/>
+      {deviceStatus?.devicePairingAvailable && <PairedDevices api={api} status={deviceStatus} onForget={onForget} onDisconnect={onDisconnect}/>}
     </div>
     <div className="settings-credits" role="tabpanel" id="settings-panel-credits" aria-labelledby="settings-tab-credits" hidden={tab !== 'credits'} tabIndex={0}>
       <h3>Credits</h3>

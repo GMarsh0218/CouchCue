@@ -528,6 +528,13 @@ function useTheme() {
   return { isDark, toggleTheme };
 }
 
+function deviceName() {
+  const ua = navigator.userAgent;
+  const system = ['iPhone', 'iPad', 'Android', 'Windows', 'Macintosh', 'Linux'].find(name => ua.includes(name));
+  const browser = /Edg/.test(ua) ? 'Edge' : /Firefox|FxiOS/.test(ua) ? 'Firefox' : /Chrome|CriOS/.test(ua) ? 'Chrome' : /Safari/.test(ua) ? 'Safari' : '';
+  return [system, browser].filter(Boolean).join(' · ') || 'This browser';
+}
+
 function App() {
   const [showAdvanced, setShowAdvanced] = useState(() => {
     try { return localStorage.getItem('couch-downloads-advanced') === '1'; } catch { return false; }
@@ -537,14 +544,21 @@ function App() {
     try { localStorage.setItem('couch-downloads-advanced', checked ? '1' : '0'); } catch {}
   }, []);
   const { isDark, toggleTheme } = useTheme();
-  const [code, setCode] = useState(() => sessionStorage.getItem('couch-code') || '');
+  const [auth, setAuth] = useState(() => {
+    const token = localStorage.getItem('couch-device-token');
+    return token ? { token } : { pairingCode: sessionStorage.getItem('couch-code') };
+  });
+  const [remember, setRemember] = useState(false);
+  const [label, setLabel] = useState(deviceName);
+  const [deviceStatus, setDeviceStatus] = useState(null);
+  const code = auth.token ? 'device' : auth.pairingCode || '';
   const [codeInput, setCodeInput] = useState('');
   const [pairOpen, setPairOpen] = useState(false);
   const [pairError, setPairError] = useState('');
   const [pairing, setPairing] = useState(false);
   const [computer, setComputer] = useState('');
   const [reconnecting, setReconnecting] = useState(false);
-  const currentCode = useRef(code);
+  const currentAuth = useRef(auth);
   const [view, setView] = useState('discover');
   const [query, setQuery] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
@@ -601,15 +615,23 @@ function App() {
     if (!connected) { setSelected(null); setView('discover'); }
   }, [connected]);
 
-  const api = useCallback(async (path, options = {}, pairingCode = currentCode.current) => {
-    const response = await fetch(`/api${path}`, { ...options, headers: { 'Content-Type': 'application/json', 'X-Pairing-Code': pairingCode, ...options.headers } });
-    if (response.status === 401 && pairingCode === currentCode.current && !options.signal?.aborted) {
-      currentCode.current = '';
-      sessionStorage.removeItem('couch-code');
-      clearCaches();
-      setCode(''); setComputer(''); setReconnecting(false); setPairOpen(true);
+  const disconnect = useCallback((message = '') => {
+    currentAuth.current = {};
+    sessionStorage.removeItem('couch-code');
+    localStorage.removeItem('couch-device-token');
+    clearCaches();
+    setAuth(currentAuth.current); setComputer(''); setDeviceStatus(null); setReconnecting(false);
+    setItems([]); setInbox([]); setRemember(false); setPairError(message); setPairOpen(Boolean(message));
+  }, [clearCaches]);
+
+  const api = useCallback(async (path, options = {}, credentials = currentAuth.current) => {
+    const startedWith = currentAuth.current;
+    const header = credentials.token ? { 'X-Device-Token': credentials.token } : { 'X-Pairing-Code': credentials.pairingCode || '' };
+    const response = await fetch(`/api${path}`, { ...options, headers: { 'Content-Type': 'application/json', ...header, ...options.headers } });
+    const data = response.status === 401 ? await response.json().catch(() => ({})) : await response.json();
+    if (response.status === 401 && startedWith === currentAuth.current && !options.signal?.aborted) {
+      disconnect(data.error || 'Enter the connection code from your computer.');
     }
-    const data = await response.json();
     if (!response.ok) {
       const error = new Error(data.error || 'Something went wrong. Please try again.');
       error.code = data.code;
@@ -617,7 +639,7 @@ function App() {
       throw error;
     }
     return data;
-  }, [clearCaches]);
+  }, [disconnect]);
 
   useEffect(() => {
     if (!code) return;
@@ -626,19 +648,19 @@ function App() {
     async function checkConnection() {
       try {
         const data = await api('/status', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) });
-        if (active && currentCode.current === code) {
-          setReconnecting(false); setComputer(data.name); setCanManageFolders(data.canManageFolders === true);
+        if (active && currentAuth.current === auth) {
+          setDeviceStatus(data); setReconnecting(false); setComputer(data.name); setCanManageFolders(data.canManageFolders === true);
           setEngineReady(data.torrentEngineReady === true);
           setEngineError(data.torrentEngineError || 'Downloads are unavailable. Restart Couch Cue on your computer and try again.');
         }
-      } catch { if (active && currentCode.current === code) setReconnecting(true); }
+      } catch { if (active && currentAuth.current === auth) setReconnecting(true); }
     }
     function onVisibility() { if (!document.hidden && active) checkConnection(); }
     checkConnection();
     const timer = setInterval(() => { if (!document.hidden) checkConnection(); }, 10000);
     document.addEventListener('visibilitychange', onVisibility);
     return () => { active = false; document.removeEventListener('visibilitychange', onVisibility); controller.abort(); clearInterval(timer); };
-  }, [api, code]);
+  }, [api, auth, code]);
 
   // Discover catalog: starts in parallel with /api/status on initial load and caches completed pages across view/tab switches.
   useEffect(() => {
@@ -761,14 +783,33 @@ function App() {
   async function pair(e) {
     e.preventDefault(); e.currentTarget.elements.namedItem('pair-code')?.blur(); setPairError(''); setPairing(true);
     try {
-      const value = codeInput.trim();
-      const data = await api('/status', {}, value);
+      let credentials = { pairingCode: codeInput.trim() };
+      if (remember) {
+        const result = await api('/devices/pair', { method: 'POST', body: JSON.stringify({ label }) }, credentials);
+        if (!result.token) throw new Error('Could not remember this device. Try again.');
+        credentials = { token: result.token };
+      }
+      const data = await api('/status', {}, credentials);
+      if (remember) {
+        localStorage.setItem('couch-device-token', credentials.token);
+        sessionStorage.removeItem('couch-code');
+      } else {
+        sessionStorage.setItem('couch-code', credentials.pairingCode);
+        localStorage.removeItem('couch-device-token');
+      }
+      clearCaches();
+      currentAuth.current = credentials;
+      setDeviceStatus(data); setAuth(credentials); setRemember(false);
       setCanManageFolders(data.canManageFolders === true); setEngineReady(data.torrentEngineReady === true); setEngineError(data.torrentEngineError || 'Downloads are unavailable. Restart Couch Cue on your computer and try again.');
-      currentCode.current = value;
-      sessionStorage.setItem('couch-code', value); setCode(value); setComputer(data.name); setReconnecting(false); setPairOpen(false); setCodeInput('');
+      setComputer(data.name); setReconnecting(false); setPairOpen(false); setCodeInput('');
     } catch (err) { setPairError(err.message); }
     finally { setPairing(false); }
   }
+  async function forget() {
+    await api('/devices/forget', { method: 'POST', body: '{}' });
+    disconnect();
+  }
+
   const openItem = useCallback(item => {
     setSelected(item); setSeasons([]); setSeasonId(item.season?.id || ''); setSeasonError('');
     setSeasonRetry(0); setSeasonsLoading(item.kind === 'tv'); setSent(false); setSendError('');
@@ -807,7 +848,7 @@ function App() {
     <header className="header"><a href={connected ? "/" : undefined} className="brand" aria-label="Couch Cue home"><img className="brand-icon" src="/couch-cue.svg" width="37" height="37" alt=""/>Couch<span className="brand-light">Cue</span><span className="brand-dot">®</span></a><nav aria-label="Main navigation"><button disabled={!connected} className={view === 'discover' ? 'nav-active' : ''} onClick={() => changeView('discover')}>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'nav-active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox" size={17}/>Inbox</button><button disabled={!connected} className={view === 'torrents' ? 'nav-active' : ''} onClick={() => changeView('torrents')}><Icon name="download" size={17}/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'nav-active' : ''} onClick={() => changeView('options')}>Settings</button></nav><div className="header-actions"><button className={`connection ${computer && !reconnecting ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{reconnecting ? 'Reconnecting…' : computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button><button type="button" className="theme-toggle" aria-label="Dark mode" aria-pressed={isDark} title={isDark ? 'Switch to light mode' : 'Switch to dark mode'} onClick={toggleTheme}><Icon name={isDark ? 'sun' : 'moon'} size={17}/></button></div></header>
     <main>
       {reconnecting && !selected && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}
-      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage showAdvanced={showAdvanced} toggleAdvanced={toggleAdvanced} api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches}/> : view === 'torrents' ? <DownloadsPage showAdvanced={showAdvanced} api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
+      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage showAdvanced={showAdvanced} toggleAdvanced={toggleAdvanced} api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches} deviceStatus={deviceStatus} onForget={forget} onDisconnect={disconnect}/> : view === 'torrents' ? <DownloadsPage showAdvanced={showAdvanced} api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
       {view === 'discover' ? <>
         <form className="search" onSubmit={e => { e.preventDefault(); searchRef.current?.blur(); setSearchQuery(query.trim()); setPage(1); setCatalogRefresh(r => r + 1); }}><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="Search movies and TV shows…" aria-label="Search movies and TV shows" enterKeyHint="search" maxLength={200}/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); setSearchQuery(''); setPage(1); }}><Icon name="close" size={17}/></button>}<button className="search-submit" aria-label="Search">Search<Icon name="arrow" size={18}/></button></form>
         <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => { setKind(value); setFilters(current => ({ ...current, genre: '' })); setPage(1); }}>{label}</button>)}</div><label className="sort"><span>Sort by</span><select aria-label="Sort results" aria-describedby={sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) ? 'catalog-sort-scope' : undefined} value={sort} onChange={e => { setSort(e.target.value); setPage(1); }}><option value="popular">Catalog order</option><option value="rating">{kind === 'movie' && !searchQuery ? 'Top rated' : 'Rating (loaded)'}</option><option value="newest">{kind === 'movie' && !searchQuery ? 'Newest release' : 'Year (loaded)'}</option></select></label></div>
@@ -837,7 +878,24 @@ function App() {
     <footer><span className="footer-brand">CouchCue</span><a className="footer-github" href="https://github.com/GMarsh0218/CouchCue" target="_blank" rel="noreferrer" aria-label="CouchCue on GitHub" title="CouchCue on GitHub"><Icon name="github" size={22}/></a></footer>
     <div className="mobile-nav"><button disabled={!connected} className={view === 'discover' ? 'active' : ''} onClick={() => { changeView('discover'); window.scrollTo({top: 0, behavior: 'smooth'}); }}><Icon name="search"/>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox"/>Inbox</button><button disabled={!connected} className={view === 'torrents' ? 'active' : ''} onClick={() => changeView('torrents')}><Icon name="download"/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'active' : ''} onClick={() => changeView('options')}><Icon name="computer"/>Settings</button></div>
 
-    {pairOpen && <Dialog onClose={() => setPairOpen(false)} label="Connect your computer"><span className="dialog-symbol"><Icon name="computer" size={32}/></span><h2>{computer ? 'Computer connected' : 'Connect to your computer'}</h2><p>Enter the connection code shown in Couch Cue on your computer. Keep both devices on the same Wi-Fi network.</p>{computer && <div className="paired-note"><span className="status-dot"/> Connected to <b>{computer}</b></div>}<form onSubmit={pair}><label htmlFor="pair-code">Connection code</label><input id="pair-code" autoComplete="off" autoCapitalize="none" spellCheck="false" value={codeInput} onChange={e => setCodeInput(e.target.value)} placeholder="Enter connection code" required/><small>This browser remembers the code until the session ends.</small>{pairError && <p className="error-text" role="alert">{pairError}</p>}<button className="primary full" disabled={pairing}>{pairing ? 'Connecting…' : 'Connect'}<Icon name="arrow" size={18}/></button></form>{computer && <button className="disconnect" onClick={() => { currentCode.current = ''; sessionStorage.removeItem('couch-code'); clearCaches(); setCode(''); setComputer(''); setReconnecting(false); setItems([]); setInbox([]); setPairOpen(false); }}>Disconnect this browser</button>}</Dialog>}
+    {pairOpen && <Dialog onClose={() => setPairOpen(false)} label="Connect your computer"><span className="dialog-symbol"><Icon name="computer" size={32}/></span><h2>{computer ? 'Computer connected' : 'Connect to your computer'}</h2><p>Enter the connection code shown in Couch Cue on your computer. Keep both devices on the same Wi-Fi network.</p>{computer && <div className="paired-note"><span className="status-dot"/> Connected to <b>{computer}</b></div>}
+      {auth.token && computer ? <p className="device-label">{deviceStatus?.currentDevice?.label}</p> :
+        <form onSubmit={pair}>
+          <label htmlFor="pair-code">Connection code</label>
+          <input id="pair-code" autoComplete="off" autoCapitalize="none" spellCheck="false" value={codeInput} onChange={e => setCodeInput(e.target.value)} placeholder="Enter connection code" required/>
+          <label className="remember-device"><input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)}/>Remember this device</label>
+          {remember ? <>
+            <label htmlFor="device-name">Device name</label>
+            <input id="device-name" maxLength={60} value={label} onChange={e => setLabel(e.target.value)} placeholder="Paired device"/>
+            <small>Only use this on a private device. This browser will stay connected.</small>
+          </> : <small>This browser remembers the code until the session ends.</small>}
+          <button className="primary full" disabled={pairing}>{pairing ? 'Connecting…' : 'Connect'}<Icon name="arrow" size={18}/></button>
+        </form>}
+      {pairError && <p className="error-text" role="alert">{pairError}</p>}
+      {computer && <button className="disconnect" disabled={pairing} onClick={() => auth.token ? forget().catch(err => setPairError(err.message)) : disconnect()}>
+        {auth.token ? 'Forget this device' : 'Disconnect this browser'}
+      </button>}
+    </Dialog>}
     {connected && selected && <Dialog wide label={selected.title} onClose={() => { if (!sending && !downloadSending) setSelected(null); }}><div className="detail-poster"><Poster item={selected} variant="detail" priority/></div><div className="detail-content">{reconnecting && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}<div className="eyebrow">{selected.kind === 'tv' ? 'TV SHOW' : 'FILM'}</div><h2>{selected.title}</h2><div className="detail-meta">{selected.year || 'Year unknown'}{selected.runtime > 0 && <> · {selected.runtime} min{selected.kind === 'tv' ? ' / episode' : ''}</>}{selected.rating > 0 && <span className="detail-rating">★ {Number(selected.rating).toFixed(1)}</span>}</div><div className="genre-list">{selected.genres?.map(g => <span key={g}>{g}</span>)}</div><p className="synopsis">{selected.summary || 'The catalog hasn’t added a synopsis for this title yet.'}</p>{selected.imdbId && <a className="imdb-link" href={`https://www.imdb.com/title/${selected.imdbId}/`} target="_blank" rel="noreferrer">View on IMDb ↗</a>}{selected.kind === 'tv' && <div className="season-picker">
   <label htmlFor="season-select">Choose a season</label>
   <select id="season-select" value={seasonId} disabled={seasonsLoading || sending || downloadSending} onChange={e => changeSeason(e.target.value)}>

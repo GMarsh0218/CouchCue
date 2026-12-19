@@ -117,9 +117,17 @@ explicitly empty value, locks that field in Settings.
 If Windows Firewall prompts, allow `Couch Cue.exe` (or `couch-server.exe`) on
 private networks. Your computer must stay awake. Use its Wi-Fi/Ethernet IPv4
 address, not localhost or a VPN adapter, from your phone; guest network isolation
-can prevent access. Pairing codes are kept in browser session storage and on the
-computer. Rotate the code by restarting with `--pairing-code` and pair browsers
-again. HTTP on the home network is unencrypted. Do not forward port 8765 publicly.
+can prevent access. By default, the browser keeps the connection code only for
+the session. On a private phone or computer, select **Remember this device** in
+**Connect computer** and optionally edit the device name. The browser saves a
+device token in local storage and discards the code. The server stores token
+hashes, names and pairing and activity times in `devices.sqlite3` in the data directory.
+
+On the server PC, open **Settings → Connections → Paired devices** to revoke
+access. On a phone, choose **Forget this device** in Connections or the
+connection dialog to sign out and revoke that browser. Restarting with a
+different pairing code (for example, using `--pairing-code`) invalidates all
+remembered devices. HTTP on the home network is unencrypted. Do not forward port 8765 publicly.
 
 ## Catalog and Prowlarr connections
 

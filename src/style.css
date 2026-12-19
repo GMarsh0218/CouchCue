@@ -311,6 +311,10 @@ footer { max-width: 1440px; margin: auto; display: flex; align-items: center; ju
 .dialog form { margin-top: 25px; }
 .dialog form label { font-size: 12px; font-weight: 550; color: var(--green); }
 .dialog form input, .dialog form select { display: block; width: 100%; margin: 9px 0 7px; border: 1px solid var(--border-input); border-radius: 5px; padding: 13px 12px; background: var(--card); min-width: 0; font-size: 12px; color: var(--green); }
+.dialog form .remember-device { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+.dialog form .remember-device input { width: 18px; height: 18px; margin: 0; accent-color: var(--primary-fill); }
+.dialog .device-label { overflow-wrap: anywhere; }
+.dialog form #device-name { font-size: 16px; }
 .dialog form input::placeholder { color: var(--placeholder); }
 .dialog small { font-size: 12px; color: var(--muted); line-height: 1.5; }
 .full { width: 100%; }

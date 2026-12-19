@@ -475,6 +475,9 @@ pub struct AppState {
     pub toast: String,
     pub window_focused: bool,
 
+    pub devices: Vec<couch_core::device_auth::DeviceRecord>,
+    pub devices_busy: bool,
+    pub devices_error: String,
     pub connections: ConnectionsForm,
     pub options: OptionsForm,
     /// Last persisted options snapshot returned by the server (kept separate from the editable
@@ -509,6 +512,9 @@ impl AppState {
             open_dropdown: None,
             toast: String::new(),
             window_focused: true,
+            devices: Vec::new(),
+            devices_busy: false,
+            devices_error: String::new(),
             connections: ConnectionsForm::default(),
             options: OptionsForm::default(),
             saved_options: None,
@@ -648,12 +654,39 @@ impl AppState {
         if !self.ready || self.shutting_down {
             return;
         }
+        self.update_devices(None);
         if self.connections.snapshot.is_none() && !self.connections.loading {
             self.load_connections();
         }
         if !self.options.loaded && !self.options.loading {
             self.load_options();
         }
+    }
+
+    pub fn update_devices(&mut self, revoke: Option<String>) {
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        if self.devices_busy || !self.ready || self.shutting_down {
+            return;
+        }
+        self.devices_busy = true;
+        self.devices_error.clear();
+        let origin = self.desktop_origin.clone();
+        let code = self.code.clone();
+        let _ = rune::task::spawn("update devices", move || {
+            let result = revoke
+                .as_deref()
+                .map_or(Ok(()), |id| api::revoke_device(&origin, &code, id))
+                .and_then(|_| api::fetch_devices(&origin, &code));
+            handle.update(move |s, _| {
+                s.devices_busy = false;
+                match result {
+                    Ok(items) => s.devices = items,
+                    Err(err) => s.devices_error = err,
+                }
+            });
+        });
     }
 
     pub fn load_connections(&mut self) {
