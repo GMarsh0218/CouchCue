@@ -39,6 +39,7 @@ use url::{Url, form_urlencoded};
 use crate::device_auth::{DeviceAuthStore, DeviceRecord, valid_id};
 use crate::embedded_dist::{get_embedded_asset, has_embedded_dist};
 use crate::errors::{ApiFailure, IntegrationError, TorrentError};
+use crate::guest_invites::{GuestInviteRecord, GuestInviteStore};
 use crate::integration_settings::IntegrationSettings;
 use crate::library_index::{LibraryIndex, Request as LibraryRequest};
 use crate::magnets::tv_magnet;
@@ -100,6 +101,11 @@ pub fn post_body_limit(path: &str) -> Option<usize> {
         "/api/devices/pair"
         | "/api/devices/revoke"
         | "/api/devices/forget"
+        | "/api/invites"
+        | "/api/invites/revoke"
+        | "/api/suggestions"
+        | "/api/suggestions/approve"
+        | "/api/suggestions/deny"
         | "/api/selections"
         | "/api/inbox/remove"
         | "/api/downloads/recover-storage"
@@ -228,9 +234,7 @@ impl ServerOptions {
             .and_then(|s| s.parse::<u16>().ok())
             .filter(|&p| p >= 1)
             .unwrap_or(8765);
-        let pairing_code = std::env::var("PAIRING_CODE")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let pairing_code = std::env::var("PAIRING_CODE").ok().filter(|s| !s.is_empty());
         Self {
             root,
             data_dir: None,
@@ -254,6 +258,9 @@ pub struct AppBackend {
     pub inbox_db_path: PathBuf,
     pub pairing_code: String,
     devices: Arc<DeviceAuthStore>,
+    guest_invites: Arc<GuestInviteStore>,
+    lan_base_url: OnceLock<String>,
+    lan_error: OnceLock<String>,
     pairing_digest: [u8; 32],
     hostname: String,
     pub integrations: Arc<IntegrationSettings>,
@@ -264,16 +271,25 @@ pub struct AppBackend {
     inbox: Arc<AsyncMutex<Connection>>,
     options: Arc<Mutex<DownloadOptions>>,
     options_lock: AsyncMutex<()>,
-    failures: Mutex<HashMap<(IpAddr, bool), Vec<Instant>>>,
+    suggestion_submissions: Mutex<HashMap<String, Vec<Instant>>>,
+    failures: Mutex<HashMap<(IpAddr, AuthKind), Vec<Instant>>>,
     dist_root: OnceLock<PathBuf>,
     static_cache: Mutex<(HashMap<PathBuf, Arc<CachedStaticAsset>>, Vec<PathBuf>)>,
     remote_cache: Mutex<RemoteJsonCache>,
     poster_cache: Mutex<PosterCache>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AuthKind {
+    PairingCode,
+    Device,
+    Guest,
+}
+
 enum AuthContext {
     PairingCode,
     Device(DeviceRecord),
+    Guest(GuestInviteRecord),
 }
 
 impl AppBackend {
@@ -349,6 +365,12 @@ impl AppBackend {
                 DeviceAuthStore::open(&data_dir, &pairing_digest)
                     .map_err(|e| format!("Could not open paired devices: {e}"))?,
             ),
+            guest_invites: Arc::new(
+                GuestInviteStore::open(&data_dir, &pairing_digest)
+                    .map_err(|e| format!("Could not open suggestion links: {e}"))?,
+            ),
+            lan_base_url: OnceLock::new(),
+            lan_error: OnceLock::new(),
             data_dir,
             inbox_db_path,
             pairing_code,
@@ -363,6 +385,7 @@ impl AppBackend {
             library_index: LibraryIndex::new(&initial_options, opts.discover_media_libraries),
             options: Arc::new(Mutex::new(initial_options)),
             options_lock: AsyncMutex::new(()),
+            suggestion_submissions: Mutex::new(HashMap::new()),
             failures: Mutex::new(HashMap::new()),
             dist_root: OnceLock::new(),
             static_cache: Mutex::new((HashMap::new(), Vec::new())),
@@ -417,7 +440,10 @@ impl AppBackend {
         }
     }
 
-    pub async fn save_options(&self, payload: &Map<String, Value>) -> Result<DownloadOptions, ApiFailure> {
+    pub async fn save_options(
+        &self,
+        payload: &Map<String, Value>,
+    ) -> Result<DownloadOptions, ApiFailure> {
         let known = [
             "tvFolder",
             "moviesFolder",
@@ -429,7 +455,9 @@ impl AppBackend {
             "seedRatio",
         ];
         if payload.keys().any(|k| !known.contains(&k.as_str())) {
-            return Err(ApiFailure::BadRequest("Unknown download setting.".to_string()));
+            return Err(ApiFailure::BadRequest(
+                "Unknown download setting.".to_string(),
+            ));
         }
 
         let _lock = self.options_lock.lock().await;
@@ -439,9 +467,11 @@ impl AppBackend {
         for (key, val) in payload {
             match key.as_str() {
                 "tvFolder" => {
-                    let s = val
-                        .as_str()
-                        .ok_or_else(|| ApiFailure::BadRequest("Select an existing folder on the server PC.".to_string()))?;
+                    let s = val.as_str().ok_or_else(|| {
+                        ApiFailure::BadRequest(
+                            "Select an existing folder on the server PC.".to_string(),
+                        )
+                    })?;
                     next.tv_folder = if s.is_empty() {
                         String::new()
                     } else {
@@ -449,9 +479,11 @@ impl AppBackend {
                     };
                 }
                 "moviesFolder" => {
-                    let s = val
-                        .as_str()
-                        .ok_or_else(|| ApiFailure::BadRequest("Select an existing folder on the server PC.".to_string()))?;
+                    let s = val.as_str().ok_or_else(|| {
+                        ApiFailure::BadRequest(
+                            "Select an existing folder on the server PC.".to_string(),
+                        )
+                    })?;
                     next.movies_folder = if s.is_empty() {
                         String::new()
                     } else {
@@ -459,40 +491,53 @@ impl AppBackend {
                     };
                 }
                 "downloadFolder" => {
-                    let s = val
-                        .as_str()
-                        .ok_or_else(|| ApiFailure::BadRequest("Select an existing folder on the server PC.".to_string()))?;
+                    let s = val.as_str().ok_or_else(|| {
+                        ApiFailure::BadRequest(
+                            "Select an existing folder on the server PC.".to_string(),
+                        )
+                    })?;
                     next.download_folder = checked_folder(s).map_err(ApiFailure::BadRequest)?;
                 }
                 "downloadLimitKiB" => {
-                    let n = strict_int(val).filter(|&v| (0..=2_097_151).contains(&v)).ok_or_else(|| {
-                        ApiFailure::BadRequest(
-                            "downloadLimitKiB must be a whole number between 0 and 2097151.".to_string(),
-                        )
-                    })?;
+                    let n = strict_int(val)
+                        .filter(|&v| (0..=2_097_151).contains(&v))
+                        .ok_or_else(|| {
+                            ApiFailure::BadRequest(
+                                "downloadLimitKiB must be a whole number between 0 and 2097151."
+                                    .to_string(),
+                            )
+                        })?;
                     next.download_limit_ki_b = n;
                 }
                 "uploadLimitKiB" => {
-                    let n = strict_int(val).filter(|&v| (0..=2_097_151).contains(&v)).ok_or_else(|| {
-                        ApiFailure::BadRequest(
-                            "uploadLimitKiB must be a whole number between 0 and 2097151.".to_string(),
-                        )
-                    })?;
+                    let n = strict_int(val)
+                        .filter(|&v| (0..=2_097_151).contains(&v))
+                        .ok_or_else(|| {
+                            ApiFailure::BadRequest(
+                                "uploadLimitKiB must be a whole number between 0 and 2097151."
+                                    .to_string(),
+                            )
+                        })?;
                     next.upload_limit_ki_b = n;
                 }
                 "maxDownloads" => {
-                    let n = strict_int(val).filter(|&v| (1..=100).contains(&v)).ok_or_else(|| {
-                        ApiFailure::BadRequest(
-                            "maxDownloads must be a whole number between 1 and 100.".to_string(),
-                        )
-                    })?;
+                    let n = strict_int(val)
+                        .filter(|&v| (1..=100).contains(&v))
+                        .ok_or_else(|| {
+                            ApiFailure::BadRequest(
+                                "maxDownloads must be a whole number between 1 and 100."
+                                    .to_string(),
+                            )
+                        })?;
                     next.max_downloads = n;
                 }
                 "seedingMode" => {
                     let s = val
                         .as_str()
                         .filter(|s| matches!(*s, "ratio" | "unlimited" | "stop"))
-                        .ok_or_else(|| ApiFailure::BadRequest("Choose a valid seeding mode.".to_string()))?;
+                        .ok_or_else(|| {
+                            ApiFailure::BadRequest("Choose a valid seeding mode.".to_string())
+                        })?;
                     next.seeding_mode = s.to_string();
                 }
                 "seedRatio" => {
@@ -500,12 +545,17 @@ impl AppBackend {
                         .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1000.0)
                         .ok_or_else(|| {
                             ApiFailure::BadRequest(
-                                "Seed ratio must be greater than zero and no more than 1000.".to_string(),
+                                "Seed ratio must be greater than zero and no more than 1000."
+                                    .to_string(),
                             )
                         })?;
                     next.seed_ratio = r;
                 }
-                _ => return Err(ApiFailure::BadRequest("Unknown download setting.".to_string())),
+                _ => {
+                    return Err(ApiFailure::BadRequest(
+                        "Unknown download setting.".to_string(),
+                    ));
+                }
             }
         }
 
@@ -621,9 +671,10 @@ impl AppBackend {
                     }
                 }
                 cache.order.push(url.to_string());
-                cache
-                    .entries
-                    .insert(url.to_string(), (Instant::now() + Duration::from_secs(300), val.clone()));
+                cache.entries.insert(
+                    url.to_string(),
+                    (Instant::now() + Duration::from_secs(300), val.clone()),
+                );
             }
         }
         guard.disarm();
@@ -677,13 +728,21 @@ impl AppBackend {
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+            .map(|s| {
+                s.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
             .filter(|m| m.starts_with("image/"))
             .ok_or_else(|| ApiFailure::NotFound("Invalid poster response.".to_string()))?;
 
         if let Some(len) = resp.content_length() {
             if len > MAX_POSTER_BYTES as u64 {
-                return Err(ApiFailure::NotFound("Poster image is too large.".to_string()));
+                return Err(ApiFailure::NotFound(
+                    "Poster image is too large.".to_string(),
+                ));
             }
         }
 
@@ -694,7 +753,9 @@ impl AppBackend {
             .map_err(|_| ApiFailure::NotFound("Poster unavailable.".to_string()))?
         {
             if buf.len().saturating_add(chunk.len()) > MAX_POSTER_BYTES {
-                return Err(ApiFailure::NotFound("Poster image is too large.".to_string()));
+                return Err(ApiFailure::NotFound(
+                    "Poster image is too large.".to_string(),
+                ));
             }
             buf.extend_from_slice(&chunk);
         }
@@ -713,9 +774,14 @@ impl AppBackend {
                 }
             }
             cache.order.push(url.to_string());
-            cache
-                .entries
-                .insert(url.to_string(), (Instant::now() + POSTER_CACHE_TTL, mime.clone(), bytes.clone()));
+            cache.entries.insert(
+                url.to_string(),
+                (
+                    Instant::now() + POSTER_CACHE_TTL,
+                    mime.clone(),
+                    bytes.clone(),
+                ),
+            );
         }
 
         Ok((mime, bytes))
@@ -737,11 +803,25 @@ impl AppBackend {
         }
         let client = TMDBClient::new(&cfg.tmdb_read_access_token);
         client
-            .movies(query, page, sort, if filters.is_empty() { None } else { Some(filters) })
+            .movies(
+                query,
+                page,
+                sort,
+                if filters.is_empty() {
+                    None
+                } else {
+                    Some(filters)
+                },
+            )
             .await
     }
 
-    async fn shows(&self, query: &str, page: i64, sort: &str) -> Result<(Vec<Value>, bool), String> {
+    async fn shows(
+        &self,
+        query: &str,
+        page: i64,
+        sort: &str,
+    ) -> Result<(Vec<Value>, bool), String> {
         let mut data: Vec<Value> = if !query.is_empty() {
             if page > 1 {
                 return Ok((Vec::new(), false));
@@ -751,7 +831,10 @@ impl AppBackend {
                 ser.append_pair("q", query);
                 format!("https://api.tvmaze.com/search/shows?{}", ser.finish())
             };
-            let raw = self.remote_json(&url).await.map_err(|_| "tvmaze failed".to_string())?;
+            let raw = self
+                .remote_json(&url)
+                .await
+                .map_err(|_| "tvmaze failed".to_string())?;
             raw.as_array()
                 .cloned()
                 .unwrap_or_default()
@@ -796,7 +879,10 @@ impl AppBackend {
 
     async fn show_seasons(&self, show_id: &str) -> Result<Vec<Value>, String> {
         let url = format!("https://api.tvmaze.com/shows/{show_id}/seasons");
-        let raw = self.remote_json(&url).await.map_err(|_| "tvmaze failed".to_string())?;
+        let raw = self
+            .remote_json(&url)
+            .await
+            .map_err(|_| "tvmaze failed".to_string())?;
         let arr = raw.as_array().cloned().unwrap_or_default();
         Ok(arr
             .into_iter()
@@ -860,7 +946,9 @@ impl AppBackend {
                     results.push(filtered);
                     has_more = more;
                 }
-                Err(_) => warnings.push("TV catalog is unavailable. Try again shortly.".to_string()),
+                Err(_) => {
+                    warnings.push("TV catalog is unavailable. Try again shortly.".to_string())
+                }
             },
             _ => {
                 let (m_res, t_res) = tokio::join!(
@@ -966,8 +1054,8 @@ impl AppBackend {
             let Some(json_str) = row else {
                 return Err("This saved selection is no longer available.".to_string());
             };
-            let item: Value =
-                serde_json::from_str(&json_str).map_err(|_| "Invalid saved selection.".to_string())?;
+            let item: Value = serde_json::from_str(&json_str)
+                .map_err(|_| "Invalid saved selection.".to_string())?;
             let k = selection_key(&item);
             return Ok((item, (k.0, k.1, k.2, k.3, receipt_id.to_string())));
         }
@@ -1062,7 +1150,9 @@ impl AppBackend {
                 } else {
                     tmdb.find_imdb(imdb).await?
                 };
-                let Some(found_movie) = found.filter(|m| m.get("imdbId").and_then(Value::as_str) == Some(imdb)) else {
+                let Some(found_movie) =
+                    found.filter(|m| m.get("imdbId").and_then(Value::as_str) == Some(imdb))
+                else {
                     return Err(ApiFailure::Integration(IntegrationError::new(
                         "Could not match this saved movie. Find it in the current catalog.",
                         "legacy_title_unmapped",
@@ -1101,18 +1191,7 @@ impl AppBackend {
 
         let mut season_out = None;
         if !season_id.is_empty() {
-            let seasons = self
-                .show_seasons(item_id)
-                .await
-                .map_err(|_| ApiFailure::Internal("Could not reach the catalog.".to_string()))?;
-            let found = seasons
-                .into_iter()
-                .find(|s| s.get("id").and_then(Value::as_str) == Some(season_id.as_str()));
-            let Some(season) = found else {
-                return Err(ApiFailure::BadRequest(
-                    "This season does not belong to the selected show".to_string(),
-                ));
-            };
+            let season = self.validated_season(item_id, &season_id).await?;
             if let Some(obj) = item.as_object_mut() {
                 obj.insert("season".to_string(), season.clone());
             }
@@ -1133,6 +1212,129 @@ impl AppBackend {
         }
 
         Ok((item, season_out, binding))
+    }
+
+    async fn validated_season(&self, show_id: &str, season_id: &str) -> Result<Value, ApiFailure> {
+        self.show_seasons(show_id)
+            .await
+            .map_err(|_| ApiFailure::Internal("Could not reach the catalog.".into()))?
+            .into_iter()
+            .find(|s| s["id"] == season_id)
+            .ok_or_else(|| {
+                ApiFailure::BadRequest("This season does not belong to the selected show".into())
+            })
+    }
+
+    async fn receive_suggestion(
+        &self,
+        payload: &Map<String, Value>,
+        invite_id: String,
+    ) -> Result<Value, ApiFailure> {
+        let mut catalog = payload.clone();
+        let name: String = catalog
+            .remove("suggestedBy")
+            .as_ref()
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let suggested_by = name.trim().to_owned();
+        if !(1..=40).contains(&suggested_by.chars().count()) {
+            return Err(ApiFailure::BadRequest(
+                "Enter your name to send a suggestion.".into(),
+            ));
+        }
+        let request_id = catalog
+            .remove("requestId")
+            .as_ref()
+            .and_then(Value::as_str)
+            .filter(|s| request_id_re().is_match(s))
+            .ok_or_else(|| ApiFailure::BadRequest("Invalid request ID".into()))?
+            .to_owned();
+        if catalog
+            .keys()
+            .any(|k| !matches!(k.as_str(), "source" | "kind" | "id" | "seasonId"))
+            || catalog.get("seasonId").is_some_and(Value::is_null)
+        {
+            return Err(ApiFailure::BadRequest("Invalid suggestion fields.".into()));
+        }
+        // Validate and normalize the catalog reference without fetching it on a retry.
+        let (reference, _) = self
+            .title_reference(&catalog)
+            .await
+            .map_err(ApiFailure::BadRequest)?;
+        let id = request_id.clone();
+        if let Some(retry) = self
+            .with_inbox(move |conn| suggestion_retry(conn, &id, &reference))
+            .await
+            .map_err(ApiFailure::Internal)?
+        {
+            return retry.response();
+        }
+
+        {
+            let mut submissions = self.suggestion_submissions.lock();
+            let now = Instant::now();
+            submissions.retain(|_, times| {
+                times.retain(|time| now.duration_since(*time) < Duration::from_secs(60));
+                !times.is_empty()
+            });
+            let times = submissions.entry(invite_id.clone()).or_default();
+            if times.len() >= 20 {
+                return Err(IntegrationError::new(
+                    "Too many suggestions sent. Wait a minute and try again.",
+                    "suggestion_rate_limited",
+                    429,
+                )
+                .into());
+            }
+            times.push(now);
+        }
+        let invite = invite_id.clone();
+        if let Some(limit) = self
+            .with_inbox(move |conn| suggestion_limit(conn, &invite))
+            .await
+            .map_err(ApiFailure::Internal)?
+        {
+            return limit.response();
+        }
+        let (mut item, _, _) = self.resolved_reference(&catalog, false).await?;
+        strip_release_fields(&mut item);
+        self.with_inbox(move |conn| {
+            // Catalog resolution yielded the inbox lock. Check again before inserting.
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
+            if let Some(retry) = suggestion_retry(&tx, &request_id, &item)? {
+                return Ok(retry);
+            }
+            let key = selection_key(&item);
+            let pending = pending_suggestions(&tx)?;
+            if let Some(existing) = pending.iter().find(|entry| selection_key(entry) == key) {
+                return Ok(SuggestionOutcome::Pending(existing["suggestionId"].clone()));
+            }
+            if let Some(limit) = suggestion_limit(&tx, &invite_id)? {
+                return Ok(limit);
+            }
+            tx.execute(
+                "INSERT INTO suggestions (id,invite_id,suggested_by,created_at,payload)
+                 VALUES (?1,?2,?3,?4,?5)",
+                rusqlite::params![
+                    request_id,
+                    invite_id,
+                    suggested_by,
+                    Utc::now().to_rfc3339(),
+                    item.to_string()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            Ok(SuggestionOutcome::Created(request_id))
+        })
+        .await
+        .map_err(ApiFailure::Internal)?
+        .response()
     }
 
     async fn selection_retry(&self, payload: &Map<String, Value>) -> Result<Option<Value>, String> {
@@ -1215,7 +1417,9 @@ impl AppBackend {
                 let old: Value =
                     serde_json::from_str(&old_json).map_err(|_| "Corrupt selection".to_string())?;
                 if selection_key(&old) != selection_key(item) {
-                    return Err("Request ID was already used for another title or season".to_string());
+                    return Err(
+                        "Request ID was already used for another title or season".to_string()
+                    );
                 }
                 let mut resp = json!({
                     "receiptId": request_id,
@@ -1337,6 +1541,15 @@ impl AppBackend {
         peer_ip: IpAddr,
     ) -> Result<AuthContext, Response> {
         let accepts_gz = accepts_gzip(headers);
+        if headers.contains_key("x-guest-token")
+            && (headers.contains_key("x-device-token") || headers.contains_key("x-pairing-code"))
+        {
+            return Err(json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({"error":"Send only one authentication credential."}),
+                accepts_gz,
+            ));
+        }
         if let Some(origin_raw) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
             let origin_netloc = Url::parse(origin_raw)
                 .ok()
@@ -1348,7 +1561,10 @@ impl AppBackend {
                     })
                 })
                 .unwrap_or_default();
-            let host = headers.get(HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+            let host = headers
+                .get(HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
             if origin_netloc != host {
                 return Err(json_response(
                     StatusCode::FORBIDDEN,
@@ -1359,8 +1575,14 @@ impl AppBackend {
         }
 
         let now = Instant::now();
-        let is_device = headers.contains_key("x-device-token");
-        let bucket = (peer_ip, is_device);
+        let kind = if headers.contains_key("x-device-token") {
+            AuthKind::Device
+        } else if headers.contains_key("x-guest-token") {
+            AuthKind::Guest
+        } else {
+            AuthKind::PairingCode
+        };
+        let bucket = (peer_ip, kind);
         let mut failures = self.failures.lock();
         if let Some(attempts) = failures.get_mut(&bucket) {
             attempts.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
@@ -1372,31 +1594,43 @@ impl AppBackend {
                 ));
             }
         }
-        let auth = if let Some(token) = headers.get("x-device-token") {
-            self.devices
-                .verify(token.as_bytes())
-                .map(AuthContext::Device)
-        } else {
-            let provided = headers
-                .get("x-pairing-code")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            bool::from(
-                Sha256::digest(provided.as_bytes())
-                    .as_slice()
-                    .ct_eq(&self.pairing_digest),
-            )
-            .then_some(AuthContext::PairingCode)
+        let auth = match kind {
+            AuthKind::Device => self
+                .devices
+                .verify(headers["x-device-token"].as_bytes())
+                .map(AuthContext::Device),
+            AuthKind::Guest => self
+                .guest_invites
+                .verify(headers["x-guest-token"].as_bytes())
+                .map(AuthContext::Guest),
+            AuthKind::PairingCode => {
+                let provided = headers
+                    .get("x-pairing-code")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                bool::from(
+                    Sha256::digest(provided.as_bytes())
+                        .as_slice()
+                        .ct_eq(&self.pairing_digest),
+                )
+                .then_some(AuthContext::PairingCode)
+            }
         };
         if let Some(auth) = auth {
             failures.remove(&bucket);
             return Ok(auth);
         }
         failures.entry(bucket).or_default().push(now);
-        let error = if is_device {
-            json!({"error":"This device is no longer paired. Enter the connection code from your computer.", "code":"device_revoked"})
-        } else {
-            json!({"error":"Enter the pairing code shown on your computer."})
+        let error = match kind {
+            AuthKind::Device => {
+                json!({"error":"This device is no longer paired. Enter the connection code from your computer.", "code":"device_revoked"})
+            }
+            AuthKind::Guest => {
+                json!({"error":"This suggestion link is no longer active. Ask the host for a new link.", "code":"guest_revoked"})
+            }
+            AuthKind::PairingCode => {
+                json!({"error":"Enter the pairing code shown on your computer."})
+            }
         };
         Err(json_response(StatusCode::UNAUTHORIZED, &error, accepts_gz))
     }
@@ -1494,19 +1728,6 @@ impl RunningServer {
         let actual_port = local_addr.port();
 
         let backend = AppBackend::initialize(&opts).await?;
-        let cancel = CancellationToken::new();
-        let router = build_router(Arc::clone(&backend));
-
-        let shutdown_token = cancel.clone();
-        let join_handle = tokio::spawn(async move {
-            let service = router.into_make_service_with_connect_info::<SocketAddr>();
-            let _ = axum::serve(listener, service)
-                .with_graceful_shutdown(async move {
-                    shutdown_token.cancelled().await;
-                })
-                .await;
-        });
-
         let desktop_origin = match bound_ip {
             IpAddr::V4(v4) if v4.is_unspecified() => format!("http://127.0.0.1:{actual_port}"),
             IpAddr::V4(v4) => format!("http://{v4}:{actual_port}"),
@@ -1516,8 +1737,10 @@ impl RunningServer {
         let detected_phone = if opts.phone_host.is_some() {
             detect_phone_host(opts.phone_host.as_deref())
         } else if bound_ip.is_loopback() {
-            Err("Server is bound to localhost only; bind to 0.0.0.0 or a LAN IP for phone access."
-                .to_string())
+            Err(
+                "Server is bound to localhost only; bind to 0.0.0.0 or a LAN IP for phone access."
+                    .to_string(),
+            )
         } else if !bound_ip.is_unspecified() {
             Ok(match bound_ip {
                 IpAddr::V4(v4) => v4.to_string(),
@@ -1536,6 +1759,27 @@ impl RunningServer {
             }
             Err(err) => (None, None, Some(err)),
         };
+
+        if let Some(link) = &phone_link {
+            let _ = backend
+                .lan_base_url
+                .set(link.trim_end_matches('/').to_owned());
+        } else if let Some(error) = &phone_error {
+            let _ = backend.lan_error.set(error.clone());
+        }
+
+        let cancel = CancellationToken::new();
+        let router = build_router(Arc::clone(&backend));
+
+        let shutdown_token = cancel.clone();
+        let join_handle = tokio::spawn(async move {
+            let service = router.into_make_service_with_connect_info::<SocketAddr>();
+            let _ = axum::serve(listener, service)
+                .with_graceful_shutdown(async move {
+                    shutdown_token.cancelled().await;
+                })
+                .await;
+        });
 
         let torrent_engine_ready = backend.engine.as_ref().is_some_and(|e| e.is_ready());
         let torrent_engine_error = backend.engine_error.clone();
@@ -1661,9 +1905,7 @@ impl EmbeddedServer {
 /// Binds a TCP listener with `SO_EXCLUSIVEADDRUSE` on Windows so a second Couch Cue
 /// instance can never hijack the same port (matching `server.py::ThreadingHTTPServer`).
 pub fn bind_exclusive_listener(host: &str, port: u16) -> Result<TcpListener, String> {
-    let ip: IpAddr = host
-        .parse()
-        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let ip: IpAddr = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let addr = SocketAddr::new(ip, port);
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
@@ -1739,17 +1981,48 @@ async fn dispatch_request(
     let can_manage = is_loopback_peer(peer.ip());
 
     if method == Method::GET {
-        return handle_get(&state, peer.ip(), &path, &query, &headers, can_manage, accepts_gz).await;
+        return handle_get(
+            &state,
+            peer.ip(),
+            &path,
+            &query,
+            &headers,
+            can_manage,
+            accepts_gz,
+        )
+        .await;
     }
     if method == Method::POST {
-        return handle_post(&state, peer.ip(), &path, &headers, can_manage, accepts_gz, req.into_body())
-            .await;
+        return handle_post(
+            &state,
+            peer.ip(),
+            &path,
+            &headers,
+            can_manage,
+            accepts_gz,
+            req.into_body(),
+        )
+        .await;
     }
     json_response(
         StatusCode::METHOD_NOT_ALLOWED,
         &json!({ "error": "Method not allowed" }),
         accepts_gz,
     )
+}
+
+const GUEST_FORBIDDEN: &str = "This action is not available with a suggestion link.";
+const MANAGE_INVITES: &str = "Manage suggestion links on the server PC.";
+
+fn guest_allowed(method: &Method, path: &str) -> bool {
+    match *method {
+        Method::GET => matches!(
+            path,
+            "/api/status" | "/api/search" | "/api/details" | "/api/seasons"
+        ),
+        Method::POST => matches!(path, "/api/library/match" | "/api/suggestions"),
+        _ => false,
+    }
 }
 
 async fn handle_get(
@@ -1761,12 +2034,15 @@ async fn handle_get(
     can_manage: bool,
     accepts_gz: bool,
 ) -> Response {
-    if path == "/api/health" {
-        return json_response(
+    let health = || {
+        json_response(
             StatusCode::OK,
             &json!({ "name": "Couch Cue", "online": true }),
             accepts_gz,
-        );
+        )
+    };
+    if path == "/api/health" && !headers.contains_key("x-guest-token") {
+        return health();
     }
 
     if path.starts_with("/api/") {
@@ -1774,6 +2050,17 @@ async fn handle_get(
             Ok(auth) => auth,
             Err(resp) => return resp,
         };
+        let can_manage = can_manage && !matches!(auth, AuthContext::Guest(_));
+        if matches!(auth, AuthContext::Guest(_)) && !guest_allowed(&Method::GET, path) {
+            return api_failure_response(
+                ApiFailure::Forbidden(GUEST_FORBIDDEN.into()),
+                accepts_gz,
+                false,
+            );
+        }
+        if path == "/api/health" {
+            return health();
+        }
         let args = parse_query_map(query);
         if path == "/api/downloads/poster" {
             return handle_download_poster(state, &args, accepts_gz).await;
@@ -1827,7 +2114,10 @@ async fn handle_download_poster(
             if let Ok(ct) = HeaderValue::from_str(&mime) {
                 hdrs.insert(CONTENT_TYPE, ct);
             }
-            hdrs.insert(CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+            hdrs.insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=3600"),
+            );
             hdrs.insert(
                 "x-content-type-options",
                 HeaderValue::from_static("nosniff"),
@@ -1860,6 +2150,16 @@ async fn handle_api_get(
     auth: AuthContext,
 ) -> Result<Value, ApiFailure> {
     match path {
+        "/api/invites" => {
+            if !can_manage {
+                return Err(ApiFailure::Forbidden(MANAGE_INVITES.into()));
+            }
+            Ok(json!({
+                "items": state.guest_invites.list(),
+                "lanBaseUrl": state.lan_base_url.get(),
+                "lanError": state.lan_error.get(),
+            }))
+        }
         "/api/devices" => {
             if !can_manage {
                 return Err(ApiFailure::Forbidden(
@@ -1885,7 +2185,27 @@ async fn handle_api_get(
             let (mode, current) = match auth {
                 AuthContext::Device(record) => ("device", Some(record)),
                 AuthContext::PairingCode => ("pairing_code", None),
+                AuthContext::Guest(invite) => {
+                    return Ok(json!({
+                        "name": state.hostname,
+                        "online": true,
+                        "role": "guest",
+                        "guestLabel": invite.label,
+                        "libraryIndexAvailable": true,
+                    }));
+                }
             };
+            let pending_count = state
+                .with_inbox(|conn| {
+                    conn.query_row(
+                        "SELECT count(*) FROM suggestions WHERE status='pending'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(ApiFailure::Internal)?;
             let ready = state.engine.as_ref().is_some_and(|e| e.is_ready());
             let err = state
                 .engine
@@ -1896,6 +2216,9 @@ async fn handle_api_get(
             Ok(json!({
                 "name": state.hostname,
                 "online": true,
+                "role": "owner",
+                "guestInvitesAvailable": true,
+                "pendingSuggestionsCount": pending_count,
                 "devicePairingAvailable": true,
                 "authMode": mode,
                 "currentDevice": current,
@@ -1927,11 +2250,16 @@ async fn handle_api_get(
             Ok(serde_json::to_value(libs).unwrap())
         }
         "/api/releases" | "/api/details" => {
+            if matches!(auth, AuthContext::Guest(_)) && args.contains_key("receiptId") {
+                return Err(ApiFailure::Forbidden(GUEST_FORBIDDEN.into()));
+            }
             let allowed = ["source", "kind", "id", "seasonId", "receiptId", "refresh"];
             if args.keys().any(|k| !allowed.contains(&k.as_str()))
                 || args.values().any(|v| v.len() != 1)
             {
-                return Err(ApiFailure::BadRequest("Invalid title reference.".to_string()));
+                return Err(ApiFailure::BadRequest(
+                    "Invalid title reference.".to_string(),
+                ));
             }
             let mut reference = Map::new();
             for (k, v) in args {
@@ -2027,13 +2355,14 @@ async fn handle_api_get(
             let filters = parse_catalog_filters(args).map_err(ApiFailure::BadRequest)?;
             Ok(state.search(&q, kind, page, sort, &filters).await)
         }
-        "/api/inbox" => {
-            let items = state
-                .with_inbox(AppBackend::inbox_items)
-                .await
-                .map_err(ApiFailure::Internal)?;
-            Ok(json!({ "items": items }))
-        }
+        "/api/inbox" => state
+            .with_inbox(|conn| {
+                let items = AppBackend::inbox_items(conn)?;
+                let suggestions = pending_suggestions(conn)?;
+                Ok(json!({ "items": items, "suggestions": suggestions }))
+            })
+            .await
+            .map_err(ApiFailure::Internal),
         _ => Err(ApiFailure::NotFound("Endpoint not found".to_string())),
     }
 }
@@ -2047,16 +2376,24 @@ async fn handle_post(
     accepts_gz: bool,
     body: Body,
 ) -> Response {
+    let auth = match state.check_authorized(headers, peer_ip) {
+        Ok(auth) => auth,
+        Err(resp) => return resp,
+    };
+    let can_manage = can_manage && !matches!(auth, AuthContext::Guest(_));
+    if matches!(auth, AuthContext::Guest(_)) && !guest_allowed(&Method::POST, path) {
+        return api_failure_response(
+            ApiFailure::Forbidden(GUEST_FORBIDDEN.into()),
+            accepts_gz,
+            false,
+        );
+    }
     let Some(limit) = post_body_limit(path) else {
         return json_response(
             StatusCode::NOT_FOUND,
             &json!({ "error": "Endpoint not found" }),
             accepts_gz,
         );
-    };
-    let auth = match state.check_authorized(headers, peer_ip) {
-        Ok(auth) => auth,
-        Err(resp) => return resp,
     };
     if state.stopping.load(Ordering::Acquire) {
         return json_response(
@@ -2128,6 +2465,114 @@ async fn handle_api_post(
     auth: AuthContext,
 ) -> Result<Value, ApiFailure> {
     match path {
+        "/api/invites" | "/api/invites/revoke" if !can_manage => {
+            Err(ApiFailure::Forbidden(MANAGE_INVITES.into()))
+        }
+        "/api/invites" => {
+            let label = match payload.get("label") {
+                None if payload.is_empty() => String::new(),
+                Some(Value::String(label)) if payload.len() == 1 => label.clone(),
+                _ => {
+                    return Err(ApiFailure::BadRequest(
+                        "Invalid suggestion link name.".into(),
+                    ));
+                }
+            };
+            let store = state.guest_invites.clone();
+            let (record, token) = tokio::task::spawn_blocking(move || store.create(&label))
+                .await
+                .map_err(|e| ApiFailure::Internal(e.to_string()))?
+                .map_err(ApiFailure::BadRequest)?;
+            let mut response = json!(record);
+            response["token"] = Value::String(token);
+            response["lanBaseUrl"] = json!(state.lan_base_url.get());
+            response["lanError"] = json!(state.lan_error.get());
+            Ok(response)
+        }
+        "/api/invites/revoke" => {
+            let id = payload
+                .get("inviteId")
+                .and_then(Value::as_str)
+                .filter(|id| payload.len() == 1 && valid_id(id))
+                .ok_or_else(|| ApiFailure::BadRequest("Invalid suggestion link ID.".into()))?
+                .to_owned();
+            let store = state.guest_invites.clone();
+            let target = id.clone();
+            tokio::task::spawn_blocking(move || store.revoke(&target))
+                .await
+                .map_err(|e| ApiFailure::Internal(e.to_string()))?
+                .map_err(|_| ApiFailure::Internal("Could not revoke suggestion link.".into()))?;
+            Ok(json!({"revoked":true,"inviteId":id}))
+        }
+        "/api/suggestions" => {
+            let AuthContext::Guest(invite) = auth else {
+                return Err(ApiFailure::Forbidden(
+                    "Use Save to inbox to save titles for yourself.".into(),
+                ));
+            };
+            state.receive_suggestion(payload, invite.invite_id).await
+        }
+        "/api/suggestions/approve" | "/api/suggestions/deny" => {
+            let approve = path == "/api/suggestions/approve";
+            if payload.keys().any(|key| {
+                key != "suggestionId"
+                    && !(approve && matches!(key.as_str(), "saveToInbox" | "seasonId"))
+            }) {
+                return Err(ApiFailure::BadRequest(
+                    "Invalid suggestion decision.".into(),
+                ));
+            }
+            let save = match payload.get("saveToInbox") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                _ => {
+                    return Err(ApiFailure::BadRequest(
+                        "Invalid suggestion decision.".into(),
+                    ));
+                }
+            };
+            let id = suggestion_id(payload.get("suggestionId").unwrap_or(&Value::Null))?;
+            let season = match payload.get("seasonId") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(sid)) if num_re().is_match(sid) => {
+                    if save {
+                        let check = id.clone();
+                        let (status, raw) = state
+                            .with_inbox(move |conn| {
+                                conn.query_row(
+                                    "SELECT status,payload FROM suggestions WHERE id=?1",
+                                    [check],
+                                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                                )
+                                .optional()
+                                .map_err(|e| e.to_string())
+                            })
+                            .await
+                            .map_err(ApiFailure::Internal)?
+                            .ok_or_else(missing_suggestion)?;
+                        if status == "denied" {
+                            return Err(already_decided());
+                        }
+                        let item: Value = serde_json::from_str(&raw)
+                            .map_err(|e| ApiFailure::Internal(e.to_string()))?;
+                        if item["kind"] != "tv" {
+                            return Err(ApiFailure::BadRequest("Invalid season selection".into()));
+                        }
+                        let show_id = item["id"]
+                            .as_str()
+                            .ok_or_else(|| ApiFailure::BadRequest("Invalid show".into()))?;
+                        Some(state.validated_season(show_id, sid).await?)
+                    } else {
+                        None
+                    }
+                }
+                _ => return Err(ApiFailure::BadRequest("Invalid season selection".into())),
+            };
+            state
+                .with_inbox(move |conn| decide_suggestion(conn, &id, approve, save, season))
+                .await
+                .map_err(ApiFailure::Internal)?
+        }
         "/api/devices/pair" => {
             if !matches!(auth, AuthContext::PairingCode) {
                 return Err(ApiFailure::Forbidden(
@@ -2156,6 +2601,9 @@ async fn handle_api_post(
                 }
                 match auth {
                     AuthContext::Device(device) => device.device_id,
+                    AuthContext::Guest(_) => {
+                        return Err(ApiFailure::Forbidden(GUEST_FORBIDDEN.into()));
+                    }
                     AuthContext::PairingCode => return Ok(json!({"forgotten":true})),
                 }
             } else {
@@ -2186,6 +2634,9 @@ async fn handle_api_post(
         "/api/library/match" => {
             let request: LibraryRequest = serde_json::from_value(Value::Object(payload.clone()))
                 .map_err(|_| ApiFailure::BadRequest("Invalid library request.".into()))?;
+            if matches!(auth, AuthContext::Guest(_)) && request.refresh {
+                return Err(ApiFailure::Forbidden(GUEST_FORBIDDEN.into()));
+            }
             if !request.valid() {
                 return Err(ApiFailure::BadRequest(
                     "Check up to 100 valid library items.".into(),
@@ -2230,13 +2681,17 @@ async fn handle_api_post(
                 ));
             }
             if payload.len() != 1 {
-                return Err(ApiFailure::BadRequest("Choose a connection to test.".to_string()));
+                return Err(ApiFailure::BadRequest(
+                    "Choose a connection to test.".to_string(),
+                ));
             }
             let provider = payload
                 .get("provider")
                 .and_then(Value::as_str)
                 .filter(|p| *p == "prowlarr" || *p == "tmdb")
-                .ok_or_else(|| ApiFailure::BadRequest("Choose a connection to test.".to_string()))?;
+                .ok_or_else(|| {
+                    ApiFailure::BadRequest("Choose a connection to test.".to_string())
+                })?;
             let cfg = state.integrations.config().await;
             if provider == "prowlarr" {
                 let client = ProwlarrClient::new(
@@ -2397,7 +2852,9 @@ async fn handle_api_post(
                 .get("folder")
                 .and_then(Value::as_str)
                 .filter(|k| matches!(*k, "tvFolder" | "moviesFolder" | "custom"))
-                .ok_or_else(|| ApiFailure::BadRequest("Select a destination folder.".to_string()))?;
+                .ok_or_else(|| {
+                    ApiFailure::BadRequest("Select a destination folder.".to_string())
+                })?;
             let raw_dest = if folder_key == "custom" {
                 payload
                     .get("destination")
@@ -2424,6 +2881,7 @@ async fn handle_api_post(
                 "id",
                 "seasonId",
                 "receiptId",
+                "suggestionId",
                 "releaseId",
                 "magnetUri",
             ];
@@ -2439,8 +2897,31 @@ async fn handle_api_post(
                     "Choose one release or one manual TV magnet.".to_string(),
                 ));
             }
+            let suggestion = if let Some(value) = payload.get("suggestionId") {
+                let id = suggestion_id(value)?;
+                if payload.contains_key("receiptId") {
+                    return Err(ApiFailure::BadRequest(
+                        "Choose either a suggestion or a saved entry.".into(),
+                    ));
+                }
+                let check = id.clone();
+                if !state
+                    .with_inbox(move |conn| {
+                        conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM suggestions WHERE id=?1 AND status='pending')",
+                    [check], |row| row.get::<_,bool>(0)).map_err(|e| e.to_string())
+                    })
+                    .await
+                    .map_err(ApiFailure::Internal)?
+                {
+                    return Err(already_decided());
+                }
+                Some(id)
+            } else {
+                None
+            };
             let eng = Arc::clone(state.require_engine()?);
-            if has_magnet {
+            let ack = if has_magnet {
                 if payload.get("kind").and_then(Value::as_str) != Some("tv")
                     || payload.contains_key("receiptId")
                 {
@@ -2481,48 +2962,62 @@ async fn handle_api_post(
                     season_number: season.as_ref().and_then(|s| s["number"].as_i64()),
                     ..Default::default()
                 };
-                let ack = eng
-                    .add_with_catalog(
-                        ResolvedTorrentSource {
-                            magnet_uri: Some(validated.magnet_uri),
-                            torrent_bytes: None,
-                            expected_hashes: HashMap::new(),
-                            hash: Some(validated.hash),
-                            title: Some(title),
-                            poster,
-                        },
-                        "tv",
-                        None,
-                        Some(catalog),
-                    )
-                    .await?;
-                return Ok(serde_json::to_value(ack).unwrap());
+                eng.add_with_catalog(
+                    ResolvedTorrentSource {
+                        magnet_uri: Some(validated.magnet_uri),
+                        torrent_bytes: None,
+                        expected_hashes: HashMap::new(),
+                        hash: Some(validated.hash),
+                        title: Some(title),
+                        poster,
+                    },
+                    "tv",
+                    None,
+                    Some(catalog),
+                )
+                .await?
+            } else {
+                let release_id = payload
+                    .get("releaseId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let (_, binding) = state
+                    .title_reference(payload)
+                    .await
+                    .map_err(ApiFailure::BadRequest)?;
+                let kind = binding.1.clone();
+                let catalog = state.releases.catalog(release_id, &binding)?;
+                state
+                    .releases
+                    .submit(release_id, binding, move |torrent| async move {
+                        eng.add_with_catalog(torrent, &kind, None, Some(catalog))
+                            .await
+                            .map_err(ApiFailure::Torrent)
+                    })
+                    .await?
+            };
+            let mut response = serde_json::to_value(ack).unwrap();
+            if let Some(id) = suggestion {
+                let approved = state
+                    .with_inbox(move |conn| {
+                        let tx = conn.transaction().map_err(|e| e.to_string())?;
+                        let changed =
+                            mark_reviewed(&tx, &id, "approved", &Utc::now().to_rfc3339())?;
+                        tx.commit().map_err(|e| e.to_string())?;
+                        Ok(changed)
+                    })
+                    .await
+                    .map_err(ApiFailure::Internal)?;
+                response["suggestionApproved"] = json!(approved);
             }
-
-            let release_id = payload
-                .get("releaseId")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let (_, binding) = state
-                .title_reference(payload)
-                .await
-                .map_err(ApiFailure::BadRequest)?;
-            let kind = binding.1.clone();
-            let catalog = state.releases.catalog(release_id, &binding)?;
-            let ack = state
-                .releases
-                .submit(release_id, binding, move |torrent| async move {
-                    eng.add_with_catalog(torrent, &kind, None, Some(catalog))
-                        .await
-                        .map_err(ApiFailure::Torrent)
-                })
-                .await?;
-            Ok(serde_json::to_value(ack).unwrap())
+            Ok(response)
         }
         "/api/selections" => {
             let allowed = ["source", "kind", "id", "requestId", "seasonId"];
             if payload.keys().any(|k| !allowed.contains(&k.as_str())) {
-                return Err(ApiFailure::BadRequest("Invalid selection fields.".to_string()));
+                return Err(ApiFailure::BadRequest(
+                    "Invalid selection fields.".to_string(),
+                ));
             }
             let kind = payload.get("kind").and_then(Value::as_str).unwrap_or("");
             let id_ok = payload
@@ -2533,12 +3028,11 @@ async fn handle_api_post(
                 return Err(ApiFailure::BadRequest("Invalid title".to_string()));
             }
             if let Some(sid_val) = payload.get("seasonId") {
-                let sid_ok = kind == "tv"
-                    && sid_val
-                        .as_str()
-                        .is_some_and(|s| num_re().is_match(s));
+                let sid_ok = kind == "tv" && sid_val.as_str().is_some_and(|s| num_re().is_match(s));
                 if !sid_ok {
-                    return Err(ApiFailure::BadRequest("Invalid season selection".to_string()));
+                    return Err(ApiFailure::BadRequest(
+                        "Invalid season selection".to_string(),
+                    ));
                 }
             }
             if let Some(retry) = state
@@ -2570,7 +3064,11 @@ pub(crate) fn serve_static(
 ) -> Response {
     let rel = req_path.trim_start_matches('/');
     let forbidden = || {
-        json_response(StatusCode::FORBIDDEN, &json!({ "error": "Forbidden" }), accepts_gz)
+        json_response(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": "Forbidden" }),
+            accepts_gz,
+        )
     };
     let decoded = percent_encoding::percent_decode_str(rel).decode_utf8_lossy();
     if decoded.contains('\\') || decoded.split('/').any(|s| s == "..") || rel.contains(':') {
@@ -2621,7 +3119,10 @@ pub(crate) fn serve_static(
                 None => return unavailable(),
             },
         };
-        (state.load_static_asset(Path::new(name), Some(bytes)), fallback)
+        (
+            state.load_static_asset(Path::new(name), Some(bytes)),
+            fallback,
+        )
     } else {
         return unavailable();
     };
@@ -2637,9 +3138,7 @@ pub(crate) fn serve_static(
     };
 
     if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
-        if inm.trim() == asset.etag
-            || inm.split(',').any(|part| part.trim() == asset.etag)
-        {
+        if inm.trim() == asset.etag || inm.split(',').any(|part| part.trim() == asset.etag) {
             return Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
                 .header(ETAG, &asset.etag)
@@ -2687,12 +3186,16 @@ fn api_failure_response(err: ApiFailure, accepts_gz: bool, is_downloads_post: bo
                 accepts_gz,
             )
         }
-        ApiFailure::Torrent(e) => {
-            json_response(StatusCode::BAD_GATEWAY, &json!({ "error": e.0 }), accepts_gz)
-        }
-        ApiFailure::BadRequest(msg) => {
-            json_response(StatusCode::BAD_REQUEST, &json!({ "error": msg }), accepts_gz)
-        }
+        ApiFailure::Torrent(e) => json_response(
+            StatusCode::BAD_GATEWAY,
+            &json!({ "error": e.0 }),
+            accepts_gz,
+        ),
+        ApiFailure::BadRequest(msg) => json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": msg }),
+            accepts_gz,
+        ),
         ApiFailure::Forbidden(msg) => {
             json_response(StatusCode::FORBIDDEN, &json!({ "error": msg }), accepts_gz)
         }
@@ -2705,7 +3208,11 @@ fn api_failure_response(err: ApiFailure, accepts_gz: bool, is_downloads_post: bo
             } else {
                 "Could not reach the catalog. Please try again."
             };
-            json_response(StatusCode::BAD_GATEWAY, &json!({ "error": msg }), accepts_gz)
+            json_response(
+                StatusCode::BAD_GATEWAY,
+                &json!({ "error": msg }),
+                accepts_gz,
+            )
         }
     }
 }
@@ -2740,16 +3247,24 @@ fn json_response(status: StatusCode, value: &Value, accepts_gz: bool) -> Respons
         .header(VARY, HeaderValue::from_static("Accept-Encoding"))
         .header(CONTENT_LENGTH, body.len().to_string())
         .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
-        .header("x-content-type-options", HeaderValue::from_static("nosniff"));
+        .header(
+            "x-content-type-options",
+            HeaderValue::from_static("nosniff"),
+        );
     if compressed {
         builder = builder.header(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     }
     builder.body(Body::from(body)).unwrap()
 }
 
-pub fn parse_catalog_filters(args: &HashMap<String, Vec<String>>) -> Result<CatalogFilters, String> {
+pub fn parse_catalog_filters(
+    args: &HashMap<String, Vec<String>>,
+) -> Result<CatalogFilters, String> {
     let mut filters = CatalogFilters::default();
-    if let Some(raw_genre) = first_arg(args, "genre").map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw_genre) = first_arg(args, "genre")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if raw_genre.len() > 50 || !genre_re().is_match(raw_genre) {
             return Err("Invalid genre".to_string());
         }
@@ -2919,8 +3434,210 @@ fn selection_key(item: &Value) -> (String, String, String, String) {
     (source, kind, id, season_id)
 }
 
+fn strip_release_fields(item: &mut Value) {
+    if let Some(obj) = item.as_object_mut() {
+        obj.remove("torrents");
+        obj.remove("magnetUri");
+    }
+}
+
+fn suggestion_limit(conn: &Connection, invite: &str) -> Result<Option<SuggestionOutcome>, String> {
+    conn.query_row("SELECT count(*) FILTER (WHERE invite_id=?1), count(*) FROM suggestions WHERE status='pending'", [invite], |row| {
+        Ok(if row.get::<_,i64>(0)? >= 20 {
+            Some(SuggestionOutcome::InviteFull)
+        } else if row.get::<_,i64>(1)? >= 50 {
+            Some(SuggestionOutcome::Full)
+        } else { None })
+    }).map_err(|e| e.to_string())
+}
+
+enum SuggestionOutcome {
+    InviteFull,
+    Created(String),
+    Retried(String),
+    Pending(Value),
+    Conflict,
+    Full,
+}
+
+impl SuggestionOutcome {
+    fn response(self) -> Result<Value, ApiFailure> {
+        match self {
+            Self::Created(id) => {
+                Ok(json!({"suggestionId":id,"duplicate":false,"alreadyPending":false}))
+            }
+            Self::Retried(id) => Ok(json!({"suggestionId":id,"duplicate":true})),
+            Self::Pending(id) => {
+                Ok(json!({"suggestionId":id,"duplicate":true,"alreadyPending":true}))
+            }
+            Self::Conflict => Err(ApiFailure::BadRequest(
+                "Request ID was already used for another title or season".into(),
+            )),
+            Self::InviteFull => Err(ApiFailure::BadRequest(
+                "You have too many pending suggestions. Ask the host to review them first.".into(),
+            )),
+            Self::Full => Err(ApiFailure::BadRequest(
+                "The suggestion inbox is full. Ask the host to review pending suggestions.".into(),
+            )),
+        }
+    }
+}
+
+fn suggestion_retry(
+    conn: &Connection,
+    id: &str,
+    item: &Value,
+) -> Result<Option<SuggestionOutcome>, String> {
+    let prior: Option<String> = conn
+        .query_row("SELECT payload FROM suggestions WHERE id=?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(payload) = prior else {
+        return Ok(None);
+    };
+    let old = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+    if selection_key(&old) != selection_key(item) {
+        return Ok(Some(SuggestionOutcome::Conflict));
+    }
+    Ok(Some(SuggestionOutcome::Retried(id.to_owned())))
+}
+
+fn pending_suggestions(conn: &Connection) -> Result<Vec<Value>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id,invite_id,suggested_by,created_at,payload FROM suggestions
+         WHERE status='pending' ORDER BY created_at DESC, rowid DESC LIMIT 50",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    rows.map(|row| {
+        let (id, invite, name, created, payload) = row.map_err(|e| e.to_string())?;
+        let mut item: Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+        strip_release_fields(&mut item);
+        let source = selection_key(&item).0;
+        let obj = item.as_object_mut().ok_or("Invalid suggestion payload")?;
+        obj.insert("source".into(), Value::String(source));
+        obj.insert("suggestionId".into(), Value::String(id));
+        obj.insert("inviteId".into(), Value::String(invite));
+        obj.insert("suggestedBy".into(), Value::String(name));
+        obj.insert("suggestedAt".into(), Value::String(created));
+        obj.insert("status".into(), json!("pending"));
+        Ok(item)
+    })
+    .collect()
+}
+
+fn suggestion_id(value: &Value) -> Result<String, ApiFailure> {
+    value
+        .as_str()
+        .filter(|id| receipt_re().is_match(id))
+        .map(str::to_owned)
+        .ok_or_else(|| ApiFailure::BadRequest("Invalid suggestion ID.".into()))
+}
+
+fn missing_suggestion() -> ApiFailure {
+    ApiFailure::NotFound("This suggestion is no longer available.".into())
+}
+
+fn already_decided() -> ApiFailure {
+    IntegrationError::new(
+        "This suggestion was already reviewed.",
+        "suggestion_already_decided",
+        409,
+    )
+    .into()
+}
+
+fn mark_reviewed(conn: &Connection, id: &str, decision: &str, now: &str) -> Result<bool, String> {
+    let changed = conn
+        .execute(
+            "UPDATE suggestions SET status=?1, decided_at=?2 WHERE id=?3 AND status='pending'",
+            rusqlite::params![decision, now, id],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed > 0 {
+        conn.execute(
+            "DELETE FROM suggestions WHERE rowid IN (
+            SELECT rowid FROM suggestions WHERE status!='pending'
+            ORDER BY decided_at DESC,rowid DESC LIMIT -1 OFFSET 200)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(changed > 0)
+}
+
+fn decide_suggestion(
+    conn: &mut Connection,
+    id: &str,
+    approve: bool,
+    save: bool,
+    season: Option<Value>,
+) -> Result<Result<Value, ApiFailure>, String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let decision = if approve { "approved" } else { "denied" };
+    let now = Utc::now().to_rfc3339();
+    mark_reviewed(&tx, id, decision, &now)?;
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT payload,decided_at,status FROM suggestions WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((mut payload, decided_at, status)) = row else {
+        return Ok(Err(missing_suggestion()));
+    };
+    if status != decision {
+        return Ok(Err(already_decided()));
+    }
+    if let Some(season) = season {
+        let mut item: Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+        item["season"] = season;
+        payload = item.to_string();
+    }
+    let saved = if approve && save {
+        // Stable across retries, within the receipt length limit even for 80-byte request IDs.
+        let digest = Sha256::digest(format!("{id}:{decided_at}").as_bytes());
+        let receipt = format!("sug-{}", hex::encode(digest));
+        tx.execute(
+            "INSERT INTO selections (id,created,payload,handler_status,removed)
+             VALUES (?1,?2,?3,'succeeded',0) ON CONFLICT(id) DO NOTHING",
+            rusqlite::params![receipt, now, payload],
+        )
+        .map_err(|e| e.to_string())?;
+        Some(receipt)
+    } else {
+        None
+    };
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Ok(if approve {
+        json!({"approved":true,"suggestionId":id,"savedReceiptId":saved})
+    } else {
+        json!({"denied":true,"suggestionId":id})
+    }))
+}
+
 fn merge_handler_outcome(obj: &mut Map<String, Value>, status: &str, warning: Option<&str>) {
-    obj.insert("handlerStatus".to_string(), Value::String(status.to_string()));
+    obj.insert(
+        "handlerStatus".to_string(),
+        Value::String(status.to_string()),
+    );
     if let Some(w) = warning.filter(|s| !s.is_empty()) {
         obj.insert("handlerWarning".to_string(), Value::String(w.to_string()));
     } else if status == "pending" {
@@ -2976,6 +3693,16 @@ fn init_inbox_db(path: &Path) -> Result<Connection, String> {
         "PRAGMA journal_mode=WAL;\
          PRAGMA synchronous=NORMAL;\
          CREATE TABLE IF NOT EXISTS selections (id TEXT PRIMARY KEY, created TEXT, payload TEXT);\
+         CREATE TABLE IF NOT EXISTS suggestions (
+            id TEXT PRIMARY KEY,
+            invite_id TEXT NOT NULL,
+            suggested_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            decided_at TEXT,
+            payload TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_suggestions_status_created ON suggestions(status, created_at DESC);
          CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);\
          CREATE TABLE IF NOT EXISTS movie_mappings (imdb TEXT PRIMARY KEY, tmdb TEXT NOT NULL);",
     )
@@ -3024,9 +3751,8 @@ fn load_download_options(conn: &Connection) -> DownloadOptions {
     let Ok(mut stmt) = conn.prepare("SELECT key, value FROM settings") else {
         return opts;
     };
-    let Ok(rows) = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    }) else {
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+    else {
         return opts;
     };
     for (k, v) in rows.flatten() {
@@ -3135,17 +3861,37 @@ mod hot_path_tests {
         body: Option<Value>,
         expected: u16,
     ) -> Value {
+        api_request(
+            state,
+            remote,
+            token.map(|t| ("x-device-token", t)),
+            path,
+            body,
+            expected,
+        )
+        .await
+    }
+
+    async fn api_request(
+        state: &Arc<AppBackend>,
+        remote: bool,
+        token: Option<(&str, &str)>,
+        path: &str,
+        body: Option<Value>,
+        expected: u16,
+    ) -> Value {
         let peer = if remote {
             "192.0.2.1:1234"
         } else {
             "127.0.0.1:1234"
         };
-        let mut req = Request::builder()
-            .uri(format!("/api/{path}"))
-            .header("x-pairing-code", "Test99");
+        let mut req = Request::builder().uri(format!("/api/{path}"));
+        if !matches!(token, Some(("x-guest-token", _))) {
+            req = req.header("x-pairing-code", "Test99");
+        }
         // A revoked token must win even if the code is valid.
-        if let Some(token) = token {
-            req = req.header("x-device-token", token);
+        if let Some((header, token)) = token {
+            req = req.header(header, token);
         }
         let req = match body {
             Some(body) => req.method("POST").body(Body::from(body.to_string())),
@@ -3165,6 +3911,630 @@ mod hot_path_tests {
                 .unwrap(),
         )
         .unwrap()
+    }
+
+    fn cache_show(state: &AppBackend, id: u32) {
+        let mut cache = state.remote_cache.lock();
+        let expires = Instant::now() + Duration::from_secs(600);
+        let url = format!("https://api.tvmaze.com/shows/{id}");
+        let show = json!({"id":id,"name":format!("Catalog show {id}"),"status":"Running",
+            "image":{"original":"https://example.org/poster.jpg"}});
+        cache.entries.insert(url.clone(), (expires, show.clone()));
+        cache.entries.insert(
+            format!("{url}/seasons"),
+            (expires, json!([{"id":10,"number":1},{"id":20,"number":2}])),
+        );
+        cache.entries.insert(
+            "https://api.tvmaze.com/shows?page=0".into(),
+            (expires, json!([show])),
+        );
+    }
+
+    #[tokio::test]
+    async fn suggestion_links_are_managed_locally_and_only_reveal_tokens_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = ServerOptions::for_root(tmp.path().to_owned());
+        opts.bind_host = "127.0.0.1".into();
+        opts.port = 0;
+        opts.phone_host = Some("192.0.2.10".into());
+        opts.pairing_code = Some("Test99".into());
+        opts.start_torrent_engine = false;
+        let server = RunningServer::start(opts.clone()).await.unwrap();
+        let state = &server.backend;
+        let (_, device) = state.devices.pair("Owner").unwrap();
+        let token = Some(device.as_str());
+        let lan = format!("http://192.0.2.10:{}", server.port);
+        for (path, body) in [
+            ("invites", None),
+            ("invites", Some(json!({}))),
+            ("invites/revoke", Some(json!({}))),
+        ] {
+            assert_eq!(
+                device_request(state, true, token, path, body, 403).await["error"],
+                MANAGE_INVITES
+            );
+        }
+        for bad in [
+            json!({"label":5}),
+            json!({"other":true}),
+            json!({"label":"x","extra":0}),
+        ] {
+            device_request(state, false, None, "invites", Some(bad), 400).await;
+        }
+        let link = device_request(
+            state,
+            false,
+            token,
+            "invites",
+            Some(json!({"label":" Family\n "})),
+            200,
+        )
+        .await;
+        assert_eq!(link["lanBaseUrl"], lan);
+        assert_eq!(link["lanError"], Value::Null);
+        let guest = Some(("x-guest-token", link["token"].as_str().unwrap()));
+        let listed = device_request(state, false, None, "invites", None, 200).await;
+        assert_eq!(listed["lanBaseUrl"], lan);
+        assert!(listed["lanError"].is_null());
+        assert_eq!(listed["items"][0].as_object().unwrap().len(), 4);
+        assert_eq!(listed["items"][0]["inviteId"], link["inviteId"]);
+        assert_eq!(listed["items"][0]["label"], "Family");
+        assert!(!listed.to_string().contains(guest.unwrap().1));
+        api_request(state, true, guest, "status", None, 200).await;
+        for bad in [
+            json!({"inviteId":"bad"}),
+            json!({"inviteId":link["inviteId"],"extra":true}),
+        ] {
+            device_request(state, false, None, "invites/revoke", Some(bad), 400).await;
+        }
+        let revoked = device_request(
+            state,
+            false,
+            None,
+            "invites/revoke",
+            Some(json!({"inviteId":link["inviteId"]})),
+            200,
+        )
+        .await;
+        assert_eq!(revoked, json!({"revoked":true,"inviteId":link["inviteId"]}));
+        assert_eq!(
+            api_request(state, true, guest, "status", None, 401).await,
+            json!({"code":"guest_revoked","error":"This suggestion link is no longer active. Ask the host for a new link."})
+        );
+        server.shutdown().await;
+
+        opts.phone_host = None;
+        let server = RunningServer::start(opts).await.unwrap();
+        let link = device_request(
+            &server.backend,
+            false,
+            None,
+            "invites",
+            Some(json!({})),
+            200,
+        )
+        .await;
+        assert!(link["lanBaseUrl"].is_null());
+        assert_eq!(link["lanError"], json!(server.phone_error));
+        assert!(link["lanError"].as_str().unwrap().contains("localhost"));
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn guest_permissions_are_identical_on_loopback_and_lan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = backend(tmp.path()).await;
+        cache_show(&state, 7);
+        let (_, token) = state.guest_invites.create("Family").unwrap();
+        let guest = Some(("x-guest-token", token.as_str()));
+        let restricted = [
+            "health",
+            "devices",
+            "devices/pair",
+            "devices/revoke",
+            "devices/forget",
+            "invites",
+            "invites/revoke",
+            "library",
+            "options",
+            "integrations",
+            "integrations/test",
+            "media-libraries",
+            "releases",
+            "downloads",
+            "downloads/poster",
+            "downloads/rescue-releases",
+            "downloads/rescue",
+            "downloads/recover-storage",
+            "downloads/pause",
+            "downloads/resume",
+            "downloads/move",
+            "downloads/remove",
+            "selections",
+            "inbox",
+            "inbox/remove",
+            "suggestions/approve",
+            "suggestions/deny",
+            "future-endpoint",
+        ];
+        for remote in [true, false] {
+            let status = api_request(&state, remote, guest, "status", None, 200).await;
+            assert_eq!(
+                status,
+                json!({"name":state.hostname,"online":true,"role":"guest",
+                "guestLabel":"Family","libraryIndexAvailable":true})
+            );
+            for path in restricted {
+                for body in [None, Some(json!({}))] {
+                    let denied = api_request(&state, remote, guest, path, body, 403).await;
+                    assert_eq!(denied, json!({"error":GUEST_FORBIDDEN}), "{path}");
+                }
+            }
+            for path in ["status", "search", "details", "seasons"] {
+                api_request(&state, remote, guest, path, Some(json!({})), 403).await;
+            }
+            for path in [
+                "library/match",
+                "suggestions",
+                "details?receiptId=abc",
+                "details?receiptId=",
+            ] {
+                api_request(&state, remote, guest, path, None, 403).await;
+            }
+            for path in [
+                "search?kind=tv",
+                "details?source=tvmaze&kind=tv&id=7",
+                "seasons?showId=7",
+            ] {
+                api_request(&state, remote, guest, path, None, 200).await;
+            }
+            for (refresh, code) in [(true, 403), (false, 200)] {
+                api_request(
+                    &state,
+                    remote,
+                    guest,
+                    "library/match",
+                    Some(json!({"items":[],"refresh":refresh})),
+                    code,
+                )
+                .await;
+            }
+            device_request(&state, remote, None, "suggestions", Some(json!({})), 403).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn guest_failures_and_credentials_are_separate_from_device_and_pairing_auth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = backend(tmp.path()).await;
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let (_, guest) = state.guest_invites.create("Guest").unwrap();
+        let (_, device) = state.devices.pair("Device").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-pairing-code", "Test99".parse().unwrap());
+        headers.insert("x-guest-token", guest.parse().unwrap());
+        assert_eq!(
+            state.check_authorized(&headers, ip).err().unwrap().status(),
+            400
+        );
+        headers.insert("x-device-token", "invalid".parse().unwrap());
+        assert_eq!(
+            state.check_authorized(&headers, ip).err().unwrap().status(),
+            400
+        );
+        headers.remove("x-guest-token");
+        assert_eq!(
+            state.check_authorized(&headers, ip).err().unwrap().status(),
+            401
+        );
+        headers.insert("x-device-token", device.parse().unwrap());
+        assert!(matches!(
+            state.check_authorized(&headers, ip),
+            Ok(AuthContext::Device(_))
+        ));
+        for _ in 0..10 {
+            api_request(
+                &state,
+                false,
+                Some(("x-guest-token", "invalid")),
+                "status",
+                None,
+                401,
+            )
+            .await;
+        }
+        api_request(
+            &state,
+            false,
+            Some(("x-guest-token", &guest)),
+            "status",
+            None,
+            429,
+        )
+        .await;
+        for token in [Some(device.as_str()), None] {
+            let status = device_request(&state, false, token, "status", None, 200).await;
+            assert_eq!(status["role"], "owner");
+            assert_eq!(status["guestInvitesAvailable"], true);
+            assert_eq!(status["pendingSuggestionsCount"], 0);
+        }
+    }
+
+    fn suggestion(id: u32) -> Value {
+        json!({
+            "source":"tvmaze", "kind":"tv", "id":id.to_string(),
+            "requestId":format!("suggestion-request-{id}"), "suggestedBy":"  Jo\nan  "
+        })
+    }
+
+    #[tokio::test]
+    async fn suggestions_reject_untrusted_fields_and_invalid_choices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = backend(tmp.path()).await;
+        cache_show(&state, 7);
+        let (_, token) = state.guest_invites.create("Family").unwrap();
+        let guest = Some(("x-guest-token", token.as_str()));
+        for (field, value) in [
+            ("source", json!("tmdb")),
+            ("kind", json!("game")),
+            ("id", json!(7)),
+            ("id", json!("0bad")),
+            ("requestId", json!("short")),
+            ("seasonId", Value::Null),
+            ("seasonId", json!("?")),
+            ("seasonId", json!("99")),
+            ("receiptId", json!("saved")),
+            ("title", json!("Spoofed")),
+            ("poster", json!("Spoofed")),
+            ("torrents", json!([])),
+            ("magnetUri", json!("invalid")),
+            ("suggestedBy", Value::Null),
+            ("suggestedBy", json!(" \n ")),
+            ("suggestedBy", json!("x".repeat(41))),
+        ] {
+            let mut invalid = suggestion(7);
+            invalid[field] = value;
+            let error = api_request(&state, true, guest, "suggestions", Some(invalid), 400).await;
+            if field == "suggestedBy" {
+                assert_eq!(error["error"], "Enter your name to send a suggestion.");
+            }
+        }
+        let mut movie = suggestion(7);
+        movie["source"] = json!("yts");
+        movie["kind"] = json!("movie");
+        movie["seasonId"] = json!("10");
+        api_request(&state, true, guest, "suggestions", Some(movie), 400).await;
+        for path in ["suggestions/approve", "suggestions/deny"] {
+            for bad in [
+                json!({}),
+                json!({"suggestionId":"bad id"}),
+                json!({"suggestionId":"x","extra":true}),
+                json!({"suggestionId":"x","saveToInbox":1}),
+            ] {
+                device_request(&state, true, None, path, Some(bad), 400).await;
+            }
+            let missing = device_request(
+                &state,
+                true,
+                None,
+                path,
+                Some(json!({"suggestionId":"absent"})),
+                404,
+            )
+            .await;
+            assert_eq!(missing["error"], "This suggestion is no longer available.");
+        }
+        device_request(
+            &state,
+            true,
+            None,
+            "suggestions/deny",
+            Some(json!({"suggestionId":"x","saveToInbox":false})),
+            400,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn suggestions_resolve_deduplicate_and_move_to_the_owner_inbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = backend(tmp.path()).await;
+        cache_show(&state, 7);
+        let (invite, token) = state.guest_invites.create("Family").unwrap();
+        let guest = Some(("x-guest-token", token.as_str()));
+        let submit =
+            |body, expected| api_request(&state, true, guest, "suggestions", Some(body), expected);
+        let (_, device) = state.devices.pair("Owner").unwrap();
+        let owner =
+            |path, body| device_request(&state, true, Some(device.as_str()), path, body, 200);
+
+        let mut first = suggestion(7);
+        first["seasonId"] = json!("010");
+        first["requestId"] = json!("a".repeat(80));
+        let id = &first["requestId"];
+        let (a, b) = tokio::join!(submit(first.clone(), 200), submit(first.clone(), 200));
+        let (created, retry) = if a["duplicate"] == true {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        assert_eq!(
+            created,
+            json!({"suggestionId":id,"duplicate":false,"alreadyPending":false})
+        );
+        assert_eq!(retry, json!({"suggestionId":id,"duplicate":true}));
+
+        let mut another = first.clone();
+        another["seasonId"] = json!("20");
+        assert_eq!(
+            submit(another.clone(), 400).await["error"],
+            "Request ID was already used for another title or season"
+        );
+        another["requestId"] = json!("second-request-id");
+        submit(another.clone(), 200).await;
+        let mut same = suggestion(7);
+        same["seasonId"] = json!("10");
+        same["suggestedBy"] = json!("Someone else");
+        assert_eq!(
+            submit(same, 200).await,
+            json!({"suggestionId":id,"duplicate":true,"alreadyPending":true})
+        );
+        let whole = suggestion(7);
+        submit(whole.clone(), 200).await;
+        assert_eq!(owner("status", None).await["pendingSuggestionsCount"], 3);
+
+        let inbox = owner("inbox", None).await;
+        assert_eq!(inbox["items"], json!([]));
+        let pending = inbox["suggestions"].as_array().unwrap();
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending[0]["suggestionId"], whole["requestId"]);
+        assert_eq!(pending[1]["season"]["id"], "20");
+        let item = &pending[2];
+        assert_eq!(item["suggestionId"], *id);
+        assert_eq!(item["title"], "Catalog show 7");
+        assert_eq!(item["poster"], "https://example.org/poster.jpg");
+        assert_eq!(item["source"], "tvmaze");
+        assert_eq!(item["season"]["number"], 1);
+        assert_eq!(item["suggestedBy"], "Joan");
+        assert_eq!(item["inviteId"], invite.invite_id);
+        assert_eq!(item["status"], "pending");
+        assert!(item["suggestedAt"].is_string());
+        assert!(item.get("torrents").is_none() && item.get("magnetUri").is_none());
+
+        let deny = Some(json!({"suggestionId":whole["requestId"]}));
+        assert_eq!(
+            owner("suggestions/deny", deny.clone()).await,
+            json!({"denied":true,"suggestionId":whole["requestId"]})
+        );
+        device_request(&state, true, None, "suggestions/approve", deny, 409).await;
+        let approve = Some(json!({"suggestionId":another["requestId"],"saveToInbox":false}));
+        assert_eq!(
+            owner("suggestions/approve", approve).await,
+            json!({"approved":true,"suggestionId":another["requestId"],"savedReceiptId":null})
+        );
+        assert_eq!(owner("status", None).await["pendingSuggestionsCount"], 1);
+        assert_eq!(owner("inbox", None).await["items"], json!([]));
+
+        let invalid = Some(json!({"suggestionId":id,"saveToInbox":true,"seasonId":"99"}));
+        assert_eq!(
+            device_request(&state, true, None, "suggestions/approve", invalid, 400).await["error"],
+            "This season does not belong to the selected show"
+        );
+        let save = Some(json!({"suggestionId":id,"saveToInbox":true,"seasonId":"20"}));
+        let approved = owner("suggestions/approve", save.clone()).await;
+        assert_eq!(approved["approved"], true);
+        assert_eq!(approved["suggestionId"], *id);
+        assert!(receipt_re().is_match(approved["savedReceiptId"].as_str().unwrap()));
+        assert_eq!(owner("suggestions/approve", save).await, approved);
+        assert_eq!(submit(first.clone(), 200).await, retry);
+        assert_eq!(owner("status", None).await["pendingSuggestionsCount"], 0);
+        let inbox = owner("inbox", None).await;
+        assert_eq!(inbox["suggestions"], json!([]));
+        let saved = inbox["items"].as_array().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0]["receiptId"], approved["savedReceiptId"]);
+        assert_eq!(saved[0]["season"]["id"], "20");
+        assert_eq!(saved[0]["title"], item["title"]);
+        assert!(saved[0].get("suggestedBy").is_none());
+        let db = state.inbox.lock().await;
+        let counts: (i64,i64,i64) = db.query_row(
+            "SELECT count(decided_at), sum(status='denied'), (SELECT count(*) FROM selections WHERE handler_status='succeeded' AND removed=0) FROM suggestions",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(counts, (3, 1, 1));
+    }
+
+    #[test]
+    fn failed_inbox_save_rolls_back_approval() {
+        let mut db = init_inbox_db(Path::new(":memory:")).unwrap();
+        db.execute_batch(
+            r#"INSERT INTO suggestions (id,invite_id,suggested_by,created_at,payload)
+               VALUES ('request','invite','Jo','2026-01-01','{"id":"42","kind":"movie","torrents":[],"magnetUri":"invalid"}');
+               CREATE TRIGGER fail_save BEFORE INSERT ON selections
+               BEGIN SELECT RAISE(ABORT, 'write failed'); END;"#,
+        ).unwrap();
+        assert!(decide_suggestion(&mut db, "request", true, true, None).is_err());
+        let pending = pending_suggestions(&db).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["source"], "yts");
+        assert!(pending[0].get("torrents").is_none());
+        assert!(pending[0].get("magnetUri").is_none());
+        assert!(AppBackend::inbox_items(&mut db).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn suggestion_rate_and_pending_limits_are_per_invite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = backend(tmp.path()).await;
+        let (_, token) = state.guest_invites.create("Guest").unwrap();
+        let submit = |id, expected| {
+            api_request(
+                &state,
+                true,
+                Some(("x-guest-token", token.as_str())),
+                "suggestions",
+                Some(suggestion(id)),
+                expected,
+            )
+        };
+        for id in 1..=20 {
+            cache_show(&state, id);
+            submit(id, 200).await;
+        }
+        assert_eq!(submit(1, 200).await["duplicate"], true);
+        assert_eq!(
+            submit(21, 429).await["error"],
+            "Too many suggestions sent. Wait a minute and try again."
+        );
+        state.suggestion_submissions.lock().clear();
+        assert_eq!(
+            submit(21, 400).await["error"],
+            "You have too many pending suggestions. Ask the host to review them first."
+        );
+        let (_, other) = state.guest_invites.create("Other").unwrap();
+        cache_show(&state, 21);
+        api_request(
+            &state,
+            true,
+            Some(("x-guest-token", &other)),
+            "suggestions",
+            Some(suggestion(21)),
+            200,
+        )
+        .await;
+    }
+
+    #[test]
+    fn review_retains_only_the_latest_two_hundred_decisions() {
+        let db = init_inbox_db(Path::new(":memory:")).unwrap();
+        for id in 0..202 {
+            db.execute("INSERT INTO suggestions(id,invite_id,suggested_by,created_at,payload) VALUES (?1,'i','a','now','{}')",[id.to_string()]).unwrap();
+        }
+        for id in 0..201 {
+            assert!(mark_reviewed(&db, &id.to_string(), "denied", "now").unwrap());
+        }
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*),sum(status='pending'),sum(id='0') FROM suggestions",
+                [],
+                |r| Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?
+                ))
+            )
+            .unwrap(),
+            (201, 1, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn downloads_require_pending_suggestions_and_approve_after_add() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = backend(tmp.path()).await;
+        let opts = DownloadOptions {
+            download_folder: tmp.path().join("downloads").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let engine = TorrentEngine::start_with_config(
+            tmp.path(),
+            opts,
+            EngineConfig {
+                isolated: true,
+                stall_grace: Duration::from_secs(60),
+            },
+        )
+        .await
+        .unwrap();
+        Arc::get_mut(&mut state).unwrap().engine = Some(engine.clone());
+        let (_, token) = state.guest_invites.create("Guest").unwrap();
+        for id in 1..=2 {
+            cache_show(&state, id);
+            api_request(
+                &state,
+                true,
+                Some(("x-guest-token", &token)),
+                "suggestions",
+                Some(suggestion(id)),
+                200,
+            )
+            .await;
+        }
+        let deny = |id, expected| {
+            device_request(
+                &state,
+                false,
+                None,
+                "suggestions/deny",
+                Some(json!({"suggestionId":suggestion(id)["requestId"]})),
+                expected,
+            )
+        };
+        deny(1, 200).await;
+        let download =
+            |body, expected| device_request(&state, false, None, "downloads", Some(body), expected);
+        let mut body = json!({"kind":"tv","source":"tvmaze","id":"1","suggestionId":suggestion(1)["requestId"],
+            "magnetUri":format!("magnet:?xt=urn:btih:{}&tr=udp%3A%2F%2F127.0.0.1%3A1%2Fannounce","b".repeat(40))});
+        let conflict = json!({"error":"This suggestion was already reviewed.","code":"suggestion_already_decided"});
+        assert_eq!(download(body.clone(), 409).await, conflict);
+        assert!(engine.list_torrents(10, 0).unwrap().items.is_empty());
+        download(json!({"releaseId":"x","suggestionId":"bad id"}), 400).await;
+        download(
+            json!({"releaseId":"x","suggestionId":"x","receiptId":"y"}),
+            400,
+        )
+        .await;
+        body["id"] = json!("2");
+        body["suggestionId"] = suggestion(2)["requestId"].clone();
+        assert_eq!(download(body, 200).await["suggestionApproved"], true);
+        assert_eq!(engine.list_torrents(10, 0).unwrap().items.len(), 1);
+        assert_eq!(deny(2, 409).await, conflict);
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn full_suggestion_inbox_allows_retries_and_reopens_after_review() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = backend(tmp.path()).await;
+        let (_, token) = state.guest_invites.create("Guest").unwrap();
+        let guest = Some(("x-guest-token", token.as_str()));
+        let submit =
+            |body, expected| api_request(&state, true, guest, "suggestions", Some(body), expected);
+        let others = [
+            state.guest_invites.create("Second").unwrap().1,
+            state.guest_invites.create("Third").unwrap().1,
+        ];
+        for id in 1..=51 {
+            cache_show(&state, id);
+            if id <= 40 {
+                let token = &others[((id - 1) / 20) as usize];
+                api_request(
+                    &state,
+                    true,
+                    Some(("x-guest-token", token)),
+                    "suggestions",
+                    Some(suggestion(id)),
+                    200,
+                )
+                .await;
+            } else if id <= 50 {
+                submit(suggestion(id), 200).await;
+            }
+        }
+        assert_eq!(
+            submit(suggestion(51), 400).await["error"],
+            "The suggestion inbox is full. Ask the host to review pending suggestions."
+        );
+        assert_eq!(submit(suggestion(1), 200).await["duplicate"], true);
+        let mut duplicate = suggestion(1);
+        duplicate["requestId"] = json!("different-request-id");
+        submit(duplicate, 400).await;
+        let approve = Some(json!({"suggestionId":suggestion(1)["requestId"]}));
+        let result = device_request(&state, false, None, "suggestions/approve", approve, 200).await;
+        assert!(result["savedReceiptId"].is_null());
+        submit(suggestion(51), 200).await;
+        let inbox = device_request(&state, false, None, "inbox", None, 200).await;
+        assert_eq!(inbox["suggestions"].as_array().unwrap().len(), 50);
+        assert_eq!(inbox["suggestions"][0]["id"], "51");
     }
 
     #[tokio::test]
@@ -3319,9 +4689,8 @@ mod hot_path_tests {
         assert!(!current().stalled);
         // Reject rescue if the replacement hash already exists in Downloads without mutating either torrent.
         let existing_hash = "d".repeat(40);
-        let existing_magnet = format!(
-            "magnet:?xt=urn:btih:{existing_hash}&tr=udp%3A%2F%2F127.0.0.1%3A1%2Fannounce"
-        );
+        let existing_magnet =
+            format!("magnet:?xt=urn:btih:{existing_hash}&tr=udp%3A%2F%2F127.0.0.1%3A1%2Fannounce");
         engine
             .add(
                 ResolvedTorrentSource {
@@ -3443,7 +4812,9 @@ mod hot_path_tests {
         if let Some(index) = get_embedded_asset("index.html") {
             let initial = page(false);
             assert_eq!(initial.status(), StatusCode::OK);
-            let body = axum::body::to_bytes(initial.into_body(), usize::MAX).await.unwrap();
+            let body = axum::body::to_bytes(initial.into_body(), usize::MAX)
+                .await
+                .unwrap();
             assert_eq!(body, index);
         } else {
             assert_eq!(page(false).status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -3459,12 +4830,20 @@ mod hot_path_tests {
         for gzip in [false, true] {
             let response = page(gzip);
             assert_eq!(response.status(), StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
-            let expected = if gzip { cached.gz.as_ref().unwrap() } else { &cached.raw };
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let expected = if gzip {
+                cached.gz.as_ref().unwrap()
+            } else {
+                &cached.raw
+            };
             assert_eq!(body.as_ptr(), expected.as_ptr());
         }
         std::fs::write(&index, "new build").unwrap();
-        let body = axum::body::to_bytes(page(false).into_body(), 4096).await.unwrap();
+        let body = axum::body::to_bytes(page(false).into_body(), 4096)
+            .await
+            .unwrap();
         assert_eq!(body, "new build");
 
         std::fs::write(tmp.path().join("outside.html"), "private").unwrap();
@@ -3496,10 +4875,13 @@ mod hot_path_tests {
         let mut device_headers = HeaderMap::new();
         device_headers.insert("x-device-token", token.parse().unwrap());
         state.check_authorized(&device_headers, peer).unwrap();
-        assert_eq!(state.failures.lock()[&(peer, false)].len(), 1);
+        assert_eq!(
+            state.failures.lock()[&(peer, AuthKind::PairingCode)].len(),
+            1
+        );
         state.check_authorized(&valid, peer).unwrap();
         let failures = state.failures.lock();
-        assert!(!failures.contains_key(&(peer, false)));
-        assert_eq!(failures[&(other, false)].len(), 1);
+        assert!(!failures.contains_key(&(peer, AuthKind::PairingCode)));
+        assert_eq!(failures[&(other, AuthKind::PairingCode)].len(), 1);
     }
 }

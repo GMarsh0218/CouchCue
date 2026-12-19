@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { IntegrationSettings } from './IntegrationSettings';
+import GuestInvites from './GuestInvites';
 import { PairedDevices } from './PairedDevices';
 import './settings.css';
 
@@ -68,6 +69,7 @@ export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolder
     <div role="tabpanel" id="settings-panel-connections" aria-labelledby="settings-tab-connections" hidden={tab !== 'connections'} tabIndex={0}>
       <IntegrationSettings api={api} canManageIntegrations={canManageFolders} onSaved={onIntegrationsChanged}/>
       {deviceStatus?.devicePairingAvailable && <PairedDevices api={api} status={deviceStatus} onForget={onForget} onDisconnect={onDisconnect}/>}
+      {tab === 'connections' && deviceStatus?.guestInvitesAvailable === true && <GuestInvites api={api} canManageFolders={canManageFolders}/>}
     </div>
     <div className="settings-credits" role="tabpanel" id="settings-panel-credits" aria-labelledby="settings-tab-credits" hidden={tab !== 'credits'} tabIndex={0}>
       <h3>Credits</h3>

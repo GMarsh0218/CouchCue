@@ -676,3 +676,46 @@ main > .search { margin-top: 28px; }
 .rescue-picker .release-row:disabled { opacity: 1; color: var(--muted); }
 .rescue-picker button { height: auto; white-space: normal; min-height: 42px; }
 .rescue-picker .delete-incomplete { color: var(--error-text); background: var(--error-bg); }
+
+.nav-badge {
+  background: var(--primary-fill);
+  color: var(--on-primary);
+  border-radius: 20px;
+  font-size: 11px;
+  line-height: 18px;
+  min-width: 18px;
+  padding: 0 5px;
+}
+.mobile-nav button { position: relative; }
+.mobile-nav .nav-badge { position: absolute; top: 0; left: calc(50% + 8px); }
+.guest-entry {
+  max-width: 440px;
+  margin: 12vh auto;
+  padding: clamp(20px, 5vw, 40px);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.guest-entry p, .suggestion-meta { color: var(--muted); line-height: 1.6; }
+.guest-form { display: grid; gap: 10px; margin: 20px 0; font-size: 14px; }
+.guest-form input, .invite-url-row input {
+  min-width: 0;
+  width: 100%;
+  padding: 12px;
+  color: var(--green);
+  background: var(--card);
+  border: 1px solid var(--border-input);
+  border-radius: 5px;
+  font-size: 16px;
+}
+.guest-form input:focus-visible, .invite-url-row input:focus-visible { outline-color: var(--focus-ring); }
+.guest-badge { min-width: 0; max-width: 32vw; }
+.guest-badge span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.suggestions-section { margin-bottom: 24px; }
+.suggestions-section .section-heading { flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
+.suggestions-section article, .detail-content { min-width: 0; overflow-wrap: anywhere; }
+.suggestions-section .card-meta h3 { white-space: normal; overflow-wrap: anywhere; }
+.suggestions-section .grid { margin-bottom: 32px; }
+.suggestion-meta { font-size: 13px; margin: 10px 0; }
+.suggestion-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.suggestion-actions button { flex: 1; padding: 10px 8px; min-height: 44px; justify-content: center; }
+.suggestion-banner { background: var(--surface-hover); color: var(--green); padding: 12px; border-radius: 6px; }
