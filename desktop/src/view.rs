@@ -2236,6 +2236,67 @@ fn connections_tab(s: &AppState, pal: &'static Colors, overlays: &mut Vec<El>) -
         );
     }
 
+    panel = panel.child(
+        row()
+            .items_center()
+            .gap(12.0)
+            .flex_wrap()
+            .child(text("Paired devices").font(t::SETTINGS_H3).color(pal.green))
+            .child(secondary_button(
+                "refresh-devices",
+                "Refresh",
+                s.devices_busy,
+                pal,
+                |s, _| s.update_devices(None),
+            )),
+    );
+    if !s.devices_error.is_empty() {
+        panel = panel.child(
+            text(s.devices_error.clone())
+                .role("alert")
+                .color(pal.error_text)
+                .wrap(),
+        );
+    } else if s.devices_busy || s.devices.is_empty() {
+        panel = panel.child(
+            text(if s.devices_busy {
+                "Updating devices…"
+            } else {
+                "No remembered devices."
+            })
+            .font(t::BODY)
+            .color(pal.muted),
+        );
+    }
+    for device in &s.devices {
+        let id = device.device_id.clone();
+        panel = panel.child(
+            col()
+                .gap(6.0)
+                .child(
+                    text(device.label.clone())
+                        .font(t::LABEL)
+                        .color(pal.green)
+                        .wrap(),
+                )
+                .child(
+                    text(format!(
+                        "Paired {} · Last seen {}",
+                        device.created_at, device.last_seen_at
+                    ))
+                    .font(t::SMALL)
+                    .color(pal.muted)
+                    .wrap(),
+                )
+                .child(secondary_button(
+                    format!("revoke-{id}"),
+                    "Revoke",
+                    s.devices_busy,
+                    pal,
+                    move |s, _| s.update_devices(Some(id.clone())),
+                )),
+        );
+    }
     panel
 }
 

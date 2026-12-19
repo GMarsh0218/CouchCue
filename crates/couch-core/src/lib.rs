@@ -3,12 +3,14 @@
 //! Provides the HTTP API server (`axum`), catalog integrations (TMDB, YTS, TVmaze, Prowlarr),
 //! media library discovery (Jellyfin, Plex), QR code generation, and `librqbit` torrent engine.
 
+pub mod device_auth;
 pub mod embedded_dist;
 pub mod env_config;
 pub mod paths;
 pub mod errors;
 pub mod integration_settings;
 pub mod magnets;
+pub mod library_index;
 pub mod media_libraries;
 pub mod prowlarr;
 pub mod qr_encode;

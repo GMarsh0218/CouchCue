@@ -36,16 +36,18 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast};
 use tokio_util::sync::CancellationToken;
 use url::{Url, form_urlencoded};
 
+use crate::device_auth::{DeviceAuthStore, DeviceRecord, valid_id};
 use crate::embedded_dist::{get_embedded_asset, has_embedded_dist};
 use crate::errors::{ApiFailure, IntegrationError, TorrentError};
 use crate::integration_settings::IntegrationSettings;
+use crate::library_index::{LibraryIndex, Request as LibraryRequest};
 use crate::magnets::tv_magnet;
 use crate::media_libraries::{discover_libraries, resolve_clean_path};
 use crate::prowlarr::{ProwlarrClient, ResolvedTorrentSource};
 use crate::qr_encode::encode_qr_bits;
 use crate::releases::{BindingKey, ReleaseBroker};
 use crate::tmdb::{CatalogFilters, JsonHttpError, TMDBClient, fetch_bounded_json};
-use crate::torrent_engine::{DownloadOptions, EngineConfig, TorrentEngine};
+use crate::torrent_engine::{DownloadCatalogRef, DownloadOptions, EngineConfig, TorrentEngine};
 use crate::yts::{YTSClient, plain_html};
 
 fn pairing_re() -> &'static Regex {
@@ -95,7 +97,10 @@ fn rating_re() -> &'static Regex {
 
 pub fn post_body_limit(path: &str) -> Option<usize> {
     match path {
-        "/api/selections"
+        "/api/devices/pair"
+        | "/api/devices/revoke"
+        | "/api/devices/forget"
+        | "/api/selections"
         | "/api/inbox/remove"
         | "/api/downloads/recover-storage"
         | "/api/downloads/remove"
@@ -104,7 +109,8 @@ pub fn post_body_limit(path: &str) -> Option<usize> {
         | "/api/integrations/test" => Some(4096),
         "/api/integrations" => Some(16 * 1024),
         "/api/downloads/move" => Some(32 * 1024),
-        "/api/downloads" => Some(48 * 1024),
+        "/api/downloads" | "/api/downloads/rescue" => Some(48 * 1024),
+        "/api/library/match" => Some(64 * 1024),
         "/api/options" => Some(96 * 1024),
         _ => None,
     }
@@ -212,6 +218,7 @@ pub struct ServerOptions {
     pub phone_host: Option<String>,
     pub start_torrent_engine: bool,
     pub isolated_torrent_engine: bool,
+    pub discover_media_libraries: bool,
 }
 
 impl ServerOptions {
@@ -234,16 +241,19 @@ impl ServerOptions {
             phone_host: None,
             start_torrent_engine: true,
             isolated_torrent_engine: false,
+            discover_media_libraries: !cfg!(test),
         }
     }
 }
 
 pub struct AppBackend {
+    library_index: Arc<parking_lot::Mutex<LibraryIndex>>,
     pub root: PathBuf,
     pub data_dir: PathBuf,
     dist_dir: Option<PathBuf>,
     pub inbox_db_path: PathBuf,
     pub pairing_code: String,
+    devices: Arc<DeviceAuthStore>,
     pairing_digest: [u8; 32],
     hostname: String,
     pub integrations: Arc<IntegrationSettings>,
@@ -254,11 +264,16 @@ pub struct AppBackend {
     inbox: Arc<AsyncMutex<Connection>>,
     options: Arc<Mutex<DownloadOptions>>,
     options_lock: AsyncMutex<()>,
-    failures: Mutex<HashMap<IpAddr, Vec<Instant>>>,
+    failures: Mutex<HashMap<(IpAddr, bool), Vec<Instant>>>,
     dist_root: OnceLock<PathBuf>,
     static_cache: Mutex<(HashMap<PathBuf, Arc<CachedStaticAsset>>, Vec<PathBuf>)>,
     remote_cache: Mutex<RemoteJsonCache>,
     poster_cache: Mutex<PosterCache>,
+}
+
+enum AuthContext {
+    PairingCode,
+    Device(DeviceRecord),
 }
 
 impl AppBackend {
@@ -311,6 +326,7 @@ impl AppBackend {
                 initial_options.clone(),
                 EngineConfig {
                     isolated: opts.isolated_torrent_engine,
+                    ..Default::default()
                 },
             )
             .await
@@ -329,6 +345,10 @@ impl AppBackend {
         Ok(Arc::new(Self {
             root: opts.root.clone(),
             dist_dir: opts.dist_dir.clone(),
+            devices: Arc::new(
+                DeviceAuthStore::open(&data_dir, &pairing_digest)
+                    .map_err(|e| format!("Could not open paired devices: {e}"))?,
+            ),
             data_dir,
             inbox_db_path,
             pairing_code,
@@ -340,6 +360,7 @@ impl AppBackend {
             engine_error,
             stopping: AtomicBool::new(false),
             inbox: Arc::new(AsyncMutex::new(inbox)),
+            library_index: LibraryIndex::new(&initial_options, opts.discover_media_libraries),
             options: Arc::new(Mutex::new(initial_options)),
             options_lock: AsyncMutex::new(()),
             failures: Mutex::new(HashMap::new()),
@@ -504,6 +525,7 @@ impl AppBackend {
             }
         }
 
+        self.library_index.lock().update(&next);
         Ok(next)
     }
 
@@ -1309,7 +1331,11 @@ impl AppBackend {
         Ok(json!({ "removed": true }))
     }
 
-    fn check_authorized(&self, headers: &HeaderMap, peer_ip: IpAddr) -> Result<(), Response> {
+    fn check_authorized(
+        &self,
+        headers: &HeaderMap,
+        peer_ip: IpAddr,
+    ) -> Result<AuthContext, Response> {
         let accepts_gz = accepts_gzip(headers);
         if let Some(origin_raw) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
             let origin_netloc = Url::parse(origin_raw)
@@ -1333,15 +1359,10 @@ impl AppBackend {
         }
 
         let now = Instant::now();
-        let provided = headers
-            .get("x-pairing-code")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let provided_digest = Sha256::digest(provided.as_bytes());
-        let matches = bool::from(provided_digest.as_slice().ct_eq(&self.pairing_digest));
-
+        let is_device = headers.contains_key("x-device-token");
+        let bucket = (peer_ip, is_device);
         let mut failures = self.failures.lock();
-        if let Some(attempts) = failures.get_mut(&peer_ip) {
+        if let Some(attempts) = failures.get_mut(&bucket) {
             attempts.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
             if attempts.len() >= 10 {
                 return Err(json_response(
@@ -1350,19 +1371,34 @@ impl AppBackend {
                     accepts_gz,
                 ));
             }
-            if matches {
-                failures.remove(&peer_ip);
-            }
         }
-        if !matches {
-            failures.entry(peer_ip).or_default().push(now);
-            return Err(json_response(
-                StatusCode::UNAUTHORIZED,
-                &json!({ "error": "Enter the pairing code shown on your computer." }),
-                accepts_gz,
-            ));
+        let auth = if let Some(token) = headers.get("x-device-token") {
+            self.devices
+                .verify(token.as_bytes())
+                .map(AuthContext::Device)
+        } else {
+            let provided = headers
+                .get("x-pairing-code")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            bool::from(
+                Sha256::digest(provided.as_bytes())
+                    .as_slice()
+                    .ct_eq(&self.pairing_digest),
+            )
+            .then_some(AuthContext::PairingCode)
+        };
+        if let Some(auth) = auth {
+            failures.remove(&bucket);
+            return Ok(auth);
         }
-        Ok(())
+        failures.entry(bucket).or_default().push(now);
+        let error = if is_device {
+            json!({"error":"This device is no longer paired. Enter the connection code from your computer.", "code":"device_revoked"})
+        } else {
+            json!({"error":"Enter the pairing code shown on your computer."})
+        };
+        Err(json_response(StatusCode::UNAUTHORIZED, &error, accepts_gz))
     }
 
     fn load_static_asset(
@@ -1734,14 +1770,15 @@ async fn handle_get(
     }
 
     if path.starts_with("/api/") {
-        if let Err(resp) = state.check_authorized(headers, peer_ip) {
-            return resp;
-        }
+        let auth = match state.check_authorized(headers, peer_ip) {
+            Ok(auth) => auth,
+            Err(resp) => return resp,
+        };
         let args = parse_query_map(query);
         if path == "/api/downloads/poster" {
             return handle_download_poster(state, &args, accepts_gz).await;
         }
-        let outcome = handle_api_get(state, path, &args, can_manage).await;
+        let outcome = handle_api_get(state, path, &args, can_manage, auth).await;
         return match outcome {
             Ok(val) => json_response(StatusCode::OK, &val, accepts_gz),
             Err(err) => api_failure_response(err, accepts_gz, false),
@@ -1801,14 +1838,54 @@ async fn handle_download_poster(
     }
 }
 
+fn rescue_target(
+    engine: &TorrentEngine,
+    id: Option<&str>,
+) -> Result<(String, DownloadCatalogRef), ApiFailure> {
+    let tid = id
+        .filter(|s| hex_hash_re().is_match(s))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let catalog = engine.rescue_reference(&tid).ok_or_else(|| {
+        ApiFailure::BadRequest("This download cannot be replaced. Refresh Downloads.".into())
+    })?;
+    Ok((tid, catalog))
+}
+
 async fn handle_api_get(
     state: &Arc<AppBackend>,
     path: &str,
     args: &HashMap<String, Vec<String>>,
     can_manage: bool,
+    auth: AuthContext,
 ) -> Result<Value, ApiFailure> {
     match path {
+        "/api/devices" => {
+            if !can_manage {
+                return Err(ApiFailure::Forbidden(
+                    "Manage devices on the server PC.".into(),
+                ));
+            }
+            Ok(json!({"items":state.devices.list()}))
+        }
+        "/api/library" => {
+            if args
+                .iter()
+                .any(|(key, values)| key != "refresh" || values != &["1"])
+            {
+                return Err(ApiFailure::BadRequest("Invalid library query.".into()));
+            }
+            Ok(LibraryIndex::query(
+                &state.library_index,
+                args.contains_key("refresh"),
+                None,
+            ))
+        }
         "/api/status" => {
+            let (mode, current) = match auth {
+                AuthContext::Device(record) => ("device", Some(record)),
+                AuthContext::PairingCode => ("pairing_code", None),
+            };
             let ready = state.engine.as_ref().is_some_and(|e| e.is_ready());
             let err = state
                 .engine
@@ -1819,6 +1896,10 @@ async fn handle_api_get(
             Ok(json!({
                 "name": state.hostname,
                 "online": true,
+                "devicePairingAvailable": true,
+                "authMode": mode,
+                "currentDevice": current,
+                "libraryIndexAvailable": true,
                 "torrentEngineReady": ready,
                 "torrentEngineError": err,
                 "canManageFolders": can_manage,
@@ -1836,6 +1917,9 @@ async fn handle_api_get(
                     "Change folder locations in Settings on the computer running Couch Cue."
                         .to_string(),
                 ));
+            }
+            if !state.library_index.lock().discovers_media_servers() {
+                return Ok(json!({"items": [], "servers": [], "warnings": []}));
             }
             let libs = tokio::task::spawn_blocking(discover_libraries)
                 .await
@@ -1861,8 +1945,45 @@ async fn handle_api_get(
                 return Ok(item);
             }
             let refresh = first_arg(args, "refresh") == Some("1");
-            let found = state.releases.search(item, season, binding, refresh).await?;
+            let found = state
+                .releases
+                .search(item, season, binding, refresh)
+                .await?;
             Ok(serde_json::to_value(found).unwrap())
+        }
+        "/api/downloads/rescue-releases" => {
+            if args
+                .iter()
+                .any(|(k, v)| !matches!(k.as_str(), "torrentId" | "refresh") || v.len() != 1)
+                || first_arg(args, "refresh").is_some_and(|v| v != "1")
+            {
+                return Err(ApiFailure::BadRequest("Invalid release search.".into()));
+            }
+            let (tid, catalog) =
+                rescue_target(state.require_engine()?, first_arg(args, "torrentId"))?;
+            let mut reference = if catalog.receipt_id.is_empty() {
+                json!({"source":catalog.source,"kind":catalog.kind,"id":catalog.id})
+            } else {
+                json!({"receiptId":catalog.receipt_id})
+            };
+            if !catalog.season_id.is_empty() && catalog.receipt_id.is_empty() {
+                reference["seasonId"] = json!(catalog.season_id);
+            }
+            let (item, season, binding) = state
+                .resolved_reference(reference.as_object().unwrap(), true)
+                .await?;
+            let found = state
+                .releases
+                .search(item, season, binding, args.contains_key("refresh"))
+                .await?;
+            Ok(json!({
+                "torrentId": tid,
+                "title": catalog.title,
+                "kind": catalog.kind,
+                "seasonNumber": catalog.season_number,
+                "items": state.releases.rescue_items(&found, &catalog),
+                "warnings": found.warnings,
+            }))
         }
         "/api/downloads" => {
             let offset_raw = first_arg(args, "offset").unwrap_or("0");
@@ -1933,9 +2054,10 @@ async fn handle_post(
             accepts_gz,
         );
     };
-    if let Err(resp) = state.check_authorized(headers, peer_ip) {
-        return resp;
-    }
+    let auth = match state.check_authorized(headers, peer_ip) {
+        Ok(auth) => auth,
+        Err(resp) => return resp,
+    };
     if state.stopping.load(Ordering::Acquire) {
         return json_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1991,7 +2113,7 @@ async fn handle_post(
         }
     };
 
-    let outcome = handle_api_post(state, path, &payload, can_manage).await;
+    let outcome = handle_api_post(state, path, &payload, can_manage, auth).await;
     match outcome {
         Ok(val) => json_response(StatusCode::OK, &val, accepts_gz),
         Err(err) => api_failure_response(err, accepts_gz, path == "/api/downloads"),
@@ -2003,8 +2125,78 @@ async fn handle_api_post(
     path: &str,
     payload: &Map<String, Value>,
     can_manage: bool,
+    auth: AuthContext,
 ) -> Result<Value, ApiFailure> {
     match path {
+        "/api/devices/pair" => {
+            if !matches!(auth, AuthContext::PairingCode) {
+                return Err(ApiFailure::Forbidden(
+                    "Use the connection code to pair a device.".into(),
+                ));
+            }
+            let label = match payload.get("label") {
+                None if payload.is_empty() => String::new(),
+                Some(Value::String(label)) if payload.len() == 1 => label.clone(),
+                _ => return Err(ApiFailure::BadRequest("Invalid device name.".into())),
+            };
+            let store = state.devices.clone();
+            let (record, token) = tokio::task::spawn_blocking(move || store.pair(&label))
+                .await
+                .map_err(|e| ApiFailure::Internal(e.to_string()))?
+                .map_err(ApiFailure::BadRequest)?;
+            let mut response = json!(record);
+            response["token"] = Value::String(token);
+            Ok(response)
+        }
+        "/api/devices/revoke" | "/api/devices/forget" => {
+            let forget = path == "/api/devices/forget";
+            let id = if forget {
+                if !payload.is_empty() {
+                    return Err(ApiFailure::BadRequest("Expected an empty object.".into()));
+                }
+                match auth {
+                    AuthContext::Device(device) => device.device_id,
+                    AuthContext::PairingCode => return Ok(json!({"forgotten":true})),
+                }
+            } else {
+                if !can_manage {
+                    return Err(ApiFailure::Forbidden(
+                        "Manage devices on the server PC.".into(),
+                    ));
+                }
+                payload
+                    .get("deviceId")
+                    .and_then(Value::as_str)
+                    .filter(|id| payload.len() == 1 && valid_id(id))
+                    .ok_or_else(|| ApiFailure::BadRequest("Invalid device ID.".into()))?
+                    .to_owned()
+            };
+            let store = state.devices.clone();
+            let target = id.clone();
+            tokio::task::spawn_blocking(move || store.revoke(&target))
+                .await
+                .map_err(|e| ApiFailure::Internal(e.to_string()))?
+                .map_err(|_| ApiFailure::Internal("Could not revoke device.".into()))?;
+            Ok(if forget {
+                json!({"forgotten":true})
+            } else {
+                json!({"revoked":true,"deviceId":id})
+            })
+        }
+        "/api/library/match" => {
+            let request: LibraryRequest = serde_json::from_value(Value::Object(payload.clone()))
+                .map_err(|_| ApiFailure::BadRequest("Invalid library request.".into()))?;
+            if !request.valid() {
+                return Err(ApiFailure::BadRequest(
+                    "Check up to 100 valid library items.".into(),
+                ));
+            }
+            Ok(LibraryIndex::query(
+                &state.library_index,
+                request.refresh,
+                Some(request.items),
+            ))
+        }
         "/api/options" => {
             let touches_folders = ["tvFolder", "moviesFolder", "downloadFolder"]
                 .iter()
@@ -2076,6 +2268,47 @@ async fn handle_api_post(
                 .remove_inbox_item(receipt_id)
                 .await
                 .map_err(ApiFailure::Internal)
+        }
+        "/api/downloads/rescue" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Rescue {
+                torrent_id: String,
+                release_id: String,
+                delete_files: bool,
+            }
+            let request: Rescue =
+                serde_json::from_value(Value::Object(payload.clone())).map_err(|_| {
+                    ApiFailure::BadRequest(
+                        "Choose a download, release and whether to delete files.".into(),
+                    )
+                })?;
+            let engine = state.require_engine()?;
+            let (tid, old) = rescue_target(engine, Some(&request.torrent_id))?;
+            let binding = (old.source, old.kind, old.id, old.season_id, old.receipt_id);
+            let next = state.releases.catalog(&request.release_id, &binding)?;
+            let eng = Arc::clone(engine);
+            let target = tid.clone();
+            let ack = state
+                .releases
+                .submit_rescue(&request.release_id, binding, move |torrent| async move {
+                    eng.replace(&target, torrent, next, request.delete_files)
+                        .await
+                        .map_err(|e| ApiFailure::BadRequest(e.0))
+                })
+                .await?;
+            let message = if request.delete_files {
+                "Download replaced. Incomplete files deleted."
+            } else {
+                "Download replaced. Incomplete files kept."
+            };
+            Ok(json!({
+                "replacedTorrentId": tid,
+                "torrentId": ack.torrent_id,
+                "duplicate": ack.duplicate,
+                "deletedOldFiles": request.delete_files,
+                "message": message,
+            }))
         }
         "/api/downloads/pause" | "/api/downloads/resume" => {
             let torrent_id = payload
@@ -2225,8 +2458,10 @@ async fn handle_api_post(
                     })?;
                 let validated =
                     tv_magnet(raw_magnet, "TV selection").map_err(ApiFailure::BadRequest)?;
-                let (item, season, _) = state.resolved_reference(payload, false).await?;
-                let base_title = item.get("title").and_then(Value::as_str).unwrap_or("TV");
+                let (item, season, binding) = state.resolved_reference(payload, false).await?;
+                let base_title = crate::releases::display_title(
+                    item.get("title").and_then(Value::as_str).unwrap_or("TV"),
+                );
                 let title = if let Some(num) = season
                     .as_ref()
                     .and_then(|s| s.get("number"))
@@ -2237,8 +2472,17 @@ async fn handle_api_post(
                     base_title.to_string()
                 };
                 let poster = crate::releases::extract_poster_url(&item);
+                let catalog = DownloadCatalogRef {
+                    source: binding.0,
+                    kind: binding.1,
+                    id: binding.2,
+                    season_id: binding.3,
+                    title: base_title.into(),
+                    season_number: season.as_ref().and_then(|s| s["number"].as_i64()),
+                    ..Default::default()
+                };
                 let ack = eng
-                    .add(
+                    .add_with_catalog(
                         ResolvedTorrentSource {
                             magnet_uri: Some(validated.magnet_uri),
                             torrent_bytes: None,
@@ -2248,6 +2492,8 @@ async fn handle_api_post(
                             poster,
                         },
                         "tv",
+                        None,
+                        Some(catalog),
                     )
                     .await?;
                 return Ok(serde_json::to_value(ack).unwrap());
@@ -2262,10 +2508,13 @@ async fn handle_api_post(
                 .await
                 .map_err(ApiFailure::BadRequest)?;
             let kind = binding.1.clone();
+            let catalog = state.releases.catalog(release_id, &binding)?;
             let ack = state
                 .releases
                 .submit(release_id, binding, move |torrent| async move {
-                    eng.add(torrent, &kind).await.map_err(ApiFailure::Torrent)
+                    eng.add_with_catalog(torrent, &kind, None, Some(catalog))
+                        .await
+                        .map_err(ApiFailure::Torrent)
                 })
                 .await?;
             Ok(serde_json::to_value(ack).unwrap())
@@ -2628,6 +2877,7 @@ fn tv_item(s: &Value) -> Value {
         "poster": original,
         "posterThumb": thumb,
         "summary": plain_html(s.get("summary").and_then(Value::as_str).unwrap_or("")),
+        "tvdbId": s.get("externals").and_then(|e| e.get("thetvdb")).cloned().unwrap_or(Value::Null),
         "imdbId": s.get("externals").and_then(|e| e.get("imdb")).cloned().unwrap_or(Value::Null),
         "language": s.get("language").cloned().unwrap_or(Value::Null),
         "status": s.get("status").cloned().unwrap_or(Value::Null),
@@ -2877,6 +3127,313 @@ mod hot_path_tests {
         AppBackend::initialize(&opts).await.unwrap()
     }
 
+    async fn device_request(
+        state: &Arc<AppBackend>,
+        remote: bool,
+        token: Option<&str>,
+        path: &str,
+        body: Option<Value>,
+        expected: u16,
+    ) -> Value {
+        let peer = if remote {
+            "192.0.2.1:1234"
+        } else {
+            "127.0.0.1:1234"
+        };
+        let mut req = Request::builder()
+            .uri(format!("/api/{path}"))
+            .header("x-pairing-code", "Test99");
+        // A revoked token must win even if the code is valid.
+        if let Some(token) = token {
+            req = req.header("x-device-token", token);
+        }
+        let req = match body {
+            Some(body) => req.method("POST").body(Body::from(body.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let response = dispatch_request(
+            State(state.clone()),
+            ConnectInfo(peer.parse().unwrap()),
+            req,
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), expected, "{path}");
+        serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn remembered_device_lifecycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = backend(tmp.path()).await;
+        let empty = Some(json!({}));
+        let status = device_request(&state, true, None, "status", None, 200).await;
+        assert_eq!(status["authMode"], "pairing_code");
+        assert!(status["currentDevice"].is_null());
+        device_request(
+            &state,
+            true,
+            None,
+            "devices/pair",
+            Some(json!({"extra":true})),
+            400,
+        )
+        .await;
+        let paired = device_request(
+            &state,
+            true,
+            None,
+            "devices/pair",
+            Some(json!({"label":"  My\nphone "})),
+            200,
+        )
+        .await;
+        let token = paired["token"].as_str();
+        let db = Connection::open(state.data_dir.join("devices.sqlite3")).unwrap();
+        let hash: Vec<u8> = db
+            .query_row("SELECT token_hash FROM paired_devices", [], |r| r.get(0))
+            .unwrap();
+        assert!(hash == Sha256::digest(token.unwrap().as_bytes()).as_slice());
+        drop(db);
+        drop(state);
+        let state = backend(tmp.path()).await;
+        let status = device_request(&state, true, token, "status", None, 200).await;
+        assert_eq!(status["authMode"], "device");
+        assert_eq!(status["currentDevice"]["label"], "Myphone");
+        device_request(&state, true, token, "devices/pair", empty.clone(), 403).await;
+        device_request(&state, true, token, "devices", None, 403).await;
+        let listed = device_request(&state, false, None, "devices", None, 200).await;
+        assert_eq!(listed["items"][0].as_object().unwrap().len(), 4);
+        assert!(!listed.to_string().contains(token.unwrap()));
+        let target = Some(json!({"deviceId":paired["deviceId"]}));
+        device_request(&state, true, token, "devices/revoke", target.clone(), 403).await;
+        device_request(&state, false, None, "devices/revoke", target, 200).await;
+        assert_eq!(
+            device_request(&state, true, token, "status", None, 401).await["code"],
+            "device_revoked"
+        );
+        let second = device_request(&state, true, None, "devices/pair", empty.clone(), 200).await;
+        let token = second["token"].as_str();
+        device_request(&state, true, token, "devices/forget", empty.clone(), 200).await;
+        device_request(&state, true, token, "status", None, 401).await;
+        let third = device_request(&state, true, None, "devices/pair", empty, 200).await;
+        drop(state);
+        let mut opts = ServerOptions::for_root(tmp.path().to_owned());
+        opts.start_torrent_engine = false;
+        opts.pairing_code = Some("Changed88".into());
+        let rotated = AppBackend::initialize(&opts).await.unwrap();
+        assert!(rotated.devices.list().is_empty());
+        device_request(&rotated, true, third["token"].as_str(), "status", None, 401).await;
+    }
+
+    #[tokio::test]
+    async fn rescue_preserves_history_and_only_removes_the_original_after_a_successful_add() {
+        use crate::prowlarr::{InternalRelease, ReleaseSearchOutput};
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = backend(temp.path()).await;
+        let opts = DownloadOptions {
+            download_folder: temp.path().join("downloads").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let config = EngineConfig {
+            isolated: true,
+            stall_grace: Duration::from_millis(250),
+        };
+        let engine = TorrentEngine::start_with_config(temp.path(), opts.clone(), config.clone())
+            .await
+            .unwrap();
+        let state = Arc::get_mut(&mut app).unwrap();
+        state.engine = Some(engine.clone());
+        state.releases = Arc::new(ReleaseBroker::with_providers(
+            state.integrations.clone(),
+            Arc::new(|_, _, _| {
+                Box::pin(async {
+                    let items = ["a", "b", "c"]
+                        .into_iter()
+                        .map(|letter| {
+                            let hash = letter.repeat(40);
+                            InternalRelease {
+                                public: serde_json::from_value(
+                                    json!({"title":format!("Series {letter}"),"indexer":"Fixture"}),
+                                )
+                                .unwrap(),
+                                source_url: format!("magnet:?xt=urn:btih:{hash}"),
+                                indexer_id: 0,
+                                expected_hashes: HashMap::from([("v1".into(), hash)]),
+                                magnet_only: true,
+                            }
+                        })
+                        .collect();
+                    Ok(ReleaseSearchOutput {
+                        items,
+                        warnings: vec![],
+                    })
+                })
+            }),
+            Arc::new(|_, rel| {
+                Box::pin(async move {
+                    Ok(ResolvedTorrentSource {
+                        magnet_uri: Some(rel.source_url),
+                        ..Default::default()
+                    })
+                })
+            }),
+        ));
+        for (path, data) in [
+            ("1", json!({"id":1,"name":"Series"})),
+            ("1/seasons", json!([{"id":2,"number":1}])),
+        ] {
+            state.remote_cache.lock().entries.insert(
+                format!("https://api.tvmaze.com/shows/{path}"),
+                (Instant::now() + Duration::from_secs(120), data),
+            );
+        }
+        let original = "a".repeat(40);
+        // A loopback tracker keeps the isolated resolver waiting for metadata.
+        let body = json!({
+            "source": "tvmaze", "kind": "tv", "id": "1", "seasonId": "2",
+            "magnetUri": format!("magnet:?xt=urn:btih:{original}&tr=udp%3A%2F%2F127.0.0.1%3A1%2Fannounce"),
+        });
+        handle_api_post(
+            &app,
+            "/api/downloads",
+            body.as_object().unwrap(),
+            true,
+            AuthContext::PairingCode,
+        )
+        .await
+        .unwrap();
+        let current = || engine.list_torrents(10, 0).unwrap().items.remove(0);
+        assert!(!current().stalled);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(current().stalled, "{:?}", current());
+        engine.pause(&original).await.unwrap();
+        assert!(!current().stalled);
+        assert!(engine.rescue_reference(&original).is_none());
+        engine.resume(&original).await.unwrap();
+        assert!(!current().stalled);
+        // Reject rescue if the replacement hash already exists in Downloads without mutating either torrent.
+        let existing_hash = "d".repeat(40);
+        let existing_magnet = format!(
+            "magnet:?xt=urn:btih:{existing_hash}&tr=udp%3A%2F%2F127.0.0.1%3A1%2Fannounce"
+        );
+        engine
+            .add(
+                ResolvedTorrentSource {
+                    magnet_uri: Some(existing_magnet.clone()),
+                    title: Some("Other item".into()),
+                    ..Default::default()
+                },
+                "tv",
+            )
+            .await
+            .unwrap();
+        engine.pause(&existing_hash).await.unwrap();
+        let dup_ref = engine.rescue_reference(&original).unwrap();
+        assert!(
+            engine
+                .replace(
+                    &original,
+                    ResolvedTorrentSource {
+                        magnet_uri: Some(existing_magnet),
+                        ..Default::default()
+                    },
+                    dup_ref,
+                    true,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(engine.list_torrents(10, 0).unwrap().total, 2);
+        assert!(engine.rescue_reference(&existing_hash).is_none());
+        engine.remove(&existing_hash, false).await.unwrap();
+        let reference = engine.rescue_reference(&original).unwrap();
+        assert!(
+            engine
+                .replace(&original, ResolvedTorrentSource::default(), reference, true)
+                .await
+                .is_err()
+        );
+        assert_eq!(current().torrent_id, original);
+        assert!(Path::new(&current().download_location).exists());
+        for (id, index, delete) in [(original.clone(), 1, true), ("b".repeat(40), 2, false)] {
+            let path = PathBuf::from(current().download_location);
+            if !delete {
+                std::fs::write(path.join("partial.bin"), b"partial").unwrap();
+            }
+            let args = HashMap::from([("torrentId".into(), vec![id.clone()])]);
+            let found = handle_api_get(
+                &app,
+                "/api/downloads/rescue-releases",
+                &args,
+                true,
+                AuthContext::PairingCode,
+            )
+            .await
+            .unwrap();
+            assert_eq!(found["items"][0]["alreadyTried"], true);
+            assert_eq!(found["items"][index - 1]["alreadyTried"], true);
+            assert_eq!(found["seasonNumber"], 1);
+            assert_eq!(found["items"][index]["alreadyTried"], false);
+            assert!(!found["items"].to_string().contains(&original));
+            let invalid = json!({"torrentId":id,"releaseId":found["items"][index]["releaseId"],"deleteFiles":"false"});
+            assert!(matches!(
+                handle_api_post(
+                    &app,
+                    "/api/downloads/rescue",
+                    invalid.as_object().unwrap(),
+                    true,
+                    AuthContext::PairingCode,
+                )
+                .await,
+                Err(ApiFailure::BadRequest(_))
+            ));
+            let mut payload = json!({"torrentId":id,"releaseId":found["items"][index-1]["releaseId"],"deleteFiles":delete});
+            assert!(matches!(
+                handle_api_post(
+                    &app,
+                    "/api/downloads/rescue",
+                    payload.as_object().unwrap(),
+                    true,
+                    AuthContext::PairingCode,
+                )
+                .await,
+                Err(ApiFailure::BadRequest(_))
+            ));
+            assert_eq!(current().torrent_id, id);
+            payload["releaseId"] = found["items"][index]["releaseId"].clone();
+            let ack = handle_api_post(
+                &app,
+                "/api/downloads/rescue",
+                payload.as_object().unwrap(),
+                true,
+                AuthContext::PairingCode,
+            )
+            .await
+            .unwrap();
+            assert_eq!(ack["deletedOldFiles"], delete);
+            assert_eq!(path.exists(), !delete);
+            if !delete {
+                assert_eq!(std::fs::read(path.join("partial.bin")).unwrap(), b"partial");
+            }
+            assert_eq!(engine.list_torrents(10, 0).unwrap().total, 1);
+        }
+        engine.close().await;
+        let restarted = TorrentEngine::start_with_config(temp.path(), opts, config)
+            .await
+            .unwrap();
+        let catalog = restarted.rescue_reference(&"c".repeat(40)).unwrap();
+        assert_eq!(catalog.tried_hashes.len(), 3);
+        assert_eq!(catalog.tried_release_titles, ["Series b", "Series c"]);
+        assert_eq!(catalog.season_number, Some(1));
+        restarted.close().await;
+    }
+
     #[tokio::test]
     async fn static_cache_handles_late_build_and_replacement() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2934,9 +3491,15 @@ mod hot_path_tests {
         for ip in [peer, other] {
             assert!(state.check_authorized(&HeaderMap::new(), ip).is_err());
         }
+        // Valid device auth from the same IP must not clear pairing-code failures.
+        let (_, token) = state.devices.pair("Phone").unwrap();
+        let mut device_headers = HeaderMap::new();
+        device_headers.insert("x-device-token", token.parse().unwrap());
+        state.check_authorized(&device_headers, peer).unwrap();
+        assert_eq!(state.failures.lock()[&(peer, false)].len(), 1);
         state.check_authorized(&valid, peer).unwrap();
         let failures = state.failures.lock();
-        assert!(!failures.contains_key(&peer));
-        assert_eq!(failures[&other].len(), 1);
+        assert!(!failures.contains_key(&(peer, false)));
+        assert_eq!(failures[&(other, false)].len(), 1);
     }
 }

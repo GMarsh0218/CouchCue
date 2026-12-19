@@ -123,8 +123,44 @@ fn payload_stamp(path: &str, meta: &ParsedTorrentMeta) -> Option<Vec<(u64, Durat
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DownloadCatalogRef {
+    pub source: String,
+    pub kind: String,
+    pub id: String,
+    pub season_id: String,
+    pub season_number: Option<i64>,
+    pub receipt_id: String,
+    pub title: String,
+    pub release_title: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tried_hashes: Vec<String>,
+    pub tried_release_titles: Vec<String>,
+}
+
+impl DownloadCatalogRef {
+    fn valid(&self) -> bool {
+        let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        numeric(&self.id)
+            && match (self.source.as_str(), self.kind.as_str()) {
+                ("tmdb" | "yts", "movie") => self.season_id.is_empty(),
+                ("tvmaze", "tv") => {
+                    numeric(&self.season_id) && self.season_number.is_some_and(|n| n >= 0)
+                }
+                _ => false,
+            }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct TorrentRow {
-    #[serde(default, deserialize_with = "read_snapshot", skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    catalog_ref: Option<DownloadCatalogRef>,
+    #[serde(
+        default,
+        deserialize_with = "read_snapshot",
+        skip_serializing_if = "Option::is_none"
+    )]
     fastresume: Option<ResumeSnapshot>,
     #[serde(default)]
     magnet: Option<String>,
@@ -169,6 +205,27 @@ struct TorrentRow {
 }
 
 impl TorrentRow {
+    fn rescuable(&self, finished: bool, down_rate: u64) -> bool {
+        !finished
+            && down_rate == 0
+            && self.pause_reason.is_empty()
+            && !self.deletion_pending
+            && self.moving_to.is_empty()
+            && self.storage_error.is_empty()
+            && self
+                .catalog_ref
+                .as_ref()
+                .is_some_and(DownloadCatalogRef::valid)
+    }
+
+    fn active(&self) -> bool {
+        self.pause_reason.is_empty()
+            && self.error.is_empty()
+            && self.storage_error.is_empty()
+            && !self.deletion_pending
+            && self.moving_to.is_empty()
+    }
+
     fn seeding_pause(&self, settings: &DownloadOptions) -> Option<&'static str> {
         if self.ratio_override {
             return None;
@@ -184,6 +241,10 @@ impl TorrentRow {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TorrentItemView {
+    pub stalled: bool,
+    pub stalled_seconds: u64,
+    pub can_rescue: bool,
+    pub catalog_ref: Option<DownloadCatalogRef>,
     pub torrent_id: String,
     pub name: String,
     pub action: Option<String>,
@@ -265,7 +326,37 @@ impl LiveHandleEntry {
     }
 }
 
+#[derive(Default)]
+struct StallState {
+    since: Option<Instant>,
+    bytes: u64,
+}
+
+impl StallState {
+    fn sample(&mut self, active: bool, bytes: u64, rate: u64, grace: Duration) -> (bool, u64) {
+        let now = Instant::now();
+        let changed = bytes != self.bytes;
+        self.bytes = bytes;
+        if !active || rate > 0 {
+            self.since = None;
+            return (false, 0);
+        }
+        if changed {
+            self.since = Some(now);
+            return (false, 0);
+        }
+        let elapsed = now.duration_since(*self.since.get_or_insert(now));
+        if elapsed >= grace {
+            (true, elapsed.as_secs())
+        } else {
+            (false, 0)
+        }
+    }
+}
+
 struct EngineState {
+    stalls: HashMap<String, StallState>,
+    stall_grace: Duration,
     settings: DownloadOptions,
     rows: HashMap<String, TorrentRow>,
     order: Vec<String>,
@@ -279,9 +370,29 @@ struct EngineState {
 }
 
 /// Optional configuration for tests (isolated loopback mode with no DHT/LSD/UPnP).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct EngineConfig {
     pub isolated: bool,
+    pub stall_grace: Duration,
+}
+
+#[cfg(test)]
+impl EngineConfig {
+    pub(crate) fn isolated() -> Self {
+        Self {
+            isolated: true,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            isolated: false,
+            stall_grace: Duration::from_secs(120),
+        }
+    }
 }
 
 pub struct TorrentEngine {
@@ -439,6 +550,8 @@ impl TorrentEngine {
             session,
             session_dir,
             state: Arc::new(Mutex::new(EngineState {
+                stalls: HashMap::new(),
+                stall_grace: config.stall_grace,
                 settings,
                 rows: HashMap::new(),
                 order: Vec::new(),
@@ -979,6 +1092,70 @@ impl TorrentEngine {
         kind: &str,
         initial_peers: Option<Vec<SocketAddr>>,
     ) -> Result<AddTorrentAck, TorrentError> {
+        self.add_with_catalog(torrent, kind, initial_peers, None)
+            .await
+    }
+
+    pub async fn add_with_catalog(
+        self: &Arc<Self>,
+        torrent: ResolvedTorrentSource,
+        kind: &str,
+        initial_peers: Option<Vec<SocketAddr>>,
+        catalog_ref: Option<DownloadCatalogRef>,
+    ) -> Result<AddTorrentAck, TorrentError> {
+        let _op = self.op_lock.lock().await;
+        self.add_locked(torrent, kind, initial_peers, catalog_ref, false)
+            .await
+    }
+
+    // Resolve remotely before locking. Serialize the local swap with all other
+    // mutations so two requests cannot both replace the same original.
+    pub(crate) async fn replace(
+        self: &Arc<Self>,
+        tid: &str,
+        torrent: ResolvedTorrentSource,
+        mut next: DownloadCatalogRef,
+        delete_files: bool,
+    ) -> Result<AddTorrentAck, TorrentError> {
+        let _op = self.op_lock.lock().await;
+        let old = self.rescue_reference(tid).ok_or_else(|| {
+            TorrentError::new("Download changed. Refresh Downloads and try again.")
+        })?;
+        if old.source != next.source
+            || old.kind != next.kind
+            || old.id != next.id
+            || old.season_id != next.season_id
+            || old.receipt_id != next.receipt_id
+        {
+            return Err(TorrentError::new("Choose a release for this download."));
+        }
+        next.tried_hashes = old.tried_hashes;
+        next.tried_release_titles = old.tried_release_titles;
+        let added = self
+            .add_locked(torrent, &old.kind, None, Some(next), true)
+            .await?;
+        if added.torrent_id == tid {
+            return Err(TorrentError::new("Choose a different torrent."));
+        }
+        // The transfer itself can still finish during the add.
+        if self.rescue_reference(tid).is_none()
+            || self.remove_locked(tid, delete_files).await.is_err()
+        {
+            return Err(TorrentError::new(
+                "Replacement added. Could not remove the original download. Refresh Downloads and check its files.",
+            ));
+        }
+        Ok(added)
+    }
+
+    async fn add_locked(
+        self: &Arc<Self>,
+        torrent: ResolvedTorrentSource,
+        kind: &str,
+        initial_peers: Option<Vec<SocketAddr>>,
+        mut catalog_ref: Option<DownloadCatalogRef>,
+        reject_duplicate: bool,
+    ) -> Result<AddTorrentAck, TorrentError> {
         self.ensure_running()?;
         if kind != "movie" && kind != "tv" {
             return Err(TorrentError::new("Torrent kind must be movie or tv."));
@@ -1028,8 +1205,6 @@ impl TorrentEngine {
             }
         }
 
-        let _op = self.op_lock.lock().await;
-
         let tid = hashes
             .get("v1")
             .or_else(|| hashes.get("v2"))
@@ -1048,6 +1223,22 @@ impl TorrentEngine {
             .unwrap_or("")
             .to_string();
 
+        if let Some(catalog) = &mut catalog_ref {
+            if hashes
+                .values()
+                .any(|hash| catalog.tried_hashes.contains(hash))
+            {
+                return Err(TorrentError::new(
+                    "Already tried this torrent. Choose another release.",
+                ));
+            }
+            catalog.tried_hashes.extend(hashes.values().cloned());
+            if !catalog.release_title.is_empty() {
+                catalog
+                    .tried_release_titles
+                    .push(catalog.release_title.clone());
+            }
+        }
         // Check duplicate across both v1 and v2 hashes!
         let duplicate = {
             let mut st = self.state.lock();
@@ -1059,6 +1250,11 @@ impl TorrentEngine {
                 matches.then(|| existing_id.clone())
             });
             if let Some(existing_id) = dup_id {
+                if reject_duplicate {
+                    return Err(TorrentError::new(
+                        "That release is already in Downloads. Choose a different release.",
+                    ));
+                }
                 let existing = st.rows.get(&existing_id).unwrap();
                 if existing.deletion_pending {
                     return Err(TorrentError::new(
@@ -1076,6 +1272,7 @@ impl TorrentEngine {
                     };
                     return Err(TorrentError::new(msg));
                 }
+                let prev_catalog = existing.catalog_ref.clone();
                 let (prev_hashes, prev_poster) = st
                     .rows
                     .get(&existing_id)
@@ -1083,21 +1280,34 @@ impl TorrentEngine {
                     .unwrap_or_default();
                 if let Some(row) = st.rows.get_mut(&existing_id) {
                     row.hashes.extend(hashes.clone());
+                    if let Some(mut next) = catalog_ref.clone() {
+                        if let Some(prev) = &prev_catalog {
+                            next.tried_hashes.extend(prev.tried_hashes.clone());
+                            next.tried_release_titles
+                                .extend(prev.tried_release_titles.clone());
+                            next.tried_hashes.sort();
+                            next.tried_hashes.dedup();
+                            next.tried_release_titles.sort();
+                            next.tried_release_titles.dedup();
+                        }
+                        row.catalog_ref = Some(next);
+                    }
                     if row.poster.is_empty() && !poster.is_empty() {
                         row.poster = poster.clone();
                     }
                 }
-                Some((existing_id, prev_hashes, prev_poster))
+                Some((existing_id, prev_hashes, prev_poster, prev_catalog))
             } else {
                 None
             }
         };
-        if let Some((existing_id, prev_hashes, prev_poster)) = duplicate {
+        if let Some((existing_id, prev_hashes, prev_poster, prev_catalog)) = duplicate {
             if let Err(err) = self.save_row(&existing_id).await {
                 let mut st = self.state.lock();
                 if let Some(row) = st.rows.get_mut(&existing_id) {
                     row.hashes = prev_hashes;
                     row.poster = prev_poster;
+                    row.catalog_ref = prev_catalog;
                 }
                 return Err(err);
             }
@@ -1151,6 +1361,7 @@ impl TorrentEngine {
         let total_wanted = parsed_meta.as_ref().map(|m| m.total_size).unwrap_or(0);
 
         let row = TorrentRow {
+            catalog_ref,
             magnet: magnet_opt,
             hashes,
             kind: kind.to_string(),
@@ -1178,6 +1389,7 @@ impl TorrentEngine {
         if let Err(err) = self.save_row(&tid).await {
             let mut st = self.state.lock();
             st.order.retain(|id| id != &tid);
+            st.stalls.remove(&tid);
             st.rows.remove(&tid);
             st.pending_sources.remove(&tid);
             st.sources.remove(&tid);
@@ -1292,6 +1504,7 @@ impl TorrentEngine {
 
         let (previous, handle) = {
             let mut st = self.state.lock();
+            st.stalls.remove(&tid);
             let Some(row) = st.rows.get_mut(&tid) else {
                 return Err(TorrentError::new(
                     "This torrent is no longer tracked. Refresh the list.",
@@ -1354,15 +1567,44 @@ impl TorrentEngine {
         })
     }
 
+    pub fn rescue_reference(&self, tid: &str) -> Option<DownloadCatalogRef> {
+        let st = self.state.lock();
+        let row = st.rows.get(tid)?;
+        let stats = st.handles.get(tid).map(|e| e.handle.stats());
+        let finished = stats.as_ref().is_some_and(|s| s.finished);
+        let down_rate = stats
+            .as_ref()
+            .and_then(|s| s.live.as_ref())
+            .map(|l| l.download_speed.as_bytes())
+            .unwrap_or(0);
+        if !row.rescuable(finished, down_rate) {
+            return None;
+        }
+        let mut catalog = row.catalog_ref.clone()?;
+        for hash in row.hashes.values() {
+            if !catalog.tried_hashes.contains(hash) {
+                catalog.tried_hashes.push(hash.clone());
+            }
+        }
+        Some(catalog)
+    }
+
     pub async fn remove(
+        self: &Arc<Self>,
+        torrent_id: &str,
+        delete_files: bool,
+    ) -> Result<ActionMessage, TorrentError> {
+        let _op = self.op_lock.lock().await;
+        self.remove_locked(torrent_id, delete_files).await
+    }
+
+    async fn remove_locked(
         self: &Arc<Self>,
         torrent_id: &str,
         delete_files: bool,
     ) -> Result<ActionMessage, TorrentError> {
         self.ensure_running()?;
         let tid = torrent_id.to_ascii_lowercase();
-        let _op = self.op_lock.lock().await;
-
         let (row, rqbit_id_opt, meta_opt) = {
             let st = self.state.lock();
             let Some(row) = st.rows.get(&tid).cloned() else {
@@ -1391,6 +1633,23 @@ impl TorrentEngine {
             self.enforce_policy().await;
             return Ok(ActionMessage {
                 message: "Torrent removed. Downloaded files were kept.".to_string(),
+            });
+        }
+
+        let path = Path::new(&row.path);
+        if meta_opt.is_none()
+            && row.magnet.is_some()
+            && rqbit_id_opt.is_none()
+            && path.ends_with(Path::new(".couchcue-staging").join(&tid))
+            && path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !m.is_symlink())
+            && std::fs::remove_dir(path).is_ok()
+        {
+            self.forget_torrent(&tid, false).await?;
+            self.enforce_policy().await;
+            return Ok(ActionMessage {
+                message: "Removed download and empty staging folder.".into(),
             });
         }
 
@@ -1552,6 +1811,7 @@ impl TorrentEngine {
         st.sources.remove(tid);
         st.parsed_meta.remove(tid);
         st.order.retain(|id| id != tid);
+        st.stalls.remove(tid);
         st.rows.remove(tid);
         Ok(())
     }
@@ -2095,6 +2355,12 @@ impl TorrentEngine {
                     continue;
                 };
                 let Some(entry) = st.handles.get_mut(tid) else {
+                    st.stalls.entry(tid.clone()).or_default().sample(
+                        row.active() && st.resolving.contains_key(tid),
+                        0,
+                        0,
+                        st.stall_grace,
+                    );
                     if !row.deletion_pending
                         && row.storage_error.is_empty()
                         && st.resolving.contains_key(tid)
@@ -2105,6 +2371,18 @@ impl TorrentEngine {
                     continue;
                 };
                 let stats = entry.sync_counters(Some(row));
+                st.stalls.entry(tid.clone()).or_default().sample(
+                    row.active()
+                        && !entry.queued
+                        && !stats.finished
+                        && matches!(stats.state, TorrentStatsState::Live),
+                    stats.progress_bytes,
+                    stats
+                        .live
+                        .as_ref()
+                        .map_or(0, |l| l.download_speed.as_bytes()),
+                    st.stall_grace,
+                );
                 // Even paused torrents can still be checking files.
                 active |= matches!(
                     stats.state,
@@ -2292,6 +2570,7 @@ impl TorrentEngine {
             };
 
             let display_name = entry
+                .as_ref()
                 .and_then(|e| e.handle.name())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| row.name.clone());
@@ -2299,7 +2578,28 @@ impl TorrentEngine {
             let denom = row.downloaded.max(wanted).max(1) as f64;
             let ratio = row.uploaded as f64 / denom;
 
+            let (stalled, stalled_seconds) = st.stalls.entry(tid.clone()).or_default().sample(
+                row.active()
+                    && !complete
+                    && !queued
+                    && !is_checking
+                    && (is_resolving
+                        || stats
+                            .as_ref()
+                            .is_some_and(|s| matches!(s.state, TorrentStatsState::Live))),
+                done,
+                down_rate,
+                st.stall_grace,
+            );
             items.push(TorrentItemView {
+                stalled,
+                stalled_seconds,
+                can_rescue: row.rescuable(complete, down_rate),
+                catalog_ref: row.catalog_ref.clone().map(|mut catalog| {
+                    // Release matching stays server-side.
+                    catalog.tried_hashes.clear();
+                    catalog
+                }),
                 torrent_id: tid.clone(),
                 name: display_name,
                 action,
@@ -2570,10 +2870,9 @@ async fn checkpoint_retries_metadata_once_and_preserves_persisted_source() {
         download_folder: tmp.path().to_string_lossy().into_owned(),
         ..Default::default()
     };
-    let engine =
-        TorrentEngine::start_with_config(tmp.path(), settings, EngineConfig { isolated: true })
-            .await
-            .unwrap();
+    let engine = TorrentEngine::start_with_config(tmp.path(), settings, EngineConfig::isolated())
+        .await
+        .unwrap();
     let _op = engine.op_lock.lock().await;
     let id = "pending";
     {
@@ -2644,4 +2943,20 @@ async fn checkpoint_retries_metadata_once_and_preserves_persisted_source() {
         .unwrap();
     drop(_op);
     engine.close().await;
+}
+
+#[test]
+fn stalled_requires_continuous_inactivity() {
+    let mut state = StallState::default();
+    let grace = Duration::from_secs(120);
+    assert_eq!(state.sample(true, 0, 0, grace), (false, 0));
+    state.since = Some(Instant::now() - grace);
+    assert!(state.sample(true, 0, 0, grace).0);
+    assert!(!state.sample(true, 1, 0, grace).0);
+    state.since = Some(Instant::now() - grace);
+    assert!(!state.sample(true, 1, 1, grace).0);
+    assert!(!state.sample(true, 1, 0, grace).0);
+    state.since = Some(Instant::now() - grace);
+    assert!(!state.sample(false, 1, 0, grace).0);
+    assert!(!state.sample(true, 1, 0, grace).0);
 }

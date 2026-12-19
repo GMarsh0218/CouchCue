@@ -135,6 +135,12 @@ pub struct ServerStatusData {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct TorrentItem {
     #[serde(default)]
+    pub stalled: bool,
+    #[serde(default)]
+    pub stalled_seconds: u64,
+    #[serde(default)]
+    pub can_rescue: bool,
+    #[serde(default)]
     pub torrent_id: String,
     #[serde(default)]
     pub name: String,
@@ -277,6 +283,8 @@ pub fn is_allowed_request(method: &str, path: &str) -> bool {
             | ("POST", "/downloads/recover-storage")
             | ("GET" | "POST", "/options")
             | ("GET", "/media-libraries")
+            | ("GET", "/devices")
+            | ("POST", "/devices/revoke")
             | ("GET" | "POST", "/integrations")
             | ("POST", "/integrations/test")
     )
@@ -409,6 +417,21 @@ pub fn save_options(origin: &str, code: &str, payload: &OptionsData) -> Result<O
 pub fn fetch_media_libraries(origin: &str, code: &str) -> Result<MediaLibrariesData, String> {
     let val = request_json(origin, code, "GET", "/media-libraries", None)?;
     serde_json::from_value(val).map_err(|e| format!("Invalid media libraries payload: {e}"))
+}
+
+pub fn fetch_devices(
+    origin: &str,
+    code: &str,
+) -> Result<Vec<couch_core::device_auth::DeviceRecord>, String> {
+    let mut data = request_json(origin, code, "GET", "/devices", None)?;
+    serde_json::from_value(data["items"].take())
+        .map_err(|_| "Could not read paired devices.".into())
+}
+
+pub fn revoke_device(origin: &str, code: &str, id: &str) -> Result<(), String> {
+    let body = json!({"deviceId":id}).to_string();
+    request_json(origin, code, "POST", "/devices/revoke", Some(&body))?;
+    Ok(())
 }
 
 pub fn fetch_integrations(origin: &str, code: &str) -> Result<IntegrationsData, String> {

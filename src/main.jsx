@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
 import './style.css';
 import { OptionsPage, MoveTorrent } from './FolderOptions';
+import RescueReleaseDialog from './RescueReleaseDialog';
 import ReleasePicker from './ReleasePicker';
 
 const paths = {
@@ -113,7 +114,63 @@ const Poster = React.memo(function Poster({ item, variant = 'detail', priority =
     : <div className="poster-fallback"><Icon name={item.kind === 'tv' ? 'tv' : 'film'} size={40}/><span>{item.title}</span></div>;
 });
 
-const MediaCard = React.memo(function MediaCard({ item, index, isInbox, onOpen, onRemove, removingReceipt }) {
+function libraryItem(item) {
+  const { kind, title, imdbId, tvdbId } = item;
+  const tmdbId = item.tmdbId || (item.source === 'tmdb' ? item.id : undefined);
+  return {
+    key: keyOf(item), kind, title, year: Number(item.year) || undefined,
+    imdbId: /^tt\d+$/.test(imdbId) ? imdbId : undefined,
+    tmdbId: Number(tmdbId) || undefined,
+    tvdbId: kind === 'tv' ? Number(tvdbId) || undefined : undefined,
+    seasonNumber: item.season?.number,
+  };
+}
+
+const LIBRARY_RETRY_DELAYS_MS = [1500, 2500, 4000, 6000, 6000];
+
+function useLibraryMatches(api, list, code) {
+  const [result, setResult] = useState(null);
+  useEffect(() => {
+    if (!code || !list?.length) {
+      setResult(null);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer;
+    async function check(attempt) {
+      const matches = {};
+      let scanning = false;
+      for (let start = 0; start < list.length; start += 100) {
+        const items = list.slice(start, start + 100).map(libraryItem);
+        const data = await api('/library/match', { method: 'POST', signal, body: JSON.stringify({ items }) });
+        if (signal.aborted) return;
+        Object.assign(matches, data.matches);
+        scanning ||= data.scanning;
+      }
+      setResult({ list, code, matches });
+      if (scanning && attempt < LIBRARY_RETRY_DELAYS_MS.length) {
+        timer = setTimeout(() => check(attempt + 1).catch(() => {}), LIBRARY_RETRY_DELAYS_MS[attempt]);
+      }
+    }
+    // Missing library data should never prevent browsing or opening a title.
+    check(0).catch(() => {});
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [api, list, code]);
+  return result?.list === list && result?.code === code ? result.matches : {};
+}
+
+function LibraryBadge({ match, detail = false }) {
+  if (!match?.inLibrary) return null;
+  const seasons = detail && match.kind === 'tv' ? match.seasons : null;
+  return <span className="library-badge">In library{seasons?.length > 0 &&
+    ' · ' + (seasons.length === 1 ? (seasons[0] === 0 ? 'Specials' : 'Season ' + seasons[0]) : 'Seasons ' + seasons.join(', '))}</span>;
+}
+
+const MediaCard = React.memo(function MediaCard({ item, match, index, isInbox, onOpen, onRemove, removingReceipt }) {
   const removing = Boolean(removingReceipt);
   const isRemovingThis = removingReceipt === item.receiptId;
   return <div className="card-container">
@@ -127,6 +184,7 @@ const MediaCard = React.memo(function MediaCard({ item, index, isInbox, onOpen, 
       <div className="card-meta">
         <h3>{item.title}</h3>
         <p>{item.year || 'Year unknown'}<span>·</span>{item.genres?.[0] || (item.kind === 'tv' ? 'TV series' : 'Movie')}</p>
+        <LibraryBadge match={match}/>
         {item.season && <small className="inbox-season">{seasonLabel(item.season)}</small>}
         {isInbox && <><small>Saved {new Date(item.receivedAt).toLocaleString()}</small>{item.handlerWarning && <small className="error-text handler-warning">{item.handlerWarning}</small>}</>}
       </div>
@@ -138,7 +196,7 @@ const MediaCard = React.memo(function MediaCard({ item, index, isInbox, onOpen, 
 const INITIAL_CARDS = 36;
 const CARD_BATCH = 60;
 
-const CatalogGrid = React.memo(function CatalogGrid({ list, loading, page, isInbox, onOpen, onRemove, removingReceipt }) {
+const CatalogGrid = React.memo(function CatalogGrid({ list, matches, loading, page, isInbox, onOpen, onRemove, removingReceipt }) {
   const [rendered, setRendered] = useState(() => Math.min(list.length, INITIAL_CARDS));
   useEffect(() => {
     if (list.length <= INITIAL_CARDS) {
@@ -157,7 +215,7 @@ const CatalogGrid = React.memo(function CatalogGrid({ list, loading, page, isInb
   const effective = list.length <= INITIAL_CARDS ? list.length : Math.max(rendered, INITIAL_CARDS);
   const shown = effective < list.length ? list.slice(0, effective) : list;
   return <div className="grid" aria-busy={loading}>
-    {shown.map((item, index) => <MediaCard key={item.receiptId || keyOf(item)} item={item} index={index} isInbox={isInbox} onOpen={onOpen} onRemove={onRemove} removingReceipt={removingReceipt}/>)}
+    {shown.map((item, index) => <MediaCard key={item.receiptId || keyOf(item)} item={item} match={matches[keyOf(item)]} index={index} isInbox={isInbox} onOpen={onOpen} onRemove={onRemove} removingReceipt={removingReceipt}/>)}
     {loading && page === 1 && Array.from({ length: 6 }, (_, i) => <div className="skeleton" key={`sk-${i}`}><div/><span/><span/></div>)}
   </div>;
 });
@@ -262,7 +320,7 @@ function transferDestination(t) {
   return { primary: '', staging: '' };
 }
 
-const TorrentCard = React.memo(function TorrentCard({ t, showAdvanced, menuOpen, onToggleMenu, canManageFolders, removingId, actionId, onPauseResume, onMove, onRemove, onRecover }) {
+const TorrentCard = React.memo(function TorrentCard({ t, showAdvanced, menuOpen, onToggleMenu, canManageFolders, removingId, actionId, onPauseResume, onMove, onRemove, onRecover, onRescue }) {
   const progress = Math.min(100, Math.max(0, Number(t.progress) || 0));
   const parsed = useMemo(() => parseReleaseName(t.name, t.kind), [t.name, t.kind]);
   const dest = useMemo(() => transferDestination(t), [t.moving, t.moving_to, t.is_finished, t.move_completed, t.move_completed_path, t.download_location]);
@@ -320,6 +378,10 @@ const TorrentCard = React.memo(function TorrentCard({ t, showAdvanced, menuOpen,
         <progress max="100" value={progress} aria-label={`${parsed.title} progress`}/>
         <span className="torrent-progress-label"><strong>{Number(progress.toFixed(1))}%</strong></span>
       </div>
+      {t.stalled && <div className="torrent-stalled">
+        <span><strong>Stalled</strong> &mdash; no progress for {Math.floor(t.stalled_seconds / 60)} min &middot; {t.num_peers ?? 0} peers</span>
+        {t.can_rescue && <button className="primary" disabled={controlsDisabled} onClick={() => onRescue(t)}>Try another release</button>}
+      </div>}
       {t.error && <p className="error-text torrent-alert" role="alert">{t.error}</p>}
       {t.pause_reason && t.pause_reason !== 'seeding_stopped' && <p className="torrent-pause-reason">{{ manual: 'Paused by you.', ratio: 'Target share ratio reached.', ratio_reached: 'Target share ratio reached.' }[t.pause_reason] || String(t.pause_reason).replaceAll('_', ' ')}{String(t.pause_reason).toLowerCase().includes('ratio') && ' · Resume to continue sharing beyond the target ratio.'}</p>}
       {t.recovery_paths?.length === 2 && canManageFolders && <div className="torrent-recovery"><p>Reconcile the files in both folders first, then choose the folder to use. Both folders will be kept and the chosen files rechecked.</p>{t.recovery_metadata_fetching && <p role="status">Fetching torrent metadata. Choose the folder again when it is ready.</p>}{t.recovery_metadata_error && <p className="error-text" role="alert">{t.recovery_metadata_error}</p>}{t.recovery_paths.map((path, i) => <p key={i}>{path} <button className="secondary" disabled={actionId !== null || t.deletion_pending || t.recovery_metadata_fetching} onClick={() => onRecover(t, i === 0 ? 'source' : 'destination')}>Use this folder</button></p>)}</div>}
@@ -334,6 +396,7 @@ const TorrentCard = React.memo(function TorrentCard({ t, showAdvanced, menuOpen,
       </div>
     </div>
     {menuOpen && <div className="torrent-menu">
+      {t.stalled && t.can_rescue && <button disabled={controlsDisabled} onClick={() => onRescue(t)}>Try another release</button>}
       <button onClick={() => setDetailsOpen(true)}><Icon name="info" size={17}/>View details</button>
       {canManageFolders && <button disabled={controlsDisabled} onClick={() => onMove(t)}><Icon name="move" size={17}/>Move download</button>}
       <button disabled={removeDisabled} onClick={() => onRemove(t)}><Icon name="remove" size={17}/>{isRemoving ? 'Removing…' : 'Remove from Downloads'}</button>
@@ -357,6 +420,7 @@ function DownloadsPage({ showAdvanced, api, code, configured, engineError, canMa
   const [removingId, setRemovingId] = useState(null);
   const [removeError, setRemoveError] = useState('');
   const removalBusy = useRef(false);
+  const [rescue, setRescue] = useState(null);
   const [movingTorrent, setMovingTorrent] = useState(null);
   const [moveMessage, setMoveMessage] = useState('');
   const [actionId, setActionId] = useState(null);
@@ -472,7 +536,7 @@ function DownloadsPage({ showAdvanced, api, code, configured, engineError, canMa
       if (isActive) transferringCount++;
       down += d;
       up += u;
-      if (filter === 'all' || (filter === 'active' ? isActive : t.state === filter)) filtered.push(t);
+      if (filter === 'all' || (filter === 'stalled' ? t.stalled === true : filter === 'active' ? isActive : t.state === filter)) filtered.push(t);
     }
     return { transferring: transferringCount, totalDown: down, totalUp: up, visible: filtered };
   }, [items, filter]);
@@ -480,7 +544,7 @@ function DownloadsPage({ showAdvanced, api, code, configured, engineError, canMa
     {!configured ? <div className="empty"><Icon name="download" size={32}/><h3>Downloads are unavailable.</h3><p role="alert">{engineError}</p></div> : <>
       <div className="torrent-summary"><div><span>Downloads</span><strong>{items.length}</strong></div><div><span>Transferring</span><strong>{transferring}</strong></div><div><span>Download speed</span><strong>{bytes(totalDown)}/s</strong></div><div><span>Upload speed</span><strong>{bytes(totalUp)}/s</strong></div></div>
       <div className="torrent-toolbar">
-        <label className="sort">Show <select aria-label="Filter torrents" value={filter} onChange={e => setFilter(e.target.value)}>{[['all','All torrents'],['active','Actively transferring'],['Downloading','Downloading'],['Seeding','Seeding'],['Paused','Paused'],['Queued','Queued'],['Error','Error']].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+        <label className="sort">Show <select aria-label="Filter torrents" value={filter} onChange={e => setFilter(e.target.value)}>{[['all','All torrents'],['active','Actively transferring'],['stalled', 'Stalled'],['Downloading','Downloading'],['Seeding','Seeding'],['Paused','Paused'],['Queued','Queued'],['Error','Error']].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label>
         <div className="torrent-toolbar-actions">
           <button className="secondary" aria-label="Refresh" title="Refresh" disabled={loading} onClick={() => setRefresh(r => r + 1)}><Icon name="refresh"/></button>
         </div>
@@ -488,9 +552,16 @@ function DownloadsPage({ showAdvanced, api, code, configured, engineError, canMa
       {loading && <p role="status">Updating downloads…</p>}
       {error && <div className="notice error" role="alert">{error} <button onClick={() => setRefresh(r => r + 1)}>Try again</button></div>}
       {removeError && <div className="notice error" role="alert">{removeError}</div>}
-      <p role="status">{moveMessage}</p><div className="torrent-list" aria-busy={loading}>{visible.map(t => <TorrentCard key={t.torrent_id} t={t} showAdvanced={showAdvanced} menuOpen={openMenuId === t.torrent_id} onToggleMenu={toggleMenu} canManageFolders={canManageFolders} removingId={removingId} actionId={actionId} onPauseResume={changePaused} onMove={startMove} onRemove={removeTorrent} onRecover={recoverStorage}/>)}</div>
+      <p role="status">{moveMessage}</p><div className="torrent-list" aria-busy={loading}>{visible.map(t => <TorrentCard key={t.torrent_id} t={t} showAdvanced={showAdvanced} menuOpen={openMenuId === t.torrent_id} onToggleMenu={toggleMenu} canManageFolders={canManageFolders} removingId={removingId} actionId={actionId} onPauseResume={changePaused} onMove={startMove} onRemove={removeTorrent} onRecover={recoverStorage} onRescue={setRescue}/>)}</div>
       {!loading && !error && visible.length === 0 && <div className="empty"><Icon name="download" size={32}/><h3>{items.length ? 'No torrents match this filter.' : 'Your download queue is empty.'}</h3><p>{items.length ? 'Choose another filter to see more torrents.' : 'Start a download from Discover to see it here.'}</p></div>}
     </>}
+    {rescue && <RescueReleaseDialog Dialog={Dialog} torrent={rescue} api={api} showAdvanced={showAdvanced}
+      onClose={() => setRescue(null)} onReplaced={message => {
+        setRescue(null);
+        setOpenMenuId(null);
+        setMoveMessage(message);
+        setRefresh(r => r + 1);
+      }}/>}
     {canManageFolders && movingTorrent && <MoveTorrent api={api} torrent={movingTorrent} Dialog={Dialog} onClose={() => setMovingTorrent(null)} onMoved={message => { setMoveMessage(message); setMovingTorrent(null); setRefresh(r => r + 1); }}/>}
   </section>;
 }
@@ -528,6 +599,13 @@ function useTheme() {
   return { isDark, toggleTheme };
 }
 
+function deviceName() {
+  const ua = navigator.userAgent;
+  const system = ['iPhone', 'iPad', 'Android', 'Windows', 'Macintosh', 'Linux'].find(name => ua.includes(name));
+  const browser = /Edg/.test(ua) ? 'Edge' : /Firefox|FxiOS/.test(ua) ? 'Firefox' : /Chrome|CriOS/.test(ua) ? 'Chrome' : /Safari/.test(ua) ? 'Safari' : '';
+  return [system, browser].filter(Boolean).join(' · ') || 'This browser';
+}
+
 function App() {
   const [showAdvanced, setShowAdvanced] = useState(() => {
     try { return localStorage.getItem('couch-downloads-advanced') === '1'; } catch { return false; }
@@ -537,14 +615,21 @@ function App() {
     try { localStorage.setItem('couch-downloads-advanced', checked ? '1' : '0'); } catch {}
   }, []);
   const { isDark, toggleTheme } = useTheme();
-  const [code, setCode] = useState(() => sessionStorage.getItem('couch-code') || '');
+  const [auth, setAuth] = useState(() => {
+    const token = localStorage.getItem('couch-device-token');
+    return token ? { token } : { pairingCode: sessionStorage.getItem('couch-code') };
+  });
+  const [remember, setRemember] = useState(false);
+  const [label, setLabel] = useState(deviceName);
+  const [deviceStatus, setDeviceStatus] = useState(null);
+  const code = auth.token ? 'device' : auth.pairingCode || '';
   const [codeInput, setCodeInput] = useState('');
   const [pairOpen, setPairOpen] = useState(false);
   const [pairError, setPairError] = useState('');
   const [pairing, setPairing] = useState(false);
   const [computer, setComputer] = useState('');
   const [reconnecting, setReconnecting] = useState(false);
-  const currentCode = useRef(code);
+  const currentAuth = useRef(auth);
   const [view, setView] = useState('discover');
   const [query, setQuery] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
@@ -571,6 +656,7 @@ function App() {
   const [sent, setSent] = useState(false);
   const [sendError, setSendError] = useState('');
   const [sendWarning, setSendWarning] = useState('');
+  const [libraryAvailable, setLibraryAvailable] = useState(false);
   const [canManageFolders, setCanManageFolders] = useState(false);
   const [engineReady, setEngineReady] = useState(false);
   const [engineError, setEngineError] = useState('');
@@ -601,15 +687,30 @@ function App() {
     if (!connected) { setSelected(null); setView('discover'); }
   }, [connected]);
 
-  const api = useCallback(async (path, options = {}, pairingCode = currentCode.current) => {
-    const response = await fetch(`/api${path}`, { ...options, headers: { 'Content-Type': 'application/json', 'X-Pairing-Code': pairingCode, ...options.headers } });
-    if (response.status === 401 && pairingCode === currentCode.current && !options.signal?.aborted) {
-      currentCode.current = '';
-      sessionStorage.removeItem('couch-code');
-      clearCaches();
-      setCode(''); setComputer(''); setReconnecting(false); setPairOpen(true);
+  const closePairDialog = useCallback(() => {
+    setPairOpen(false);
+    setCodeInput('');
+    setRemember(false);
+    setPairError('');
+  }, []);
+
+  const disconnect = useCallback((message = '') => {
+    currentAuth.current = {};
+    sessionStorage.removeItem('couch-code');
+    localStorage.removeItem('couch-device-token');
+    clearCaches();
+    setAuth(currentAuth.current); setComputer(''); setDeviceStatus(null); setLibraryAvailable(false); setReconnecting(false);
+    setItems([]); setInbox([]); setCodeInput(''); setRemember(false); setPairError(message); setPairOpen(Boolean(message));
+  }, [clearCaches]);
+
+  const api = useCallback(async (path, options = {}, credentials = currentAuth.current) => {
+    const startedWith = currentAuth.current;
+    const header = credentials.token ? { 'X-Device-Token': credentials.token } : { 'X-Pairing-Code': credentials.pairingCode || '' };
+    const response = await fetch(`/api${path}`, { ...options, headers: { 'Content-Type': 'application/json', ...header, ...options.headers } });
+    const data = response.status === 401 ? await response.json().catch(() => ({})) : await response.json();
+    if (response.status === 401 && startedWith === currentAuth.current && !options.signal?.aborted) {
+      disconnect(data.error || 'Enter the connection code from your computer.');
     }
-    const data = await response.json();
     if (!response.ok) {
       const error = new Error(data.error || 'Something went wrong. Please try again.');
       error.code = data.code;
@@ -617,7 +718,7 @@ function App() {
       throw error;
     }
     return data;
-  }, [clearCaches]);
+  }, [disconnect]);
 
   useEffect(() => {
     if (!code) return;
@@ -626,19 +727,20 @@ function App() {
     async function checkConnection() {
       try {
         const data = await api('/status', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]) });
-        if (active && currentCode.current === code) {
+        if (active && currentAuth.current === auth) {
+          setDeviceStatus(data); setLibraryAvailable(data.libraryIndexAvailable === true);
           setReconnecting(false); setComputer(data.name); setCanManageFolders(data.canManageFolders === true);
           setEngineReady(data.torrentEngineReady === true);
           setEngineError(data.torrentEngineError || 'Downloads are unavailable. Restart Couch Cue on your computer and try again.');
         }
-      } catch { if (active && currentCode.current === code) setReconnecting(true); }
+      } catch { if (active && currentAuth.current === auth) setReconnecting(true); }
     }
     function onVisibility() { if (!document.hidden && active) checkConnection(); }
     checkConnection();
     const timer = setInterval(() => { if (!document.hidden) checkConnection(); }, 10000);
     document.addEventListener('visibilitychange', onVisibility);
     return () => { active = false; document.removeEventListener('visibilitychange', onVisibility); controller.abort(); clearInterval(timer); };
-  }, [api, code]);
+  }, [api, auth, code]);
 
   // Discover catalog: starts in parallel with /api/status on initial load and caches completed pages across view/tab switches.
   useEffect(() => {
@@ -761,14 +863,34 @@ function App() {
   async function pair(e) {
     e.preventDefault(); e.currentTarget.elements.namedItem('pair-code')?.blur(); setPairError(''); setPairing(true);
     try {
-      const value = codeInput.trim();
-      const data = await api('/status', {}, value);
+      let credentials = { pairingCode: codeInput.trim() };
+      if (remember) {
+        const result = await api('/devices/pair', { method: 'POST', body: JSON.stringify({ label }) }, credentials);
+        if (!result.token) throw new Error('Could not remember this device. Try again.');
+        credentials = { token: result.token };
+      }
+      const data = await api('/status', {}, credentials);
+      if (remember) {
+        localStorage.setItem('couch-device-token', credentials.token);
+        sessionStorage.removeItem('couch-code');
+      } else {
+        sessionStorage.setItem('couch-code', credentials.pairingCode);
+        localStorage.removeItem('couch-device-token');
+      }
+      clearCaches();
+      currentAuth.current = credentials;
+      setDeviceStatus(data); setAuth(credentials); setRemember(false);
       setCanManageFolders(data.canManageFolders === true); setEngineReady(data.torrentEngineReady === true); setEngineError(data.torrentEngineError || 'Downloads are unavailable. Restart Couch Cue on your computer and try again.');
-      currentCode.current = value;
-      sessionStorage.setItem('couch-code', value); setCode(value); setComputer(data.name); setReconnecting(false); setPairOpen(false); setCodeInput('');
+      setLibraryAvailable(data.libraryIndexAvailable === true);
+      setComputer(data.name); setReconnecting(false); setPairOpen(false); setCodeInput('');
     } catch (err) { setPairError(err.message); }
     finally { setPairing(false); }
   }
+  async function forget() {
+    await api('/devices/forget', { method: 'POST', body: '{}' });
+    disconnect();
+  }
+
   const openItem = useCallback(item => {
     setSelected(item); setSeasons([]); setSeasonId(item.season?.id || ''); setSeasonError('');
     setSeasonRetry(0); setSeasonsLoading(item.kind === 'tv'); setSent(false); setSendError('');
@@ -802,12 +924,18 @@ function App() {
   const openSettings = useCallback(() => { setSelected(null); setView('options'); setPage(1); setError(''); }, []);
   const list = view === 'inbox' ? inbox : items;
   const isInbox = view === 'inbox';
+  const libraryCode = connected && libraryAvailable ? code : '';
+  const matches = useLibraryMatches(api, isInbox || view === 'discover' ? list : null, libraryCode);
+  const detailList = useMemo(() => selected ? [selected] : null, [selected]);
+  const detailMatches = useLibraryMatches(api, detailList, libraryCode);
+  const detailMatch = selected && detailMatches[keyOf(selected)];
+  const chosenSeason = seasons.find(s => s.id === seasonId) || (seasonId && selected?.season);
 
   return <>
     <header className="header"><a href={connected ? "/" : undefined} className="brand" aria-label="Couch Cue home"><img className="brand-icon" src="/couch-cue.svg" width="37" height="37" alt=""/>Couch<span className="brand-light">Cue</span><span className="brand-dot">®</span></a><nav aria-label="Main navigation"><button disabled={!connected} className={view === 'discover' ? 'nav-active' : ''} onClick={() => changeView('discover')}>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'nav-active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox" size={17}/>Inbox</button><button disabled={!connected} className={view === 'torrents' ? 'nav-active' : ''} onClick={() => changeView('torrents')}><Icon name="download" size={17}/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'nav-active' : ''} onClick={() => changeView('options')}>Settings</button></nav><div className="header-actions"><button className={`connection ${computer && !reconnecting ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{reconnecting ? 'Reconnecting…' : computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button><button type="button" className="theme-toggle" aria-label="Dark mode" aria-pressed={isDark} title={isDark ? 'Switch to light mode' : 'Switch to dark mode'} onClick={toggleTheme}><Icon name={isDark ? 'sun' : 'moon'} size={17}/></button></div></header>
     <main>
       {reconnecting && !selected && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}
-      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage showAdvanced={showAdvanced} toggleAdvanced={toggleAdvanced} api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches}/> : view === 'torrents' ? <DownloadsPage showAdvanced={showAdvanced} api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
+      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage showAdvanced={showAdvanced} toggleAdvanced={toggleAdvanced} api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches} deviceStatus={deviceStatus} onForget={forget} onDisconnect={disconnect}/> : view === 'torrents' ? <DownloadsPage showAdvanced={showAdvanced} api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
       {view === 'discover' ? <>
         <form className="search" onSubmit={e => { e.preventDefault(); searchRef.current?.blur(); setSearchQuery(query.trim()); setPage(1); setCatalogRefresh(r => r + 1); }}><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="Search movies and TV shows…" aria-label="Search movies and TV shows" enterKeyHint="search" maxLength={200}/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); setSearchQuery(''); setPage(1); }}><Icon name="close" size={17}/></button>}<button className="search-submit" aria-label="Search">Search<Icon name="arrow" size={18}/></button></form>
         <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => { setKind(value); setFilters(current => ({ ...current, genre: '' })); setPage(1); }}>{label}</button>)}</div><label className="sort"><span>Sort by</span><select aria-label="Sort results" aria-describedby={sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) ? 'catalog-sort-scope' : undefined} value={sort} onChange={e => { setSort(e.target.value); setPage(1); }}><option value="popular">Catalog order</option><option value="rating">{kind === 'movie' && !searchQuery ? 'Top rated' : 'Rating (loaded)'}</option><option value="newest">{kind === 'movie' && !searchQuery ? 'Newest release' : 'Year (loaded)'}</option></select></label></div>
@@ -828,7 +956,7 @@ function App() {
       <>
         {warnings.length > 0 && <div className="notice" role="status">{warnings.join(' ')} {view === 'discover' && !pageComplete && 'Retry this page to load the missing titles before exploring more.'} <button disabled={loading} onClick={() => setCatalogRefresh(r => r + 1)}>Retry</button> <button onClick={openSettings}>Open settings</button></div>}
         {error && <div className="notice error" role="alert">{error} <button onClick={() => view === 'inbox' ? setInboxRefresh(r => r + 1) : setCatalogRefresh(r => r + 1)}>Try again</button></div>}
-        <CatalogGrid list={list} loading={loading} page={page} isInbox={isInbox} onOpen={openItem} onRemove={removeSaved} removingReceipt={removingReceipt}/>
+        <CatalogGrid list={list} matches={matches} loading={loading} page={page} isInbox={isInbox} onOpen={openItem} onRemove={removeSaved} removingReceipt={removingReceipt}/>
         {!loading && !error && list.length === 0 && <div className="empty"><Icon name={view === 'inbox' ? 'inbox' : 'search'} size={32}/><h3>{view === 'inbox' ? 'Your next movie night starts here.' : 'No titles found.'}</h3><p>{view === 'inbox' ? 'Choose a title in Discover and save it to your inbox. Saving does not start a download.' : filtersActive ? (more ? 'No matches on the pages loaded so far. Explore more or change your filters.' : 'Try changing or clearing your filters.') : 'Try another title or switch between movies and TV shows.'}</p></div>}
         {view === 'discover' && more && !error && <div className="load-more"><button className="secondary" disabled={loading || !pageComplete} onClick={() => { if (!loading && pageComplete) setPage(p => p + 1); }}>{loading ? 'Finding more…' : 'Explore more'}<Icon name="arrow" size={18}/></button></div>}
       </>
@@ -837,14 +965,32 @@ function App() {
     <footer><span className="footer-brand">CouchCue</span><a className="footer-github" href="https://github.com/GMarsh0218/CouchCue" target="_blank" rel="noreferrer" aria-label="CouchCue on GitHub" title="CouchCue on GitHub"><Icon name="github" size={22}/></a></footer>
     <div className="mobile-nav"><button disabled={!connected} className={view === 'discover' ? 'active' : ''} onClick={() => { changeView('discover'); window.scrollTo({top: 0, behavior: 'smooth'}); }}><Icon name="search"/>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox"/>Inbox</button><button disabled={!connected} className={view === 'torrents' ? 'active' : ''} onClick={() => changeView('torrents')}><Icon name="download"/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'active' : ''} onClick={() => changeView('options')}><Icon name="computer"/>Settings</button></div>
 
-    {pairOpen && <Dialog onClose={() => setPairOpen(false)} label="Connect your computer"><span className="dialog-symbol"><Icon name="computer" size={32}/></span><h2>{computer ? 'Computer connected' : 'Connect to your computer'}</h2><p>Enter the connection code shown in Couch Cue on your computer. Keep both devices on the same Wi-Fi network.</p>{computer && <div className="paired-note"><span className="status-dot"/> Connected to <b>{computer}</b></div>}<form onSubmit={pair}><label htmlFor="pair-code">Connection code</label><input id="pair-code" autoComplete="off" autoCapitalize="none" spellCheck="false" value={codeInput} onChange={e => setCodeInput(e.target.value)} placeholder="Enter connection code" required/><small>This browser remembers the code until the session ends.</small>{pairError && <p className="error-text" role="alert">{pairError}</p>}<button className="primary full" disabled={pairing}>{pairing ? 'Connecting…' : 'Connect'}<Icon name="arrow" size={18}/></button></form>{computer && <button className="disconnect" onClick={() => { currentCode.current = ''; sessionStorage.removeItem('couch-code'); clearCaches(); setCode(''); setComputer(''); setReconnecting(false); setItems([]); setInbox([]); setPairOpen(false); }}>Disconnect this browser</button>}</Dialog>}
-    {connected && selected && <Dialog wide label={selected.title} onClose={() => { if (!sending && !downloadSending) setSelected(null); }}><div className="detail-poster"><Poster item={selected} variant="detail" priority/></div><div className="detail-content">{reconnecting && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}<div className="eyebrow">{selected.kind === 'tv' ? 'TV SHOW' : 'FILM'}</div><h2>{selected.title}</h2><div className="detail-meta">{selected.year || 'Year unknown'}{selected.runtime > 0 && <> · {selected.runtime} min{selected.kind === 'tv' ? ' / episode' : ''}</>}{selected.rating > 0 && <span className="detail-rating">★ {Number(selected.rating).toFixed(1)}</span>}</div><div className="genre-list">{selected.genres?.map(g => <span key={g}>{g}</span>)}</div><p className="synopsis">{selected.summary || 'The catalog hasn’t added a synopsis for this title yet.'}</p>{selected.imdbId && <a className="imdb-link" href={`https://www.imdb.com/title/${selected.imdbId}/`} target="_blank" rel="noreferrer">View on IMDb ↗</a>}{selected.kind === 'tv' && <div className="season-picker">
+    {pairOpen && <Dialog onClose={closePairDialog} label="Connect your computer"><span className="dialog-symbol"><Icon name="computer" size={32}/></span><h2>{computer ? 'Computer connected' : 'Connect to your computer'}</h2><p>Enter the connection code shown in Couch Cue on your computer. Keep both devices on the same Wi-Fi network.</p>{computer && <div className="paired-note"><span className="status-dot"/> Connected to <b>{computer}</b></div>}
+      {auth.token && computer ? <p className="device-label">{deviceStatus?.currentDevice?.label}</p> :
+        <form onSubmit={pair}>
+          <label htmlFor="pair-code">Connection code</label>
+          <input id="pair-code" autoComplete="off" autoCapitalize="none" spellCheck="false" value={codeInput} onChange={e => setCodeInput(e.target.value)} placeholder="Enter connection code" required/>
+          <label className="remember-device"><input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)}/>Remember this device</label>
+          {remember ? <>
+            <label htmlFor="device-name">Device name</label>
+            <input id="device-name" maxLength={60} value={label} onChange={e => setLabel(e.target.value)} placeholder="Paired device"/>
+            <small>Only use this on a private device. This browser will stay connected.</small>
+          </> : <small>This browser remembers the code until the session ends.</small>}
+          <button className="primary full" disabled={pairing}>{pairing ? 'Connecting…' : 'Connect'}<Icon name="arrow" size={18}/></button>
+        </form>}
+      {pairError && <p className="error-text" role="alert">{pairError}</p>}
+      {computer && <button className="disconnect" disabled={pairing} onClick={() => auth.token ? forget().catch(err => setPairError(err.message)) : disconnect()}>
+        {auth.token ? 'Forget this device' : 'Disconnect this browser'}
+      </button>}
+    </Dialog>}
+    {connected && selected && <Dialog wide label={selected.title} onClose={() => { if (!sending && !downloadSending) setSelected(null); }}><div className="detail-poster"><Poster item={selected} variant="detail" priority/></div><div className="detail-content">{reconnecting && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}<div className="eyebrow">{selected.kind === 'tv' ? 'TV SHOW' : 'FILM'}</div><h2>{selected.title}</h2><LibraryBadge match={detailMatch} detail/><div className="detail-meta">{selected.year || 'Year unknown'}{selected.runtime > 0 && <> · {selected.runtime} min{selected.kind === 'tv' ? ' / episode' : ''}</>}{selected.rating > 0 && <span className="detail-rating">★ {Number(selected.rating).toFixed(1)}</span>}</div><div className="genre-list">{selected.genres?.map(g => <span key={g}>{g}</span>)}</div><p className="synopsis">{selected.summary || 'The catalog hasn’t added a synopsis for this title yet.'}</p>{selected.imdbId && <a className="imdb-link" href={`https://www.imdb.com/title/${selected.imdbId}/`} target="_blank" rel="noreferrer">View on IMDb ↗</a>}{selected.kind === 'tv' && <div className="season-picker">
   <label htmlFor="season-select">Choose a season</label>
   <select id="season-select" value={seasonId} disabled={seasonsLoading || sending || downloadSending} onChange={e => changeSeason(e.target.value)}>
     <option value="">All seasons</option>
     {seasonId && !seasons.some(s => s.id === seasonId) && <option value={seasonId}>{selected.season ? seasonLabel(selected.season) : 'Selected season'}</option>}
     {seasons.map(season => <option key={season.id} value={season.id}>{seasonLabel(season)}{season.episodeCount != null ? ` · ${season.episodeCount} episodes` : ''}</option>)}
   </select>
+  {chosenSeason && detailMatch?.seasons?.includes(chosenSeason.number) && <small role="status">{seasonLabel(chosenSeason)} is in your library.</small>}
   {seasonsLoading && <small role="status">Loading seasons…</small>}
   {seasonError && <div className="error-text" role="alert">Could not load seasons. <button className="season-retry" onClick={() => setSeasonRetry(r => r + 1)}>Try again</button></div>}
   {!seasonsLoading && !seasonError && seasons.length === 0 && <small>No individual seasons are listed for this show yet.</small>}

@@ -311,6 +311,10 @@ footer { max-width: 1440px; margin: auto; display: flex; align-items: center; ju
 .dialog form { margin-top: 25px; }
 .dialog form label { font-size: 12px; font-weight: 550; color: var(--green); }
 .dialog form input, .dialog form select { display: block; width: 100%; margin: 9px 0 7px; border: 1px solid var(--border-input); border-radius: 5px; padding: 13px 12px; background: var(--card); min-width: 0; font-size: 12px; color: var(--green); }
+.dialog form .remember-device { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+.dialog form .remember-device input { width: 18px; height: 18px; margin: 0; accent-color: var(--primary-fill); }
+.dialog .device-label { overflow-wrap: anywhere; }
+.dialog form #device-name { font-size: 16px; }
 .dialog form input::placeholder { color: var(--placeholder); }
 .dialog small { font-size: 12px; color: var(--muted); line-height: 1.5; }
 .full { width: 100%; }
@@ -637,3 +641,38 @@ main > .search { margin-top: 28px; }
 .catalog-filter-fields select { min-width: 140px; padding: 9px; border: 1px solid var(--border-input); border-radius: 5px; background: var(--card); color: var(--green); }
 .catalog-filter-note { font-size: 12px; line-height: 1.6; color: var(--muted); margin: 12px 0 0; }
 .catalog-sort-note { color: var(--muted); }
+
+.library-badge {
+  display: inline-block;
+  max-width: 100%;
+  margin-top: 6px;
+  padding: 3px 7px;
+  border: 1px solid var(--border-card);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--green);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.torrent-stalled {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px;
+  background: var(--error-bg);
+  color: var(--error-text);
+  border-radius: 10px;
+  font-size: .9rem;
+}
+.rescue-picker { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; overflow-wrap: anywhere; }
+.rescue-picker h2 { padding-right: 36px; }
+.rescue-picker p, .rescue-picker small { color: var(--muted); }
+.rescue-picker .release-row { flex-shrink: 0; white-space: normal; }
+.rescue-picker .release-row:disabled { opacity: 1; color: var(--muted); }
+.rescue-picker button { height: auto; white-space: normal; min-height: 42px; }
+.rescue-picker .delete-incomplete { color: var(--error-text); background: var(--error-bg); }

@@ -39,6 +39,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 tracing = "0.1"
+unicode-normalization = "0.1"
 url = "2"
 
 [target.'cfg(windows)'.dependencies]

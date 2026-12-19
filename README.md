@@ -117,9 +117,17 @@ explicitly empty value, locks that field in Settings.
 If Windows Firewall prompts, allow `Couch Cue.exe` (or `couch-server.exe`) on
 private networks. Your computer must stay awake. Use its Wi-Fi/Ethernet IPv4
 address, not localhost or a VPN adapter, from your phone; guest network isolation
-can prevent access. Pairing codes are kept in browser session storage and on the
-computer. Rotate the code by restarting with `--pairing-code` and pair browsers
-again. HTTP on the home network is unencrypted. Do not forward port 8765 publicly.
+can prevent access. By default, the browser keeps the connection code only for
+the session. On a private phone or computer, select **Remember this device** in
+**Connect computer** and optionally edit the device name. The browser saves a
+device token in local storage and discards the code. The server stores token
+hashes, names and pairing and activity times in `devices.sqlite3` in the data directory.
+
+On the server PC, open **Settings → Connections → Paired devices** to revoke
+access. On a phone, choose **Forget this device** in Connections or the
+connection dialog to sign out and revoke that browser. Restarting with a
+different pairing code (for example, using `--pairing-code`) invalidates all
+remembered devices. HTTP on the home network is unencrypted. Do not forward port 8765 publicly.
 
 ## Catalog and Prowlarr connections
 
@@ -187,9 +195,17 @@ when complete, seed to a ratio, or seed indefinitely. Downloads waiting for a sl
 are queued. A ratio-limited completion pauses when its upload ratio reaches the
 configured value; **Resume** can explicitly continue it.
 
-The **Torrents** page shows this app's queue, progress, speeds, ETA, peers, and
+The **Downloads** page shows this app's queue, progress, speeds, ETA, peers, and
 states, with filters and refresh. Use **Pause**, **Resume**, **Move download**, or
-**Remove torrent (keep files)**. Removal preserves complete and partial files.
+**Remove from Downloads** / **Delete files**. Removing from Downloads preserves
+complete and partial files; **Delete files** permanently removes them.
+
+Active incomplete downloads that make no progress for two minutes are marked
+**Stalled**. When catalog metadata is available, choose **Try another release**
+to pick an alternative release (already-tried releases are marked and excluded)
+and choose whether to **Replace & delete incomplete files** or **Replace & keep
+incomplete files**. The replacement is added before the stalled download is
+removed.
 
 The torrent engine runs directly inside `Couch Cue.exe` (or `couch-server`).
 Closing the browser has no effect; quitting the tray or terminal stops transfers.
@@ -226,3 +242,10 @@ Settings or browser Settings on the server PC, choose **Find Jellyfin / Plex
 folders**, pick a TV/movie destination, then **Save settings**. Detection reads
 Jellyfin library options and Plex's database in read-only mode; neither server
 needs to be running or signed in.
+
+Couch Cue also scans configured movie/TV folders (and detected Jellyfin/Plex
+folders) in read-only mode in the background to show **In library** badges on
+Discover, Inbox, and title details (including detected TV seasons). Matching is
+conservative (embedded IDs/sidecar `.nfo` metadata, or normalized title plus
+release year for movies) to avoid false positives, and caches results for five
+minutes without blocking requests.
