@@ -170,33 +170,43 @@ impl GuestInviteStore {
     }
 
     pub fn verify(self: &Arc<Self>, token: &[u8]) -> Option<GuestInviteRecord> {
+        self.verify_inner(token).0
+    }
+
+    fn verify_inner(
+        self: &Arc<Self>,
+        token: &[u8],
+    ) -> (
+        Option<GuestInviteRecord>,
+        Option<tokio::task::JoinHandle<()>>,
+    ) {
         let hash: [u8; 32] = Sha256::digest(token).into();
         let mut entries = self.entries.lock();
-        let entry = entries
+        let Some(entry) = entries
             .values_mut()
-            .find(|e| bool::from(e.hash.ct_eq(&hash)))?;
+            .find(|e| bool::from(e.hash.ct_eq(&hash)))
+        else {
+            return (None, None);
+        };
         let first = entry.record.last_seen_at.is_none();
         entry.record.last_seen_at = Some(now());
         let record = entry.record.clone();
-        if first || entry.last_write.elapsed() >= Duration::from_secs(60) {
+        let handle = if first || entry.last_write.elapsed() >= Duration::from_secs(60) {
             entry.last_write = Instant::now();
             drop(entries);
             let store = self.clone();
             let update = record.clone();
-            let persist = move || {
+            Some(tokio::task::spawn_blocking(move || {
                 let _ = store.db.lock().execute(
                     "UPDATE guest_invites SET last_seen_at=?1 WHERE invite_id=?2
                      AND (last_seen_at IS NULL OR last_seen_at < ?1)",
                     params![update.last_seen_at, update.invite_id],
                 );
-            };
-            if first {
-                persist();
-            } else {
-                tokio::task::spawn_blocking(persist);
-            }
-        }
-        Some(record)
+            }))
+        } else {
+            None
+        };
+        (Some(record), handle)
     }
 }
 
@@ -276,10 +286,9 @@ mod tests {
             .unwrap();
         drop(store);
         let store = open(1);
-        assert_eq!(
-            store.verify(token.as_bytes()).unwrap().invite_id,
-            link.invite_id
-        );
+        let (verified, persisted) = store.verify_inner(token.as_bytes());
+        assert_eq!(verified.unwrap().invite_id, link.invite_id);
+        persisted.unwrap().await.unwrap();
         assert!(open(1).list()[0].last_seen_at.is_some());
         store.revoke(&link.invite_id).unwrap();
         assert!(store.verify(token.as_bytes()).is_none());

@@ -250,6 +250,30 @@ impl ServerOptions {
     }
 }
 
+struct LanEndpointConfig {
+    bound_ip: IpAddr,
+    port: u16,
+    phone_host: Option<String>,
+}
+
+fn resolve_lan_host(bound_ip: IpAddr, phone_host: Option<&str>) -> Result<String, String> {
+    if phone_host.is_some() {
+        detect_phone_host(phone_host)
+    } else if bound_ip.is_loopback() {
+        Err(
+            "Server is bound to localhost only; bind to 0.0.0.0 or a LAN IP for phone access."
+                .to_string(),
+        )
+    } else if !bound_ip.is_unspecified() {
+        Ok(match bound_ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        })
+    } else {
+        detect_phone_host(None)
+    }
+}
+
 pub struct AppBackend {
     library_index: Arc<parking_lot::Mutex<LibraryIndex>>,
     pub root: PathBuf,
@@ -259,8 +283,7 @@ pub struct AppBackend {
     pub pairing_code: String,
     devices: Arc<DeviceAuthStore>,
     guest_invites: Arc<GuestInviteStore>,
-    lan_base_url: OnceLock<String>,
-    lan_error: OnceLock<String>,
+    lan_config: OnceLock<LanEndpointConfig>,
     pairing_digest: [u8; 32],
     hostname: String,
     pub integrations: Arc<IntegrationSettings>,
@@ -369,8 +392,7 @@ impl AppBackend {
                 GuestInviteStore::open(&data_dir, &pairing_digest)
                     .map_err(|e| format!("Could not open suggestion links: {e}"))?,
             ),
-            lan_base_url: OnceLock::new(),
-            lan_error: OnceLock::new(),
+            lan_config: OnceLock::new(),
             data_dir,
             inbox_db_path,
             pairing_code,
@@ -1214,6 +1236,23 @@ impl AppBackend {
         Ok((item, season_out, binding))
     }
 
+    fn lan_endpoint(&self) -> (Option<String>, Option<String>) {
+        let Some(cfg) = self.lan_config.get() else {
+            return (None, None);
+        };
+        match resolve_lan_host(cfg.bound_ip, cfg.phone_host.as_deref()) {
+            Ok(host) => (Some(format!("http://{host}:{}", cfg.port)), None),
+            Err(err) if cfg.bound_ip.is_loopback() => (None, Some(err)),
+            Err(_) => (
+                None,
+                Some(
+                    "Connect this computer to Wi-Fi or Ethernet and refresh to share links on your home network."
+                        .to_string(),
+                ),
+            ),
+        }
+    }
+
     async fn validated_season(&self, show_id: &str, season_id: &str) -> Result<Value, ApiFailure> {
         self.show_seasons(show_id)
             .await
@@ -1265,8 +1304,9 @@ impl AppBackend {
             .await
             .map_err(ApiFailure::BadRequest)?;
         let id = request_id.clone();
+        let invite = invite_id.clone();
         if let Some(retry) = self
-            .with_inbox(move |conn| suggestion_retry(conn, &id, &reference))
+            .with_inbox(move |conn| suggestion_retry(conn, &id, &invite, &reference))
             .await
             .map_err(ApiFailure::Internal)?
         {
@@ -1306,7 +1346,7 @@ impl AppBackend {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
-            if let Some(retry) = suggestion_retry(&tx, &request_id, &item)? {
+            if let Some(retry) = suggestion_retry(&tx, &request_id, &invite_id, &item)? {
                 return Ok(retry);
             }
             let key = selection_key(&item);
@@ -1734,21 +1774,7 @@ impl RunningServer {
             IpAddr::V6(v6) if v6.is_unspecified() => format!("http://[::1]:{actual_port}"),
             IpAddr::V6(v6) => format!("http://[{v6}]:{actual_port}"),
         };
-        let detected_phone = if opts.phone_host.is_some() {
-            detect_phone_host(opts.phone_host.as_deref())
-        } else if bound_ip.is_loopback() {
-            Err(
-                "Server is bound to localhost only; bind to 0.0.0.0 or a LAN IP for phone access."
-                    .to_string(),
-            )
-        } else if !bound_ip.is_unspecified() {
-            Ok(match bound_ip {
-                IpAddr::V4(v4) => v4.to_string(),
-                IpAddr::V6(v6) => format!("[{v6}]"),
-            })
-        } else {
-            detect_phone_host(None)
-        };
+        let detected_phone = resolve_lan_host(bound_ip, opts.phone_host.as_deref());
         let (phone_link, phone_qr, phone_error) = match detected_phone {
             Ok(host) => {
                 let link = format!("http://{host}:{actual_port}/");
@@ -1760,13 +1786,11 @@ impl RunningServer {
             Err(err) => (None, None, Some(err)),
         };
 
-        if let Some(link) = &phone_link {
-            let _ = backend
-                .lan_base_url
-                .set(link.trim_end_matches('/').to_owned());
-        } else if let Some(error) = &phone_error {
-            let _ = backend.lan_error.set(error.clone());
-        }
+        let _ = backend.lan_config.set(LanEndpointConfig {
+            bound_ip,
+            port: actual_port,
+            phone_host: opts.phone_host.clone(),
+        });
 
         let cancel = CancellationToken::new();
         let router = build_router(Arc::clone(&backend));
@@ -2058,9 +2082,6 @@ async fn handle_get(
                 false,
             );
         }
-        if path == "/api/health" {
-            return health();
-        }
         let args = parse_query_map(query);
         if path == "/api/downloads/poster" {
             return handle_download_poster(state, &args, accepts_gz).await;
@@ -2154,10 +2175,11 @@ async fn handle_api_get(
             if !can_manage {
                 return Err(ApiFailure::Forbidden(MANAGE_INVITES.into()));
             }
+            let (lan_base_url, lan_error) = state.lan_endpoint();
             Ok(json!({
                 "items": state.guest_invites.list(),
-                "lanBaseUrl": state.lan_base_url.get(),
-                "lanError": state.lan_error.get(),
+                "lanBaseUrl": lan_base_url,
+                "lanError": lan_error,
             }))
         }
         "/api/devices" => {
@@ -2483,10 +2505,11 @@ async fn handle_api_post(
                 .await
                 .map_err(|e| ApiFailure::Internal(e.to_string()))?
                 .map_err(ApiFailure::BadRequest)?;
+            let (lan_base_url, lan_error) = state.lan_endpoint();
             let mut response = json!(record);
             response["token"] = Value::String(token);
-            response["lanBaseUrl"] = json!(state.lan_base_url.get());
-            response["lanError"] = json!(state.lan_error.get());
+            response["lanBaseUrl"] = json!(lan_base_url);
+            response["lanError"] = json!(lan_error);
             Ok(response)
         }
         "/api/invites/revoke" => {
@@ -2533,7 +2556,14 @@ async fn handle_api_post(
             };
             let id = suggestion_id(payload.get("suggestionId").unwrap_or(&Value::Null))?;
             let season = match payload.get("seasonId") {
-                None | Some(Value::Null) => None,
+                None => SeasonUpdate::Keep,
+                Some(Value::Null) => {
+                    if save {
+                        SeasonUpdate::Clear
+                    } else {
+                        SeasonUpdate::Keep
+                    }
+                }
                 Some(Value::String(sid)) if num_re().is_match(sid) => {
                     if save {
                         let check = id.clone();
@@ -2561,9 +2591,10 @@ async fn handle_api_post(
                         let show_id = item["id"]
                             .as_str()
                             .ok_or_else(|| ApiFailure::BadRequest("Invalid show".into()))?;
-                        Some(state.validated_season(show_id, sid).await?)
+                        let norm_sid = normalize_numeric_str(sid);
+                        SeasonUpdate::Set(state.validated_season(show_id, &norm_sid).await?)
                     } else {
-                        None
+                        SeasonUpdate::Keep
                     }
                 }
                 _ => return Err(ApiFailure::BadRequest("Invalid season selection".into())),
@@ -3486,17 +3517,23 @@ impl SuggestionOutcome {
 fn suggestion_retry(
     conn: &Connection,
     id: &str,
+    invite_id: &str,
     item: &Value,
 ) -> Result<Option<SuggestionOutcome>, String> {
-    let prior: Option<String> = conn
-        .query_row("SELECT payload FROM suggestions WHERE id=?1", [id], |r| {
-            r.get(0)
-        })
+    let prior: Option<(String, String)> = conn
+        .query_row(
+            "SELECT invite_id,payload FROM suggestions WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()
         .map_err(|e| e.to_string())?;
-    let Some(payload) = prior else {
+    let Some((prior_invite, payload)) = prior else {
         return Ok(None);
     };
+    if prior_invite != invite_id {
+        return Ok(Some(SuggestionOutcome::Conflict));
+    }
     let old = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
     if selection_key(&old) != selection_key(item) {
         return Ok(Some(SuggestionOutcome::Conflict));
@@ -3579,19 +3616,25 @@ fn mark_reviewed(conn: &Connection, id: &str, decision: &str, now: &str) -> Resu
     Ok(changed > 0)
 }
 
+enum SeasonUpdate {
+    Keep,
+    Clear,
+    Set(Value),
+}
+
 fn decide_suggestion(
     conn: &mut Connection,
     id: &str,
     approve: bool,
     save: bool,
-    season: Option<Value>,
+    season: SeasonUpdate,
 ) -> Result<Result<Value, ApiFailure>, String> {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     let decision = if approve { "approved" } else { "denied" };
     let now = Utc::now().to_rfc3339();
-    mark_reviewed(&tx, id, decision, &now)?;
+    let changed = mark_reviewed(&tx, id, decision, &now)?;
     let row: Option<(String, String, String)> = tx
         .query_row(
             "SELECT payload,decided_at,status FROM suggestions WHERE id=?1",
@@ -3606,22 +3649,61 @@ fn decide_suggestion(
     if status != decision {
         return Ok(Err(already_decided()));
     }
-    if let Some(season) = season {
-        let mut item: Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
-        item["season"] = season;
-        payload = item.to_string();
+    match season {
+        SeasonUpdate::Keep => {}
+        SeasonUpdate::Clear => {
+            let mut item: Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("season");
+            }
+            payload = item.to_string();
+        }
+        SeasonUpdate::Set(season) => {
+            let mut item: Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+            item["season"] = season;
+            payload = item.to_string();
+        }
     }
-    let saved = if approve && save {
+    let saved = if approve {
         // Stable across retries, within the receipt length limit even for 80-byte request IDs.
         let digest = Sha256::digest(format!("{id}:{decided_at}").as_bytes());
         let receipt = format!("sug-{}", hex::encode(digest));
-        tx.execute(
-            "INSERT INTO selections (id,created,payload,handler_status,removed)
-             VALUES (?1,?2,?3,'succeeded',0) ON CONFLICT(id) DO NOTHING",
-            rusqlite::params![receipt, now, payload],
-        )
-        .map_err(|e| e.to_string())?;
-        Some(receipt)
+        if changed {
+            if save {
+                tx.execute(
+                    "INSERT INTO selections (id,created,payload,handler_status,removed)
+                     VALUES (?1,?2,?3,'succeeded',0) ON CONFLICT(id) DO NOTHING",
+                    rusqlite::params![receipt, now, payload],
+                )
+                .map_err(|e| e.to_string())?;
+                Some(receipt)
+            } else {
+                None
+            }
+        } else {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT payload FROM selections WHERE id=?1",
+                    [&receipt],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            match (save, existing) {
+                (true, Some(existing_payload)) => {
+                    let old: Value =
+                        serde_json::from_str(&existing_payload).map_err(|e| e.to_string())?;
+                    let target: Value =
+                        serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+                    if selection_key(&old) != selection_key(&target) {
+                        return Ok(Err(already_decided()));
+                    }
+                    Some(receipt)
+                }
+                (false, None) => None,
+                _ => return Ok(Err(already_decided())),
+            }
+        }
     } else {
         None
     };
@@ -4309,8 +4391,24 @@ mod hot_path_tests {
         device_request(&state, true, None, "suggestions/approve", deny, 409).await;
         let approve = Some(json!({"suggestionId":another["requestId"],"saveToInbox":false}));
         assert_eq!(
+            owner("suggestions/approve", approve.clone()).await,
+            json!({"approved":true,"suggestionId":another["requestId"],"savedReceiptId":null})
+        );
+        assert_eq!(
             owner("suggestions/approve", approve).await,
             json!({"approved":true,"suggestionId":another["requestId"],"savedReceiptId":null})
+        );
+        assert_eq!(
+            device_request(
+                &state,
+                true,
+                None,
+                "suggestions/approve",
+                Some(json!({"suggestionId":another["requestId"],"saveToInbox":true})),
+                409,
+            )
+            .await["code"],
+            "suggestion_already_decided"
         );
         assert_eq!(owner("status", None).await["pendingSuggestionsCount"], 1);
         assert_eq!(owner("inbox", None).await["items"], json!([]));
@@ -4320,12 +4418,30 @@ mod hot_path_tests {
             device_request(&state, true, None, "suggestions/approve", invalid, 400).await["error"],
             "This season does not belong to the selected show"
         );
-        let save = Some(json!({"suggestionId":id,"saveToInbox":true,"seasonId":"20"}));
+        let save = Some(json!({"suggestionId":id,"saveToInbox":true,"seasonId":"020"}));
         let approved = owner("suggestions/approve", save.clone()).await;
         assert_eq!(approved["approved"], true);
         assert_eq!(approved["suggestionId"], *id);
         assert!(receipt_re().is_match(approved["savedReceiptId"].as_str().unwrap()));
         assert_eq!(owner("suggestions/approve", save).await, approved);
+        for conflicting in [
+            json!({"suggestionId":id,"saveToInbox":false}),
+            json!({"suggestionId":id,"saveToInbox":true,"seasonId":"10"}),
+            json!({"suggestionId":id,"saveToInbox":true,"seasonId":Value::Null}),
+        ] {
+            assert_eq!(
+                device_request(
+                    &state,
+                    true,
+                    None,
+                    "suggestions/approve",
+                    Some(conflicting),
+                    409
+                )
+                .await["code"],
+                "suggestion_already_decided"
+            );
+        }
         assert_eq!(submit(first.clone(), 200).await, retry);
         assert_eq!(owner("status", None).await["pendingSuggestionsCount"], 0);
         let inbox = owner("inbox", None).await;
@@ -4343,6 +4459,69 @@ mod hot_path_tests {
         assert_eq!(counts, (3, 1, 1));
     }
 
+    #[tokio::test]
+    async fn approving_tv_season_suggestion_with_null_season_saves_all_seasons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = backend(tmp.path()).await;
+        cache_show(&state, 7);
+        let (_, token) = state.guest_invites.create("Family").unwrap();
+        let mut req = suggestion(7);
+        req["seasonId"] = json!("10");
+        api_request(
+            &state,
+            true,
+            Some(("x-guest-token", token.as_str())),
+            "suggestions",
+            Some(req.clone()),
+            200,
+        )
+        .await;
+        let save_all = json!({
+            "suggestionId": req["requestId"],
+            "saveToInbox": true,
+            "seasonId": Value::Null,
+        });
+        let approved = device_request(
+            &state,
+            false,
+            None,
+            "suggestions/approve",
+            Some(save_all.clone()),
+            200,
+        )
+        .await;
+        assert_eq!(
+            device_request(
+                &state,
+                false,
+                None,
+                "suggestions/approve",
+                Some(save_all),
+                200
+            )
+            .await,
+            approved
+        );
+        assert_eq!(
+            device_request(
+                &state,
+                false,
+                None,
+                "suggestions/approve",
+                Some(
+                    json!({"suggestionId": req["requestId"], "saveToInbox": true, "seasonId": "10"})
+                ),
+                409,
+            )
+            .await["code"],
+            "suggestion_already_decided"
+        );
+        let inbox = device_request(&state, false, None, "inbox", None, 200).await;
+        let saved = inbox["items"].as_array().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].get("season").is_none());
+    }
+
     #[test]
     fn failed_inbox_save_rolls_back_approval() {
         let mut db = init_inbox_db(Path::new(":memory:")).unwrap();
@@ -4352,7 +4531,7 @@ mod hot_path_tests {
                CREATE TRIGGER fail_save BEFORE INSERT ON selections
                BEGIN SELECT RAISE(ABORT, 'write failed'); END;"#,
         ).unwrap();
-        assert!(decide_suggestion(&mut db, "request", true, true, None).is_err());
+        assert!(decide_suggestion(&mut db, "request", true, true, SeasonUpdate::Keep).is_err());
         let pending = pending_suggestions(&db).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0]["source"], "yts");
@@ -4524,7 +4703,8 @@ mod hot_path_tests {
             submit(suggestion(51), 400).await["error"],
             "The suggestion inbox is full. Ask the host to review pending suggestions."
         );
-        assert_eq!(submit(suggestion(1), 200).await["duplicate"], true);
+        assert_eq!(submit(suggestion(41), 200).await["duplicate"], true);
+        submit(suggestion(1), 400).await;
         let mut duplicate = suggestion(1);
         duplicate["requestId"] = json!("different-request-id");
         submit(duplicate, 400).await;

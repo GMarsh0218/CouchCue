@@ -29,6 +29,7 @@ export default function GuestInvites({ api, canManageFolders }) {
   }, [api, canManageFolders, refresh]);
 
   async function update(invite) {
+    if (busy || (!invite && !links?.lanBaseUrl)) return;
     if (invite && !window.confirm(`Revoke suggestion link for ${invite.label}? Anyone using that link will lose access immediately.`)) return;
     setBusy(true);
     setError('');
@@ -36,7 +37,7 @@ export default function GuestInvites({ api, canManageFolders }) {
     try {
       if (invite) {
         await api('/invites/revoke', { method: 'POST', body: JSON.stringify({ inviteId: invite.inviteId }) });
-        setLinks({ ...links, items: links.items.filter(item => item.inviteId !== invite.inviteId) });
+        setLinks(current => current ? { ...current, items: current.items.filter(item => item.inviteId !== invite.inviteId) } : current);
         if (created?.inviteId === invite.inviteId) setCreated(null);
         setMessage('Link revoked.');
       } else {
@@ -44,7 +45,7 @@ export default function GuestInvites({ api, canManageFolders }) {
         const { token, lanBaseUrl, lanError, ...item } = await api('/invites', {
           method: 'POST', body: JSON.stringify(name ? { label: name } : {})
         });
-        setLinks({ items: [item, ...links.items], lanBaseUrl, lanError });
+        setLinks(current => ({ items: [item, ...(current?.items || [])], lanBaseUrl, lanError }));
         const suffix = name ? `&name=${encodeURIComponent(name)}` : '';
         setCreated(lanBaseUrl ? {
           inviteId: item.inviteId,
@@ -78,10 +79,10 @@ export default function GuestInvites({ api, canManageFolders }) {
     {!canManageFolders ? <p>Create and revoke suggestion links in Settings on the computer running Couch Cue.</p> : <>
       <p>Create a link for someone on your home Wi-Fi to browse and suggest titles without starting downloads.</p>
       {error && <p className="error-text" role="alert">{error}</p>}
-      {links && (!links.lanBaseUrl || links.lanError) && <p role="alert" className="notice">Connect this computer to Wi-Fi or Ethernet and refresh to share links on your home network. {links.lanError}</p>}
+      {links && (!links.lanBaseUrl || links.lanError) && <p role="alert" className="notice">{links.lanError || 'Connect this computer to Wi-Fi or Ethernet and refresh to share links on your home network.'}</p>}
       <form className="guest-form" onSubmit={event => { event.preventDefault(); update(); }}>
         <label htmlFor="guest-invite-name">Prefill guest name (optional)</label>
-        <input id="guest-invite-name" maxLength={40} placeholder="e.g. Alex" value={label} disabled={busy} onChange={event => setLabel(event.target.value)}/>
+        <input id="guest-invite-name" maxLength={40} placeholder="e.g. Alex" value={label} disabled={busy || !links?.lanBaseUrl} onChange={event => setLabel(event.target.value)}/>
         <small>If entered, their name is prefilled when they open the link and used to label this link below.</small>
         <button className="primary" disabled={busy || !links?.lanBaseUrl}>Create suggestion link</button>
       </form>
@@ -93,6 +94,7 @@ export default function GuestInvites({ api, canManageFolders }) {
         <p>Copy this link now. For security, the full link is not shown again after you leave this page.</p>
       </div>}
       <p role="status">{busy ? 'Updating links…' : message}</p>
+      {!busy && !error && links && !links.items.length && <p>No active suggestion links.</p>}
       {links?.items.map(invite => <div className="device-row" key={invite.inviteId}>
         <div><strong>{invite.label}</strong>
           <p>Created {new Date(invite.createdAt).toLocaleString()}</p>

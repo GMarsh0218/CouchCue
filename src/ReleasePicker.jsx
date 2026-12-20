@@ -167,7 +167,7 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
       if (err.code === 'expired_release' || err.status === 409) {
         releasesCache?.current?.delete(cacheKeyOf(baseParams()));
       }
-      if (payload.suggestionId && onSuggestionConflict && (err.code === 'suggestion_already_decided' || err.status === 409)) {
+      if (payload.suggestionId && onSuggestionConflict && err.code === 'suggestion_already_decided') {
         onSuggestionConflict(err.message);
         return;
       }

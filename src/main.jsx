@@ -1049,7 +1049,7 @@ function Session() {
         method: 'POST',
         body: JSON.stringify({
           suggestionId, ...(!deny && { saveToInbox: save }),
-          ...(save && item.kind === 'tv' && seasonId ? { seasonId } : {})
+          ...(save && item.kind === 'tv' ? { seasonId: seasonId || null } : {})
         })
       });
       if (action === 'download') finishReview(item, 'Approved and added to downloads.', true);
@@ -1173,7 +1173,11 @@ function Session() {
     {connected && selected && <Dialog wide label={selected.title} onClose={() => {
       if (sending || downloadSending) return;
       if (approval === 'approved') closeReview();
-      else setSelected(null);
+      else {
+        if (approval === 'retry') setInboxRefresh(r => r + 1);
+        setSelected(null);
+        setApproval('');
+      }
     }}><div className="detail-poster"><Poster item={selected} variant="detail" priority/></div><div className="detail-content">
       {selected.suggestionId && <p className="suggestion-banner">Suggested by {selected.suggestedBy}{selected.kind === 'tv' && ` · ${selected.season ? seasonLabel(selected.season) : 'All seasons'}`}</p>}
       {reconnecting && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}<div className="eyebrow">{selected.kind === 'tv' ? 'TV SHOW' : 'FILM'}</div><h2>{selected.title}</h2><LibraryBadge match={detailMatch} detail/><div className="detail-meta">{selected.year || 'Year unknown'}{selected.runtime > 0 && <> · {selected.runtime} min{selected.kind === 'tv' ? ' / episode' : ''}</>}{selected.rating > 0 && <span className="detail-rating">★ {Number(selected.rating).toFixed(1)}</span>}</div><div className="genre-list">{selected.genres?.map(g => <span key={g}>{g}</span>)}</div><p className="synopsis">{selected.summary || 'The catalog hasn’t added a synopsis for this title yet.'}</p>{selected.imdbId && <a className="imdb-link" href={`https://www.imdb.com/title/${selected.imdbId}/`} target="_blank" rel="noreferrer">View on IMDb ↗</a>}{selected.kind === 'tv' && <div className="season-picker">
@@ -1200,7 +1204,10 @@ function Session() {
           onDownloaded={selected.suggestionId ? result => {
             if (result.suggestionApproved === true) finishReview(selected, 'Approved and added to downloads.', true);
             else if (result.suggestionApproved === undefined) review(selected, 'download');
-            else setApproval('retry');
+            else {
+              setApproval('retry');
+              setSendError('Download queued, but this suggestion could not be marked approved. Retry approval or close to refresh your inbox.');
+            }
           } : undefined}
           key={`${keyOf(selected)}-${seasonId}`} api={api} code={code} releasesCache={releasesCache} item={selected} seasonId={seasonId} seasons={seasons} seasonsLoading={seasonsLoading} engineReady={engineReady} engineError={engineError} downloadSending={downloadSending} setDownloadSending={setDownloadSending} openSettings={openSettings} showAdvanced={showAdvanced}/>
         {selected.suggestionId ? <div className="send-box">

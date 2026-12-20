@@ -6,7 +6,7 @@ const date = '2026-01-01T12:00:00Z';
 const lanBaseUrl = 'http://192.168.1.10:8080';
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 
-async function setup(page, { revoked, failApproval, long, phone, offline, duplicate, tv, conflict, coordinated, gate, warnings } = {}) {
+async function setup(page, { revoked, failApproval, long, phone, offline, duplicate, tv, conflict, expiredRelease, approvalFalse, coordinated, gate, warnings } = {}) {
   const calls = [];
   const items = duplicate ? [{ ...movie, receiptId: 'saved', receivedAt: date }] : [];
   const invites = [];
@@ -41,6 +41,12 @@ async function setup(page, { revoked, failApproval, long, phone, offline, duplic
     if (path === 'releases') return reply({ items: [{ releaseId: 'release', quality: '1080p', title: 'Moonrise.1080p' }] });
     if (path === 'downloads' || path.startsWith('suggestions/')) {
       await gate;
+      if (expiredRelease && path === 'downloads') {
+        return reply({ code: 'expired_release', error: 'This release expired. Find releases again.' }, 409);
+      }
+      if (approvalFalse && path === 'downloads') {
+        return reply({ duplicate: false, suggestionApproved: false });
+      }
       if (conflict || (coordinated && path === 'downloads')) {
         suggestions.splice(suggestions.findIndex(item => item.suggestionId === body.suggestionId), 1);
         if (conflict) return reply({ code: 'suggestion_already_decided' }, conflict);
@@ -187,6 +193,7 @@ test('create, copy, revoke and hide full LAN links after leaving Connections', a
   const calls = await setup(page);
   await page.goto('/');
   await button(page, 'Settings').click();
+  await expect(page.getByText('No active suggestion links.')).toBeVisible();
   await page.getByLabel('Prefill guest name (optional)').fill('Alex Jo');
   await button(page, 'Create suggestion link').click();
   const url = page.getByRole('textbox', { name: 'Suggestion link' });
@@ -221,7 +228,10 @@ for (const phone of [true, false]) {
       expect(calls.some(call => call.path === 'invites')).toBe(false);
     } else {
       await expect(page.getByText(/Wi-Fi or Ethernet/)).toBeVisible();
+      await expect(page.getByLabel('Prefill guest name (optional)')).toBeDisabled();
       await expect(button(page, 'Create suggestion link')).toBeDisabled();
+      await page.locator('.guest-form').dispatchEvent('submit');
+      expect(calls.filter(call => call.path === 'invites' && call.body)).toHaveLength(0);
     }
   });
 }
@@ -348,5 +358,38 @@ test('a missing suggestion closes the approval dialog and refreshes Inbox', asyn
   await button(page, 'Approve and save for later').click();
   await expect(page.getByText(/already reviewed/)).toBeVisible();
   await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect.poll(() => calls.filter(call => call.path === 'inbox').length).toBe(2);
+});
+
+test('expired release 409 keeps the suggestion approval dialog open', async ({ page }) => {
+  await setup(page, { expiredRelease: true });
+  await download(page);
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText('This release expired. Find releases again.')).toBeVisible();
+  await expect(page.getByText(/already reviewed/)).toHaveCount(0);
+  await expect(button(page, 'Inbox 3')).toBeVisible();
+});
+
+test('switching a TV season suggestion to All seasons sends seasonId null', async ({ page }) => {
+  const calls = await setup(page, { tv: true });
+  await page.goto('/');
+  await button(page, 'Inbox 3').click();
+  await button(page, 'Approve River suggested by Alex').click();
+  await page.locator('#season-select').selectOption('');
+  await button(page, 'Approve and save for later').click();
+  await expect(page.getByRole('heading', { name: 'Inbox: your saved list' })).toBeFocused();
+  expect(calls.find(call => call.path === 'suggestions/approve').body)
+    .toEqual({ suggestionId: '0', saveToInbox: true, seasonId: null });
+});
+
+test('unapproved download response explains retry and refreshes Inbox on close', async ({ page }) => {
+  const calls = await setup(page, { approvalFalse: true });
+  await download(page);
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByRole('alert')).toContainText('could not be marked approved');
+  await expect(button(page, 'Retry approval')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
   await expect.poll(() => calls.filter(call => call.path === 'inbox').length).toBe(2);
 });
