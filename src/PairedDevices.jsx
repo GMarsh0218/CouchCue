@@ -31,11 +31,9 @@ export function PairedDevices({ api, status, onForget, onDisconnect, onCountChan
       if (!device) return await onForget();
       await api('/devices/revoke', { method: 'POST', body: JSON.stringify({ deviceId: device.deviceId }) });
       if (device.deviceId === status.currentDevice?.deviceId) onDisconnect();
-      setDevices(items => {
-        const next = items.filter(item => item.deviceId !== device.deviceId);
-        onCountChange?.(next.length);
-        return next;
-      });
+      const next = devices.filter(item => item.deviceId !== device.deviceId);
+      setDevices(next);
+      onCountChange?.(next.length);
     } catch (err) { setError(err.message); }
     finally { setBusy(false); }
   }

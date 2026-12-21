@@ -1,17 +1,18 @@
 //! Couch Cue Rune UI: Connect phone screen, Downloads manager, Settings
-//! (Connections/Folders/Downloads/Credits), anchored dropdown selects, secret inputs,
+//! (overview strip, grouped list and drill-down screens), anchored dropdown selects, secret inputs,
 //! and responsive layout.
 
 use rune::{
-    col, el, icon, row, secret_input, text, text_input, Align, ChromeInsets, Color, Cursor, Cx, El,
-    Icon, ImageFilter, ScrollSpec, Side, SurfaceFit, TextEdit, Tx,
+    Align, ChromeInsets, Color, Cursor, Cx, El, Icon, ImageFilter, ScrollSpec, Side, SurfaceFit,
+    TextEdit, Tx, col, el, icon, row, secret_input, text, text_input,
 };
 
 use crate::api::{self, SecretAction, TorrentItem};
 use crate::state::{
-    AppState, ConfirmDownloadAction, DropdownId, FolderField, SettingsTab, ThemePreference, ViewTab,
+    AppState, ConfirmDownloadAction, ConnectionsScope, DropdownId, FolderField, OptionsScope,
+    SettingsTab, ThemePreference, ViewTab,
 };
-use crate::theme::{self as t, palette, Colors};
+use crate::theme::{self as t, Colors, palette};
 
 pub const TITLEBAR_HEIGHT: f32 = 52.0;
 pub const TITLEBAR_HEIGHT_COMPACT: f32 = 44.0;
@@ -1692,7 +1693,9 @@ fn torrent_card(
                         pal.error_text,
                         "Delete files",
                         format!("Confirm delete files for {name}"),
-                        format!("Permanently delete the downloaded files for {name} and remove it from Downloads? This cannot be undone."),
+                        format!(
+                            "Permanently delete the downloaded files for {name} and remove it from Downloads? This cannot be undone."
+                        ),
                     )
                 } else {
                     (
@@ -1701,7 +1704,9 @@ fn torrent_card(
                         pal.green,
                         "Remove from Downloads",
                         format!("Remove {name} and keep files"),
-                        format!("Remove {name} from Downloads? The transfer will stop and the files will stay on disk."),
+                        format!(
+                            "Remove {name} from Downloads? The transfer will stop and the files will stay on disk."
+                        ),
                     )
                 };
                 let mut banner = col()
@@ -1922,7 +1927,17 @@ fn brand_icon_box(
     box_el
 }
 
-fn status_pill(label: &str, ok: bool, pal: &'static Colors) -> El {
+/// Configuration badge. `configured` is `None` until the connection settings have loaded.
+fn status_pill(configured: Option<bool>, pending: &'static str, pal: &'static Colors) -> El {
+    let Some(ok) = configured else {
+        return row()
+            .px(8.0)
+            .py(3.0)
+            .radius(99.0)
+            .fill(pal.badge_muted_bg)
+            .child(text(pending).font(t::BADGE).color(pal.badge_muted_text));
+    };
+    let label = if ok { "Configured" } else { "Setup needed" };
     row()
         .items_center()
         .gap(5.0)
@@ -1944,11 +1959,11 @@ fn status_pill(label: &str, ok: bool, pal: &'static Colors) -> El {
                 .fill(if ok { pal.dot_online } else { pal.dot_starting })
                 .a11y_hidden(),
         )
-        .child(text(label.to_string()).font(t::BADGE).color(if ok {
-            pal.badge_text
-        } else {
-            pal.notice_text
-        }))
+        .child(
+            text(label)
+                .font(t::BADGE)
+                .color(if ok { pal.badge_text } else { pal.notice_text }),
+        )
 }
 
 fn overview_tile(
@@ -1982,12 +1997,18 @@ fn overview_tile(
                 .a11y_hidden(),
         );
     }
-    val_row = val_row.child(text(value).font(t::BODY_STRONG).color(title_color));
+    val_row = val_row.child(
+        text(value.clone())
+            .font(t::BODY_STRONG)
+            .color(title_color)
+            .min_w(0.0)
+            .wrap(),
+    );
 
     col()
         .key(key)
         .role("button")
-        .label(label)
+        .label(format!("{label}: {value}, {sub}"))
         .a11y_selected(active)
         .focusable(true)
         .grow(1.0)
@@ -2004,22 +2025,54 @@ fn overview_tile(
         .on_press(move |s: &mut AppState| s.toggle_settings_tile(tab))
         .child(text(label).font(t::SMALL).color(pal.muted).a11y_hidden())
         .child(val_row.a11y_hidden())
-        .child(text(sub).font(t::SMALL).color(pal.muted).a11y_hidden())
+        .child(
+            text(sub)
+                .font(t::SMALL)
+                .color(pal.muted)
+                .wrap()
+                .a11y_hidden(),
+        )
+}
+
+/// Label for settings that have not arrived yet, so a failed load never reads as "Loading…".
+fn pending_label(error: &str) -> &'static str {
+    if error.is_empty() {
+        "Loading…"
+    } else {
+        "Unavailable"
+    }
+}
+
+/// Device and link counts, or `None` while either list is loading or unavailable.
+fn access_counts(s: &AppState) -> Option<String> {
+    let unknown = |busy: bool, error: &str, empty: bool| !error.is_empty() || (busy && empty);
+    if unknown(s.devices_busy, &s.devices_error, s.devices.is_empty())
+        || unknown(s.invites_busy, &s.invites_error, s.invites.is_empty())
+    {
+        return None;
+    }
+    let count = |n: usize, noun: &str| format!("{n} {noun}{}", if n == 1 { "" } else { "s" });
+    Some(format!(
+        "{} · {}",
+        count(s.devices.len(), "device"),
+        count(s.invites.len(), "link")
+    ))
 }
 
 fn settings_overview_strip(s: &AppState, narrow: bool, pal: &'static Colors) -> El {
     let recessed = s.settings_tab != SettingsTab::Root;
     let snap = s.connections.snapshot.as_ref();
+    let conn_pending = pending_label(&s.connections.error);
 
     let source_val = match snap {
         Some(sn) if sn.effective_release_provider == "prowlarr" => "Prowlarr".to_string(),
         Some(_) => "YTS".to_string(),
-        None => "Loading…".to_string(),
+        None => conn_pending.to_string(),
     };
     let source_ok =
         snap.is_some_and(|sn| sn.prowlarr_configured || sn.effective_release_provider == "yts");
     let source_sub = match snap {
-        None => "Checking…".to_string(),
+        None => "Release settings".to_string(),
         Some(_) => match s.connections.release_provider.as_str() {
             "yts" => "Movies only".to_string(),
             "prowlarr" => "Manual".to_string(),
@@ -2029,53 +2082,46 @@ fn settings_overview_strip(s: &AppState, narrow: bool, pal: &'static Colors) -> 
 
     let tmdb_ok = snap.is_some_and(|sn| sn.tmdb_configured);
     let tmdb_val = match snap {
-        None => "Loading…".to_string(),
+        None => conn_pending.to_string(),
         Some(_) if tmdb_ok => "TMDB".to_string(),
         Some(_) => "YTS only".to_string(),
     };
     let tmdb_sub = match snap {
-        None => "Checking…".to_string(),
-        Some(_) if tmdb_ok => "Connected".to_string(),
+        None => "Catalog settings".to_string(),
+        Some(_) if tmdb_ok => "Configured".to_string(),
         Some(_) => "Add TMDB".to_string(),
     };
 
-    let folder_count = [
-        &s.options.download_folder.text,
-        &s.options.movies_folder.text,
-        &s.options.tv_folder.text,
-    ]
-    .iter()
-    .filter(|p| !p.trim().is_empty())
-    .count();
-    let folders_val = if s.options.loaded {
-        format!("{folder_count} configured")
-    } else {
-        "Loading…".to_string()
-    };
-    let folders_sub = if !s.options.loaded {
-        "Checking paths".to_string()
-    } else if !s.options.movies_folder.text.trim().is_empty()
-        && !s.options.tv_folder.text.trim().is_empty()
-    {
-        "Movies & TV set".to_string()
-    } else {
-        "Staging only".to_string()
+    let (folders_val, folders_sub) = match s.saved_options.as_ref() {
+        None => (
+            pending_label(&s.options.error).to_string(),
+            "Library paths".to_string(),
+        ),
+        Some(o) => {
+            let set = |path: &str| !path.trim().is_empty();
+            let (movies, tv) = (set(&o.movies_folder), set(&o.tv_folder));
+            let count = [set(&o.download_folder), movies, tv]
+                .into_iter()
+                .filter(|&is_set| is_set)
+                .count();
+            let sub = match (movies, tv) {
+                (true, true) => "Movies & TV set",
+                (true, false) => "Movies set",
+                (false, true) => "TV set",
+                (false, false) => "Staging folder only",
+            };
+            (format!("{count} configured"), sub.to_string())
+        }
     };
 
-    let dev_n = s.devices.len();
-    let inv_n = s.invites.len();
-    let access_val = format!(
-        "{dev_n} {} · {inv_n} {}",
-        if dev_n == 1 { "device" } else { "devices" },
-        if inv_n == 1 { "guest" } else { "guests" }
-    );
+    let access_val = access_counts(s).unwrap_or_else(|| "Manage access".to_string());
 
     let t1 = overview_tile(
         "overview-tile-prowlarr",
         "Release source",
         source_val,
         source_sub,
-        Some(source_ok),
+        snap.map(|_| source_ok),
         recessed,
         s.settings_tab == SettingsTab::Prowlarr,
         SettingsTab::Prowlarr,
@@ -2086,7 +2132,7 @@ fn settings_overview_strip(s: &AppState, narrow: bool, pal: &'static Colors) -> 
         "Movie catalog",
         tmdb_val,
         tmdb_sub,
-        Some(tmdb_ok),
+        snap.map(|_| tmdb_ok),
         recessed,
         s.settings_tab == SettingsTab::Tmdb,
         SettingsTab::Tmdb,
@@ -2168,7 +2214,7 @@ fn settings_nav_row(
     let mut r = row()
         .key(key)
         .role("button")
-        .label(title)
+        .label(format!("{title}: {subtitle}"))
         .focusable(true)
         .w_full()
         .items_center()
@@ -2209,6 +2255,31 @@ fn settings_row_divider(pal: &'static Colors) -> El {
     el().w_full().h(1.0).fill(pal.border).a11y_hidden()
 }
 
+fn settings_error_row(
+    key: &'static str,
+    error: &str,
+    can_retry: bool,
+    retry_key: &'static str,
+    pal: &'static Colors,
+    retry: fn(&mut AppState),
+) -> El {
+    let error_row = row().items_center().gap(8.0).flex_wrap().child(
+        text(error.to_string())
+            .key(key)
+            .role("alert")
+            .font(t::BODY)
+            .color(pal.error_text)
+            .wrap(),
+    );
+    if can_retry {
+        error_row.child(text_link_button(retry_key, "Retry", pal, move |s, _| {
+            retry(s)
+        }))
+    } else {
+        error_row
+    }
+}
+
 fn settings_root_list(
     s: &AppState,
     narrow: bool,
@@ -2216,10 +2287,11 @@ fn settings_root_list(
     overlays: &mut Vec<El>,
 ) -> El {
     let c = &s.connections;
-    let o = &s.options;
     let snap = c.snapshot.as_ref();
-    let prowlarr_ok = snap.is_some_and(|sn| sn.prowlarr_configured);
-    let tmdb_ok = snap.is_some_and(|sn| sn.tmdb_configured);
+    let conn_pending = pending_label(&c.error);
+    let options_pending = pending_label(&s.options.error);
+    let prowlarr_ok = snap.map(|sn| sn.prowlarr_configured);
+    let tmdb_ok = snap.map(|sn| sn.tmdb_configured);
 
     let provider_options: &[(&str, &str)] = &[
         ("auto", "Automatic"),
@@ -2269,17 +2341,17 @@ fn settings_root_list(
                     pal,
                     |s, val| {
                         s.connections.release_provider = val.to_string();
-                        s.save_or_test_connections(None);
+                        s.save_connections(ConnectionsScope::ReleaseSource, false);
                     },
                     overlays,
                 )),
         );
 
-    let prowlarr_sub = if c.prowlarr_url.text.trim().is_empty() {
-        "Search torrent indexers for movies and TV".to_string()
-    } else {
-        c.prowlarr_url.text.trim().to_string()
-    };
+    let prowlarr_sub = snap
+        .map(|sn| sn.prowlarr_url.trim())
+        .filter(|url| !url.is_empty())
+        .unwrap_or("Search torrent indexers for movies and TV")
+        .to_string();
 
     let media_group = col()
         .w_full()
@@ -2301,15 +2373,7 @@ fn settings_root_list(
             ),
             "Prowlarr",
             prowlarr_sub,
-            Some(status_pill(
-                if prowlarr_ok {
-                    "Connected"
-                } else {
-                    "Setup needed"
-                },
-                prowlarr_ok,
-                pal,
-            )),
+            Some(status_pill(prowlarr_ok, conn_pending, pal)),
             SettingsTab::Prowlarr,
             pal,
         ))
@@ -2327,45 +2391,47 @@ fn settings_root_list(
             ),
             "TMDB catalog",
             "Movie browsing, ratings, and genre filters".to_string(),
-            Some(status_pill(
-                if tmdb_ok { "Connected" } else { "Setup needed" },
-                tmdb_ok,
-                pal,
-            )),
+            Some(status_pill(tmdb_ok, conn_pending, pal)),
             SettingsTab::Tmdb,
             pal,
         ));
 
-    let folders_sub = if !o.loaded {
-        "Loading…".to_string()
-    } else {
-        let parts: Vec<&str> = [o.movies_folder.text.trim(), o.tv_folder.text.trim()]
-            .into_iter()
-            .filter(|p| !p.is_empty())
-            .collect();
-        if !parts.is_empty() {
-            parts.join(" · ")
-        } else if !o.download_folder.text.trim().is_empty() {
-            o.download_folder.text.trim().to_string()
-        } else {
-            "Set download and library paths".to_string()
+    let folders_sub = match s.saved_options.as_ref() {
+        None => options_pending.to_string(),
+        Some(o) => {
+            let parts: Vec<&str> = [o.movies_folder.trim(), o.tv_folder.trim()]
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .collect();
+            if !parts.is_empty() {
+                parts.join(" · ")
+            } else if !o.download_folder.trim().is_empty() {
+                o.download_folder.trim().to_string()
+            } else {
+                "Set download and library paths".to_string()
+            }
         }
     };
 
-    let limits_sub = if !o.loaded {
-        "Loading…".to_string()
-    } else {
-        let dl = if o.download_limit.text.trim() == "0" || o.download_limit.text.trim().is_empty() {
-            "Unlimited down".to_string()
-        } else {
-            format!("{} KiB/s down", o.download_limit.text.trim())
-        };
-        let seed = match o.seeding_mode.as_str() {
-            "unlimited" => "Keep sharing".to_string(),
-            "stop" => "Stop sharing".to_string(),
-            _ => format!("Ratio {}", o.seed_ratio.text.trim()),
-        };
-        format!("{dl} · {seed} · Max {}", o.max_downloads.text.trim())
+    let limits_sub = match s.saved_options.as_ref() {
+        None => options_pending.to_string(),
+        Some(o) => {
+            let rate = |limit: i64, direction: &str| match limit {
+                0 => format!("Unlimited {direction}"),
+                n => format!("{n} KiB/s {direction}"),
+            };
+            let seed = match o.seeding_mode.as_str() {
+                "unlimited" => "Keep sharing".to_string(),
+                "stop" => "Stop sharing".to_string(),
+                _ => format!("Ratio {}", o.seed_ratio),
+            };
+            format!(
+                "{} · {} · {seed} · Max {}",
+                rate(o.download_limit_ki_b, "down"),
+                rate(o.upload_limit_ki_b, "up"),
+                o.max_downloads
+            )
+        }
     };
 
     let d = &s.downloads;
@@ -2503,7 +2569,10 @@ fn settings_root_list(
                 })
                 .cursor(Cursor::Pointer)
                 .focus_ring(2.0, 2.0, pal.focus_ring)
-                .on_press(move |s: &mut AppState| s.set_theme_preference(pref))
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.set_theme_preference(pref);
+                    tx.set_color_scheme(pref.color_scheme());
+                })
                 .child(
                     text(label)
                         .font(if selected {
@@ -2564,16 +2633,7 @@ fn settings_root_list(
                 .a11y_hidden()
                 .child(text("📱").font(t::SMALL).color(pal.green)),
             "Paired devices & guest links",
-            format!(
-                "{} paired · {} active suggestion {}",
-                s.devices.len(),
-                s.invites.len(),
-                if s.invites.len() == 1 {
-                    "link"
-                } else {
-                    "links"
-                }
-            ),
+            "Manage signed-in devices and Wi-Fi suggestion links".to_string(),
             None,
             SettingsTab::Access,
             pal,
@@ -2597,11 +2657,39 @@ fn settings_root_list(
             pal,
         ));
 
-    col()
-        .key("settings-root")
-        .w_full()
-        .gap(10.0)
-        .child(settings_group_label("MEDIA SOURCES", pal))
+    let mut root = col().key("settings-root").w_full().gap(10.0);
+    if !c.error.is_empty() {
+        root = root.child(settings_error_row(
+            "connections-error",
+            &c.error,
+            snap.is_none(),
+            "connections-retry",
+            pal,
+            |s| s.load_connections(),
+        ));
+    }
+    if !s.options.error.is_empty() {
+        root = root.child(settings_error_row(
+            "options-error",
+            &s.options.error,
+            !s.options.loaded,
+            "options-reload",
+            pal,
+            |s| s.load_options(),
+        ));
+    }
+    if !c.message.is_empty() {
+        root = root.child(
+            text(c.message.clone())
+                .key("connections-status")
+                .role("status")
+                .font(t::BODY)
+                .color(pal.green)
+                .wrap(),
+        );
+    }
+
+    root.child(settings_group_label("MEDIA SOURCES", pal))
         .child(media_group)
         .child(settings_group_label("STORAGE & DOWNLOADS", pal))
         .child(storage_group)
@@ -2762,7 +2850,7 @@ fn prowlarr_panel(s: &AppState, pal: &'static Colors) -> El {
         .fill(pal.card)
         .border(1.0, pal.border_card);
 
-    let configured = c.snapshot.as_ref().is_some_and(|sn| sn.prowlarr_configured);
+    let configured = c.snapshot.as_ref().map(|sn| sn.prowlarr_configured);
     card = card.child(
         row()
             .w_full()
@@ -2793,15 +2881,7 @@ fn prowlarr_panel(s: &AppState, pal: &'static Colors) -> El {
                             .wrap(),
                     ),
             )
-            .child(status_pill(
-                if configured {
-                    "Connected"
-                } else {
-                    "Setup needed"
-                },
-                configured,
-                pal,
-            )),
+            .child(status_pill(configured, pending_label(&c.error), pal)),
     );
 
     if !c.error.is_empty() {
@@ -2878,10 +2958,7 @@ fn prowlarr_panel(s: &AppState, pal: &'static Colors) -> El {
         |s: &mut AppState| &mut s.connections.prowlarr_key_secret,
     ));
 
-    let adv_open = c.prowlarr_advanced_open
-        || !c.prowlarr_indexer_ids.text.trim().is_empty()
-        || !c.prowlarr_redirect_hosts.text.trim().is_empty()
-        || !c.indexers.is_empty();
+    let adv_open = c.prowlarr_advanced_open;
     card = card.child(
         row()
             .key("prowlarr-advanced-toggle")
@@ -2977,14 +3054,14 @@ fn prowlarr_panel(s: &AppState, pal: &'static Colors) -> El {
                 "Save Prowlarr",
                 c.busy,
                 pal,
-                |s, _| s.save_or_test_connections(None),
+                |s, _| s.save_connections(ConnectionsScope::Prowlarr, false),
             ))
             .child(secondary_button(
                 "test-prowlarr",
                 "Test Prowlarr",
                 c.busy,
                 pal,
-                |s, _| s.save_or_test_connections(Some("prowlarr")),
+                |s, _| s.save_connections(ConnectionsScope::Prowlarr, true),
             )),
     );
 
@@ -3021,7 +3098,7 @@ fn tmdb_panel(s: &AppState, pal: &'static Colors) -> El {
         .fill(pal.card)
         .border(1.0, pal.border_card);
 
-    let configured = c.snapshot.as_ref().is_some_and(|sn| sn.tmdb_configured);
+    let configured = c.snapshot.as_ref().map(|sn| sn.tmdb_configured);
     card = card.child(
         row()
             .w_full()
@@ -3052,15 +3129,7 @@ fn tmdb_panel(s: &AppState, pal: &'static Colors) -> El {
                             .wrap(),
                     ),
             )
-            .child(status_pill(
-                if configured {
-                    "Connected"
-                } else {
-                    "Setup needed"
-                },
-                configured,
-                pal,
-            )),
+            .child(status_pill(configured, pending_label(&c.error), pal)),
     );
 
     if !c.error.is_empty() {
@@ -3131,14 +3200,14 @@ fn tmdb_panel(s: &AppState, pal: &'static Colors) -> El {
                     "Save TMDB",
                     c.busy,
                     pal,
-                    |s, _| s.save_or_test_connections(None),
+                    |s, _| s.save_connections(ConnectionsScope::Tmdb, false),
                 ))
                 .child(secondary_button(
                     "test-tmdb",
                     "Test TMDB",
                     c.busy,
                     pal,
-                    |s, _| s.save_or_test_connections(Some("tmdb")),
+                    |s, _| s.save_connections(ConnectionsScope::Tmdb, true),
                 )),
         );
 
@@ -3532,7 +3601,7 @@ fn folders_tab(s: &AppState, pal: &'static Colors) -> El {
 
     panel
         .child(lib_section)
-        .child(options_save_bar(s, "Save folders", pal))
+        .child(options_save_bar(s, OptionsScope::Folders, pal))
 }
 
 fn downloads_tab(s: &AppState, narrow: bool, pal: &'static Colors, overlays: &mut Vec<El>) -> El {
@@ -3693,11 +3762,15 @@ fn downloads_tab(s: &AppState, narrow: bool, pal: &'static Colors, overlays: &mu
         ));
     }
 
-    panel.child(options_save_bar(s, "Save limits", pal))
+    panel.child(options_save_bar(s, OptionsScope::Limits, pal))
 }
 
-fn options_save_bar(s: &AppState, label: &'static str, pal: &'static Colors) -> El {
+fn options_save_bar(s: &AppState, scope: OptionsScope, pal: &'static Colors) -> El {
     let o = &s.options;
+    let label = match scope {
+        OptionsScope::Folders => "Save folders",
+        OptionsScope::Limits => "Save limits",
+    };
     let mut bar = col()
         .key("settings-save")
         .w_full()
@@ -3709,7 +3782,7 @@ fn options_save_bar(s: &AppState, label: &'static str, pal: &'static Colors) -> 
             if o.saving { "Saving…" } else { label },
             o.locked(),
             pal,
-            |s, _| s.save_options(),
+            move |s, _| s.save_options(scope),
         )));
 
     if !o.message.is_empty() {

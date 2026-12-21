@@ -229,12 +229,9 @@ export default function GuestInvites({ api, onOpenInbox, onCountChange }) {
     setMessage('');
     try {
       await api('/invites/revoke', { method: 'POST', body: JSON.stringify({ inviteId: invite.inviteId }) });
-      setLinks(current => {
-        if (!current) return current;
-        const nextItems = current.items.filter(item => item.inviteId !== invite.inviteId);
-        onCountChange?.(nextItems.length);
-        return { ...current, items: nextItems };
-      });
+      const items = links.items.filter(item => item.inviteId !== invite.inviteId);
+      setLinks({ ...links, items });
+      onCountChange?.(items.length);
       setMessage('Link revoked.');
     } catch (err) { setError(err.message); }
     finally { setBusy(false); }

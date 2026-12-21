@@ -75,17 +75,23 @@ test('settings overview persists and dims in sub-screens while preserving drafts
   expect(posts).toHaveLength(0);
   await page.getByRole('button', { name: 'Save limits', exact: true }).click();
   await expect(page.getByText('Settings saved on your computer.', { exact: false })).toBeVisible();
-  expect(posts).toEqual([{ path: '/api/options', body: { ...options, moviesFolder: 'D:\\Movies', maxDownloads: 7 } }]);
+  expect(posts).toEqual([{ path: '/api/options', body: {
+    downloadLimitKiB: 0, uploadLimitKiB: 0, maxDownloads: 7, seedingMode: 'ratio', seedRatio: 1,
+  } }]);
+
+  // The unsaved folder draft survives and the overview still describes the saved folders.
+  await expect(overview.getByRole('button', { name: /Library folders/ })).toContainText('Staging folder only');
+  await overview.getByRole('button', { name: /Library folders/ }).click();
+  await expect(page.getByLabel('Movies folder', { exact: true })).toHaveValue('D:\\Movies');
 });
 
-test('validation opens the section containing an invalid field', async ({ page }) => {
+test('validation explains the invalid field and only covers the section being saved', async ({ page }) => {
   await openSettings(page);
   await page.getByRole('button', { name: /Transfer limits & sharing/ }).click();
   await page.getByLabel('Simultaneous downloads', { exact: true }).fill('0');
   await page.getByRole('button', { name: 'Save limits', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('Enter whole numbers');
 
-  await page.getByLabel('Simultaneous downloads', { exact: true }).fill('3');
   await page.getByRole('region', { name: 'Settings overview' }).getByRole('button', { name: /Library folders/ }).click();
   await page.getByLabel('Download folder', { exact: true }).fill('');
   await page.getByRole('button', { name: 'Save folders', exact: true }).click();
@@ -103,7 +109,8 @@ test('saved credentials stay masked and keep sends no credential value', async (
   await expect(page.getByText('Connection settings saved.')).toBeVisible();
   expect(posts).toHaveLength(1);
   expect(posts[0].prowlarrApiKey).toEqual({ action: 'keep' });
-  expect(posts[0].tmdbReadAccessToken).toEqual({ action: 'keep' });
+  expect(posts[0]).not.toHaveProperty('tmdbReadAccessToken');
+  expect(posts[0]).not.toHaveProperty('releaseProvider');
   expect(JSON.stringify(posts[0])).not.toContain('secret');
 });
 
@@ -114,8 +121,8 @@ test('release source defaults to automatic and saves an explicit YTS selection i
   } });
   await expect(page.getByLabel('Release source')).toHaveValue('auto');
   await page.getByLabel('Release source').selectOption('yts');
-  await expect(page.getByText('Connection settings saved.')).toBeVisible();
-  expect(posts[0].releaseProvider).toBe('yts');
+  await expect(page.getByText('Release source saved.')).toBeVisible();
+  expect(posts).toEqual([{ releaseProvider: 'yts' }]);
   await expect(page.getByLabel('Release source')).toHaveValue('yts');
 });
 
@@ -148,7 +155,7 @@ test('environment-controlled settings are disabled and omitted from saves', asyn
   await page.getByLabel(/Indexer IDs/).fill('4, 5');
   await page.getByRole('button', { name: 'Save Prowlarr' }).click();
   await expect(page.getByText('Connection settings saved.')).toBeVisible();
-  expect(posts[0]).toEqual({ prowlarrIndexerIds: [4, 5], prowlarrRedirectHosts: [], releaseProvider: 'auto' });
+  expect(posts[0]).toEqual({ prowlarrIndexerIds: [4, 5], prowlarrRedirectHosts: [] });
 });
 
 test('phone shows readiness and cannot mutate connection settings', async ({ page }) => {
@@ -198,3 +205,94 @@ test('testing saves first, displays bad credentials, and recovers after replacem
   expect(events[2][1].prowlarrApiKey).toEqual({ action: 'replace', value: 'new-key' });
   await expect(page.locator('input[type=password]')).toHaveCount(0);
 });
+
+test('changing the release source never commits abandoned credential changes', async ({ page }) => {
+  const posts = [];
+  await openSettings(page, { onRequest(url, request) {
+    if (url.pathname === '/api/integrations' && request.method() === 'POST') posts.push(request.postDataJSON());
+  } });
+  await page.getByRole('button', { name: /TMDB catalog/ }).click();
+  await page.getByRole('button', { name: 'Clear', exact: true }).click();
+  await expect(page.getByText('Key will be cleared when you save.')).toBeVisible();
+  await page.getByRole('button', { name: '← All settings' }).click();
+  await page.getByLabel('Release source').selectOption('prowlarr');
+  await expect(page.getByText('Release source saved.')).toBeVisible();
+  expect(posts).toEqual([{ releaseProvider: 'prowlarr' }]);
+  // The confirmation does not linger after moving on.
+  await page.getByRole('button', { name: /Credits/ }).click();
+  await page.getByRole('button', { name: '← All settings' }).click();
+  await expect(page.getByText('Release source saved.')).toHaveCount(0);
+});
+
+test('a rejected release source change is explained and reverted', async ({ page }) => {
+  await openSettings(page, { onRequest(url, request) {
+    if (url.pathname === '/api/integrations' && request.method() === 'POST') return { status: 500, body: { error: 'Could not save integrations.' } };
+  } });
+  await page.getByLabel('Release source').selectOption('yts');
+  await expect(page.getByRole('alert')).toContainText('Could not save integrations.');
+  await expect(page.getByLabel('Release source')).toHaveValue('auto');
+});
+
+test('load failures stay visible and retryable inside every sub-screen', async ({ page }) => {
+  let fail = true;
+  await openSettings(page, { onRequest(url) {
+    if (fail && ['/api/integrations', '/api/options'].includes(url.pathname)) return { status: 500, body: { error: 'Settings could not be read.' } };
+  } });
+  const overview = page.getByRole('region', { name: 'Settings overview' });
+  await expect(overview.getByRole('button', { name: /Release source/ })).toContainText('Unavailable');
+  await expect(page.getByText('Setup needed')).toHaveCount(0);
+  await overview.getByRole('button', { name: /Release source/ }).click();
+  await expect(page.getByRole('alert')).toContainText('Settings could not be read.');
+  await overview.getByRole('button', { name: /Library folders/ }).click();
+  await expect(page.getByRole('alert')).toContainText('Settings could not be read.');
+  fail = false;
+  await page.getByRole('button', { name: 'Reload', exact: true }).click();
+  await expect(page.getByLabel('Download folder', { exact: true })).toHaveValue('C:\\Downloads');
+  await overview.getByRole('button', { name: /Release source/ }).click();
+  await page.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(page.getByLabel('Prowlarr URL')).toHaveValue('http://localhost:9696');
+});
+
+test('advanced indexer options stay open while their values are edited', async ({ page }) => {
+  await openSettings(page);
+  await page.getByRole('button', { name: /Prowlarr/ }).first().click();
+  await page.locator('.settings-advanced summary').click();
+  const ids = page.getByLabel(/Indexer IDs/);
+  await ids.fill('4');
+  await ids.fill('');
+  await expect(ids).toBeVisible();
+  await expect(ids).toBeFocused();
+});
+
+test('keyboard focus follows drill-down navigation and credential controls', async ({ page }) => {
+  await openSettings(page);
+  const row = page.locator('[data-screen="tmdb"]');
+  const back = page.getByRole('button', { name: '← All settings' });
+  await row.focus();
+  await page.keyboard.press('Enter');
+  await expect(back).toBeFocused();
+  await page.getByRole('button', { name: 'Replace', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByLabel('New TMDB API key or Read Access Token')).toBeFocused();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('button', { name: 'Replace', exact: true })).toBeFocused();
+  await back.focus();
+  await page.keyboard.press('Enter');
+  await expect(row).toBeFocused();
+});
+
+for (const colorScheme of ['light', 'dark']) for (const width of [370, 700, 1280]) {
+  test(`settings list fits ${width}px in ${colorScheme} mode with long values`, async ({ page }, testInfo) => {
+    await page.emulateMedia({ colorScheme });
+    await page.setViewportSize({ width, height: 850 });
+    await openSettings(page, { onRequest(url) {
+      if (url.pathname === '/api/options') return { body: { ...options, moviesFolder: 'D:\\' + 'LongFolder'.repeat(14), downloadLimitKiB: 2097151, uploadLimitKiB: 2097151 } };
+    } });
+    await expect(page.locator('[data-screen="folders"]')).toContainText('LongFolder');
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    const clipped = await page.locator('.settings-row, .settings-tile, .settings-tile-value').evaluateAll(els => els.filter(el => el.scrollWidth > el.clientWidth + 1).length);
+    expect(clipped).toBe(0);
+    await page.screenshot({ path: testInfo.outputPath('settings.png'), fullPage: true });
+  });
+}

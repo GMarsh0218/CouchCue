@@ -9,8 +9,8 @@ use std::time::Duration;
 use rune::{AppHandle, FileDialogOptions, Pixels, SecretInput, TextEdit, Tray, Tx};
 
 use crate::api::{
-    self, IntegrationsData, MediaLibrariesData, OptionsData, OptionsErrorTab, ProwlarrIndexer,
-    SecretAction, ServerStatusData, TorrentItem,
+    self, IntegrationsData, MediaLibrariesData, OptionsData, ProwlarrIndexer, SecretAction,
+    ServerStatusData, TorrentItem,
 };
 use crate::backend::{BackendEvent, BackendProcess};
 use crate::qr::render_qr_pixels;
@@ -34,6 +34,15 @@ pub enum ThemePreference {
 }
 
 impl ThemePreference {
+    /// Matches the native title bar and Mica backdrop to the chosen palette.
+    pub fn color_scheme(self) -> rune::ColorScheme {
+        match self {
+            Self::System => rune::ColorScheme::System,
+            Self::Light => rune::ColorScheme::Light,
+            Self::Dark => rune::ColorScheme::Dark,
+        }
+    }
+
     pub fn load() -> Self {
         if cfg!(test) {
             return Self::System;
@@ -87,6 +96,21 @@ pub enum SettingsTab {
     Downloads,
     Access,
     Credits,
+}
+
+/// The part of the connection settings a save applies to. Drafts outside it are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionsScope {
+    ReleaseSource,
+    Prowlarr,
+    Tmdb,
+}
+
+/// The part of the download options a save applies to. Drafts outside it are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionsScope {
+    Folders,
+    Limits,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,11 +170,41 @@ impl Default for ConnectionsForm {
 
 impl ConnectionsForm {
     pub fn apply_snapshot(&mut self, data: IntegrationsData) {
-        self.release_provider = if data.release_provider.is_empty() {
-            "auto".to_string()
-        } else {
-            data.release_provider.clone()
-        };
+        self.apply_prowlarr(&data);
+        self.apply_tmdb();
+        self.set_snapshot(data);
+    }
+
+    pub fn apply_saved(&mut self, data: IntegrationsData, scope: ConnectionsScope) {
+        match scope {
+            ConnectionsScope::ReleaseSource => {}
+            ConnectionsScope::Prowlarr => self.apply_prowlarr(&data),
+            ConnectionsScope::Tmdb => self.apply_tmdb(),
+        }
+        self.set_snapshot(data);
+    }
+
+    fn set_snapshot(&mut self, data: IntegrationsData) {
+        self.snapshot = Some(data);
+        self.reset_release_provider();
+    }
+
+    /// Shows the saved release source again, for example after a failed save.
+    fn reset_release_provider(&mut self) {
+        self.release_provider = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.release_provider.clone())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "auto".to_string());
+    }
+
+    fn apply_tmdb(&mut self) {
+        self.tmdb_action = SecretAction::Keep;
+        self.tmdb_secret.clear_and_hide();
+    }
+
+    fn apply_prowlarr(&mut self, data: &IntegrationsData) {
         self.prowlarr_url = TextEdit::new(data.prowlarr_url.clone());
         let ids = data
             .prowlarr_indexer_ids
@@ -162,9 +216,9 @@ impl ConnectionsForm {
         self.prowlarr_redirect_hosts = TextEdit::new(data.prowlarr_redirect_hosts.join(", "));
         self.prowlarr_key_action = SecretAction::Keep;
         self.prowlarr_key_secret.clear_and_hide();
-        self.tmdb_action = SecretAction::Keep;
-        self.tmdb_secret.clear_and_hide();
-        self.snapshot = Some(data);
+        // Reveal saved advanced values; the toggle can still collapse them.
+        self.prowlarr_advanced_open |=
+            !data.prowlarr_indexer_ids.is_empty() || !data.prowlarr_redirect_hosts.is_empty();
     }
 
     pub fn is_controlled(&self, field: &str) -> bool {
@@ -219,16 +273,24 @@ impl Default for OptionsForm {
 impl OptionsForm {
     pub fn apply_options(&mut self, data: OptionsData) {
         self.loaded = true;
-        self.download_folder = TextEdit::new(data.download_folder);
-        self.movies_folder = TextEdit::new(data.movies_folder);
-        self.tv_folder = TextEdit::new(data.tv_folder);
+        self.apply_saved(&data, OptionsScope::Folders);
+        self.apply_saved(&data, OptionsScope::Limits);
+    }
+
+    pub fn apply_saved(&mut self, data: &OptionsData, scope: OptionsScope) {
+        if scope == OptionsScope::Folders {
+            self.download_folder = TextEdit::new(data.download_folder.clone());
+            self.movies_folder = TextEdit::new(data.movies_folder.clone());
+            self.tv_folder = TextEdit::new(data.tv_folder.clone());
+            return;
+        }
         self.download_limit = TextEdit::new(data.download_limit_ki_b.to_string());
         self.upload_limit = TextEdit::new(data.upload_limit_ki_b.to_string());
         self.max_downloads = TextEdit::new(data.max_downloads.to_string());
         self.seeding_mode = if data.seeding_mode.is_empty() {
             "ratio".to_string()
         } else {
-            data.seeding_mode
+            data.seeding_mode.clone()
         };
         let ratio_str = if data.seed_ratio.fract() == 0.0 {
             format!("{}", data.seed_ratio as i64)
@@ -696,9 +758,14 @@ impl AppState {
     pub fn switch_settings_tab(&mut self, tab: SettingsTab) {
         self.settings_tab = tab;
         self.open_dropdown = None;
-        self.connections.error.clear();
+        // Keep load failures so every screen can still explain them and offer Retry.
+        if self.connections.snapshot.is_some() {
+            self.connections.error.clear();
+        }
+        if self.options.loaded {
+            self.options.error.clear();
+        }
         self.connections.message.clear();
-        self.options.error.clear();
         self.options.message.clear();
     }
 
@@ -847,7 +914,7 @@ impl AppState {
         });
     }
 
-    pub fn save_or_test_connections(&mut self, test_provider: Option<&'static str>) {
+    pub fn save_connections(&mut self, scope: ConnectionsScope, test: bool) {
         if self.connections.busy || !self.ready || self.shutting_down {
             return;
         }
@@ -864,17 +931,23 @@ impl AppState {
 
         let payload_res = self.connections.prowlarr_key_secret.expose_secret(|pk| {
             self.connections.tmdb_secret.expose_secret(|tk| {
-                api::build_integrations_payload(
-                    &env_controlled,
-                    &self.connections.release_provider,
-                    &self.connections.prowlarr_url.text,
-                    &self.connections.prowlarr_indexer_ids.text,
-                    &self.connections.prowlarr_redirect_hosts.text,
-                    self.connections.prowlarr_key_action,
-                    pk,
-                    self.connections.tmdb_action,
-                    tk,
-                )
+                let c = &self.connections;
+                match scope {
+                    ConnectionsScope::ReleaseSource => {
+                        Ok(serde_json::json!({ "releaseProvider": c.release_provider }))
+                    }
+                    ConnectionsScope::Prowlarr => api::build_prowlarr_payload(
+                        &env_controlled,
+                        &c.prowlarr_url.text,
+                        &c.prowlarr_indexer_ids.text,
+                        &c.prowlarr_redirect_hosts.text,
+                        c.prowlarr_key_action,
+                        pk,
+                    ),
+                    ConnectionsScope::Tmdb => {
+                        Ok(api::build_tmdb_payload(&env_controlled, c.tmdb_action, tk))
+                    }
+                }
             })
         });
 
@@ -888,15 +961,24 @@ impl AppState {
 
         let Some(handle) = self.app_handle.clone() else {
             // Headless demo mode without a live server.
-            self.connections.prowlarr_key_action = SecretAction::Keep;
-            self.connections.prowlarr_key_secret.clear_and_hide();
-            self.connections.tmdb_action = SecretAction::Keep;
-            self.connections.tmdb_secret.clear_and_hide();
-            self.connections.message = match test_provider {
-                Some("prowlarr") => "Prowlarr connection succeeded.".to_string(),
-                Some("tmdb") => "TMDB connection succeeded.".to_string(),
-                _ => "Connection settings saved.".to_string(),
-            };
+            let mut saved = self.connections.snapshot.clone().unwrap_or_default();
+            match scope {
+                ConnectionsScope::ReleaseSource => {
+                    saved.release_provider = self.connections.release_provider.clone();
+                }
+                ConnectionsScope::Prowlarr => {
+                    saved.prowlarr_url = self.connections.prowlarr_url.text.clone();
+                }
+                ConnectionsScope::Tmdb => {}
+            }
+            self.connections.apply_saved(saved, scope);
+            self.connections.message = match (scope, test) {
+                (ConnectionsScope::ReleaseSource, _) => "Release source saved.",
+                (ConnectionsScope::Prowlarr, true) => "Prowlarr connection succeeded.",
+                (ConnectionsScope::Tmdb, true) => "TMDB connection succeeded.",
+                _ => "Connection settings saved.",
+            }
+            .to_string();
             return;
         };
 
@@ -906,22 +988,27 @@ impl AppState {
 
         let _ = rune::task::spawn("save connections", move || {
             let saved = api::save_integrations(&origin, &code, &payload);
-            let test_res = match (&saved, test_provider) {
-                (Ok(_), Some(provider)) => {
-                    Some((provider, api::test_integration(&origin, &code, provider)))
-                }
-                _ => None,
+            let provider = match scope {
+                ConnectionsScope::Tmdb => "tmdb",
+                _ => "prowlarr",
             };
+            let test_res = (test && saved.is_ok())
+                .then(|| (provider, api::test_integration(&origin, &code, provider)));
             handle.update(move |s, _| {
                 s.connections.busy = false;
                 match saved {
                     Ok(snapshot) => {
-                        s.connections.apply_snapshot(snapshot);
+                        s.connections.apply_saved(snapshot, scope);
                         match test_res {
                             None => {
-                                s.connections.message = "Connection settings saved.".to_string();
+                                s.connections.message = match scope {
+                                    ConnectionsScope::ReleaseSource => "Release source saved.",
+                                    _ => "Connection settings saved.",
+                                }
+                                .to_string();
                             }
                             Some(("prowlarr", Ok(res))) => {
+                                s.connections.prowlarr_advanced_open |= !res.indexers.is_empty();
                                 s.connections.indexers = res.indexers;
                                 let ver = res
                                     .version
@@ -946,6 +1033,7 @@ impl AppState {
                         }
                     }
                     Err(err) => {
+                        s.connections.reset_release_provider();
                         s.connections.error = err;
                     }
                 }
@@ -953,7 +1041,7 @@ impl AppState {
         });
     }
 
-    pub fn save_options(&mut self) {
+    pub fn save_options(&mut self, scope: OptionsScope) {
         if self.options.locked() || !self.ready || self.shutting_down {
             return;
         }
@@ -961,34 +1049,46 @@ impl AppState {
         self.options.error.clear();
         self.options.message.clear();
 
-        let validated = api::validate_options_form(
-            &self.options.download_folder.text,
-            &self.options.movies_folder.text,
-            &self.options.tv_folder.text,
-            &self.options.download_limit.text,
-            &self.options.upload_limit.text,
-            &self.options.max_downloads.text,
-            &self.options.seeding_mode,
-            &self.options.seed_ratio.text,
-        );
-
-        let payload = match validated {
+        let o = &self.options;
+        let built = match scope {
+            OptionsScope::Folders => api::build_folders_payload(
+                &o.download_folder.text,
+                &o.movies_folder.text,
+                &o.tv_folder.text,
+            ),
+            OptionsScope::Limits => api::build_limits_payload(
+                &o.download_limit.text,
+                &o.upload_limit.text,
+                &o.max_downloads.text,
+                &o.seeding_mode,
+                &o.seed_ratio.text,
+            ),
+        };
+        let payload = match built {
             Ok(p) => p,
-            Err((tab, msg)) => {
-                self.settings_tab = match tab {
-                    OptionsErrorTab::Folders => SettingsTab::Folders,
-                    OptionsErrorTab::Downloads => SettingsTab::Downloads,
-                };
+            Err(msg) => {
                 self.options.error = msg;
                 return;
             }
         };
+        let message = match scope {
+            OptionsScope::Folders => "Folder locations saved on your computer.",
+            OptionsScope::Limits => {
+                "Settings saved on your computer. Available to every paired device."
+            }
+        };
 
         let Some(handle) = self.app_handle.clone() else {
-            self.saved_options = Some(payload.clone());
-            self.options.apply_options(payload);
-            self.options.message =
-                "Settings saved on your computer. Available to every paired device.".to_string();
+            // Headless demo mode: merge the partial payload the way the server does.
+            let mut merged = serde_json::json!(self.saved_options.clone().unwrap_or_default());
+            if let (Some(all), Some(changed)) = (merged.as_object_mut(), payload.as_object()) {
+                all.extend(changed.clone());
+            }
+            if let Ok(data) = serde_json::from_value::<OptionsData>(merged) {
+                self.options.apply_saved(&data, scope);
+                self.saved_options = Some(data);
+                self.options.message = message.to_string();
+            }
             return;
         };
 
@@ -1001,11 +1101,9 @@ impl AppState {
                 s.options.saving = false;
                 match result {
                     Ok(data) => {
-                        s.saved_options = Some(data.clone());
-                        s.options.apply_options(data);
-                        s.options.message =
-                            "Settings saved on your computer. Available to every paired device."
-                                .to_string();
+                        s.options.apply_saved(&data, scope);
+                        s.saved_options = Some(data);
+                        s.options.message = message.to_string();
                     }
                     Err(err) => s.options.error = err,
                 }

@@ -107,12 +107,12 @@
 }
 
 .settings-overview.is-recessed .settings-tile {
-  opacity: .56;
+  opacity: .75;
 }
 
 .settings-overview.is-recessed .settings-tile:hover,
 .settings-overview.is-recessed .settings-tile:focus-visible {
-  opacity: .92;
+  opacity: 1;
   background: var(--surface);
 }
 
@@ -137,9 +137,7 @@
   font-size: 13.5px;
   font-weight: 650;
   color: var(--green);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .settings-tile-sub {
@@ -147,9 +145,7 @@
   font-size: 11px;
   color: var(--muted-soft);
   margin-top: 2px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 /* Grouped Inset Lists */
@@ -482,7 +478,8 @@ button.settings-row:focus-visible {
   gap: 6px;
 }
 
-.settings-field label {
+.settings-field label,
+.settings-field-label {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -622,6 +619,14 @@ button.settings-row:focus-visible {
 
 .settings-advanced summary::-webkit-details-marker {
   display: none;
+}
+
+.settings-advanced-mark {
+  transition: transform .15s;
+}
+
+.settings-advanced[open] .settings-advanced-mark {
+  transform: rotate(90deg);
 }
 
 .settings-advanced summary:hover {
@@ -816,6 +821,15 @@ button.settings-row:focus-visible {
 
   .settings-secret-edit input {
     flex-basis: 100%;
+  }
+}
+
+/* Safari zooms the page when a focused control is smaller than 16px. */
+@media (max-width: 700px), (hover: none) and (pointer: coarse) {
+  .settings-field input,
+  .settings-field select,
+  .settings-inline-select {
+    font-size: 16px;
   }
 }
 

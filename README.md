@@ -123,8 +123,8 @@ the session. On a private phone or computer, select **Remember this device** in
 device token in local storage and discards the code. The server stores token
 hashes, names and pairing and activity times in `devices.sqlite3` in the data directory.
 
-On the server PC, open **Settings → Connections → Paired devices** to revoke
-access. On a phone, choose **Forget this device** in Connections or the
+On the server PC, open **Settings → Paired devices & guest links** to revoke
+access. On a phone, choose **Forget this device** there or in the
 connection dialog to sign out and revoke that browser. Restarting with a
 different pairing code (for example, using `--pairing-code`) invalidates all
 remembered devices. HTTP on the home network is unencrypted. Do not forward port 8765 publicly.
@@ -142,19 +142,20 @@ Prowlarr supplies releases from your configured torrent indexers. Couch Cue's
 embedded `librqbit` engine performs downloads; no external download client or
 Prowlarr download-client configuration is required.
 
-Install and configure Prowlarr separately, then open **Settings → Connections**
+Install and configure Prowlarr separately, then open **Settings**
 on the server PC, either in the desktop window or at `http://127.0.0.1:8765`:
 
-1. Enter its URL (usually `http://localhost:9696`) and select **Replace** to enter
-   the API key from Prowlarr's Settings → General.
-2. Enter a TMDB **API Key (v3 auth)** or **API Read Access Token**, available in
-   your TMDB account's API settings, using **Replace**. Choose **Save connections**
-   or **Test TMDB** to store it. TMDB provides movie metadata, not releases.
-3. Choose **Test Prowlarr** and **Test TMDB**. Testing saves connection settings
-   first. Indexer IDs are optional; blank searches all enabled torrent indexers.
+1. Open **Prowlarr**. Enter its URL (usually `http://localhost:9696`) and the API
+   key from Prowlarr's Settings → General, then choose **Test Prowlarr**. Indexer
+   IDs are optional; blank searches all enabled torrent indexers.
+2. Open **TMDB catalog**. Enter a TMDB **API Key (v3 auth)** or **API Read Access
+   Token**, available in your TMDB account's API settings, then choose **Test
+   TMDB**. TMDB provides movie metadata, not releases.
 
-Credentials are never prefilled or returned to paired browsers. **Keep current**
-preserves a stored credential, and **Clear** removes it. Phones see connection
+Testing saves that screen's settings first. Each save button applies only to its
+own screen. Credentials are never prefilled or returned to paired browsers. A
+saved credential stays masked until you **Replace** it, and **Clear** removes it
+when you save. Phones see connection
 readiness; changing connections requires the server PC. Redirects to private
 network tracker hosts require an explicit host in the advanced allowlist.
 
@@ -239,7 +240,7 @@ See [third-party notices](THIRD-PARTY-NOTICES.md).
 
 Local Jellyfin/Plex libraries can supply your destination folders: in desktop
 Settings or browser Settings on the server PC, choose **Find Jellyfin / Plex
-folders**, pick a TV/movie destination, then **Save settings**. Detection reads
+folders**, pick a TV/movie destination, then **Save folders**. Detection reads
 Jellyfin library options and Plex's database in read-only mode; neither server
 needs to be running or signed in.
 

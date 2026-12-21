@@ -92,7 +92,7 @@ test('reconnecting preserves unsaved settings without reloading or saving them',
     if (url.pathname === '/api/options') { if (request.method() === 'POST') saves++; else reads++; }
   });
   await page.getByRole('navigation').getByRole('button', { name: 'Settings', exact: true }).click();
-  await page.getByRole('tab', { name: 'Downloads', exact: true }).click();
+  await page.getByRole('button', { name: /Transfer limits & sharing/ }).click();
   const limit = page.getByLabel('Simultaneous downloads', { exact: true });
   await expect(limit).toHaveValue('3');
   await limit.fill('7');
@@ -240,7 +240,7 @@ test('remote devices cannot open folder moves', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Move download', exact: true })).toHaveCount(0);
   await expect(page.getByRole('dialog', { name: 'Move torrent download' })).toHaveCount(0);
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
-  await page.getByRole('tab', { name: 'Folders', exact: true }).click();
+  await page.getByRole('button', { name: /Folder locations/ }).click();
   await expect(page.getByText('Folder locations are read-only here.', { exact: false })).toBeVisible();
   expect(moves).toBe(0);
 });
@@ -389,10 +389,10 @@ test('download cards hide raw release names until detailed torrent info is enabl
 
   const nav = page.getByRole('navigation', { name: 'Main navigation' });
   await nav.getByRole('button', { name: 'Settings', exact: true }).click();
-  await page.getByRole('tab', { name: 'Downloads', exact: true }).click();
-  const toggle = page.getByLabel('Show detailed torrent info', { exact: true });
+  const toggle = page.getByRole('switch', { name: 'Show detailed torrent info', exact: true });
   await expect(toggle).not.toBeChecked();
-  await toggle.check();
+  await toggle.click();
+  await expect(toggle).toBeChecked();
   await nav.getByRole('button', { name: 'Downloads', exact: true }).click();
   await expect(toggle).toHaveCount(0);
   await expect(page.getByText('Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.H.265', { exact: true })).toBeVisible();
@@ -480,18 +480,17 @@ test('download options save numeric limits and all seeding modes', async ({ page
     if (url.pathname === '/api/options' && request.method() === 'POST') { saved.push(request.postDataJSON()); return reply(request.postDataJSON()); }
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
-  await page.getByRole('tab', { name: 'Downloads', exact: true }).click();
-  await expect(page.getByLabel('Download folder', { exact: true })).not.toHaveValue('');
+  await page.getByRole('button', { name: /Transfer limits & sharing/ }).click();
   await page.getByLabel('Download speed limit (KiB/s)', { exact: true }).fill('512');
   await page.getByLabel('Upload speed limit (KiB/s)', { exact: true }).fill('0');
   await page.getByLabel('Simultaneous downloads', { exact: true }).fill('4');
   await page.getByLabel('Target share ratio', { exact: true }).fill('1.5');
-  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await page.getByRole('button', { name: 'Save limits', exact: true }).click();
   await expect(page.getByText('Settings saved on your computer.', { exact: false })).toBeVisible();
   expect(saved[0]).toMatchObject({ downloadLimitKiB: 512, uploadLimitKiB: 0, maxDownloads: 4, seedingMode: 'ratio', seedRatio: 1.5 });
   for (const mode of ['unlimited', 'stop']) {
     await page.getByLabel('After downloading', { exact: true }).selectOption(mode);
-    await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+    await page.getByRole('button', { name: 'Save limits', exact: true }).click();
     await expect(page.getByText('Settings saved on your computer.', { exact: false })).toBeVisible();
     expect(saved.at(-1).seedingMode).toBe(mode);
   }
@@ -552,14 +551,14 @@ test('invalid limits and ratios cannot be saved', async ({ page }) => {
     if (url.pathname === '/api/options' && request.method() === 'POST') { saves += 1; return reply(request.postDataJSON()); }
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
-  await page.getByRole('tab', { name: 'Downloads', exact: true }).click();
+  await page.getByRole('button', { name: /Transfer limits & sharing/ }).click();
   const limit = page.getByLabel('Simultaneous downloads', { exact: true });
   await limit.fill('101');
-  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await page.getByRole('button', { name: 'Save limits', exact: true }).click();
   expect(await limit.evaluate(el => el.validity.rangeOverflow)).toBe(true);
   await limit.fill('3');
   await page.getByLabel('Target share ratio', { exact: true }).fill('0');
-  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await page.getByRole('button', { name: 'Save limits', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('The share ratio must be greater than zero');
   expect(saves).toBe(0);
 });
@@ -576,14 +575,16 @@ test('phone settings show read-only folders and save only download preferences',
     if (url.pathname === '/api/downloads') return reply({ total: 1, items: [{ torrent_id: 'ab'.repeat(20), name: 'Test download', state: 'Paused' }] });
   });
   await page.locator('.mobile-nav').getByRole('button', { name: 'Settings', exact: true }).click();
-  await page.getByRole('tab', { name: 'Folders', exact: true }).click();
+  await page.getByRole('button', { name: /Folder locations/ }).click();
   for (const label of ['TV Show folder', 'Movies folder', 'Download folder']) {
     await expect(page.getByLabel(label, { exact: true })).toHaveAttribute('readonly', '');
   }
   await expect(page.getByRole('button', { name: 'Browse PC' })).toHaveCount(0);
-  await page.getByRole('tab', { name: 'Downloads', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Save folders' })).toHaveCount(0);
+  await page.getByRole('button', { name: '← All settings' }).click();
+  await page.getByRole('button', { name: /Transfer limits & sharing/ }).click();
   await page.getByLabel('Simultaneous downloads', { exact: true }).fill('7');
-  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  await page.getByRole('button', { name: 'Save limits', exact: true }).click();
   await expect(page.getByText('Settings saved on your computer.', { exact: false })).toBeVisible();
   expect(saved.maxDownloads).toBe(7);
   for (const key of ['tvFolder', 'moviesFolder', 'downloadFolder']) expect(saved).not.toHaveProperty(key);
@@ -603,15 +604,15 @@ test('local library choices fill destinations and save only when requested', asy
     if (url.pathname === '/api/options' && request.method() === 'POST') { saves++; return reply(request.postDataJSON()); }
   });
   await page.getByRole('navigation').getByRole('button', { name: 'Settings', exact: true }).click();
-  await page.getByRole('tab', { name: 'Folders', exact: true }).click();
+  await page.getByRole('button', { name: /Folder locations/ }).click();
   await page.getByRole('button', { name: 'Find Jellyfin / Plex folders' }).click();
   await page.getByRole('button', { name: 'Use for TV', exact: true }).click();
   await page.getByRole('button', { name: 'Use for Movies', exact: true }).click();
   await expect(page.getByLabel('TV Show folder', { exact: true })).toHaveValue('D:\\Shows');
   await expect(page.getByLabel('Movies folder', { exact: true })).toHaveValue('D:\\Movies');
   expect(saves).toBe(0);
-  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
-  await expect(page.getByText('Settings saved on your computer. Available to every paired device.', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Save folders', exact: true }).click();
+  await expect(page.getByText('Folder locations saved on your computer.', { exact: true })).toBeVisible();
   expect(saves).toBe(1);
 });
 test('remove torrent and data requires confirmation and sends explicit deletion flag', async ({ page }) => {
@@ -739,6 +740,6 @@ test('compact download actions fit long releases without folder browsing', async
   await expect(page.getByRole('button', { name: 'Open download folder' })).toHaveCount(0);
   await expect(card.getByRole('button', { name: 'Open', exact: true })).toHaveCount(0);
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
-  await page.getByRole('tab', { name: 'Folders', exact: true }).click();
+  await page.getByRole('button', { name: /Folder locations/ }).click();
   await expect(page.getByRole('button', { name: 'Browse PC' })).toHaveCount(0);
 });

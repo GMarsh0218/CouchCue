@@ -20,13 +20,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::{
-    App, AppHandle, AppSpec, ColorScheme, Key, KeyEvent, QuitCleanup, Titlebar, Tray, TrayEvent,
-    TrayItem, TraySpec, Tx, WindowBackdrop, WindowHandle, WindowOptions,
+    App, AppHandle, AppSpec, Key, KeyEvent, QuitCleanup, Titlebar, Tray, TrayEvent, TrayItem,
+    TraySpec, Tx, WindowBackdrop, WindowHandle, WindowOptions,
 };
 
-use backend::{resolve_app_root, BackendProcess};
+use backend::{BackendProcess, resolve_app_root};
 use qr::{install_app_icon, load_tray_icon};
-use state::{AppState, FrameMetricsSlot, SettingsTab, TraySlot, ViewTab};
+use state::{AppState, FrameMetricsSlot, SettingsTab, ThemePreference, TraySlot, ViewTab};
 
 const APP_ID: &str = "com.couchcue.desktop";
 const WINDOW_SIZE: (f32, f32) = (440.0, 540.0);
@@ -100,7 +100,7 @@ fn main() {
     let mut app = App::new(spec)
         .window_options(window_options)
         .titlebar(Titlebar::new(view::TITLEBAR_HEIGHT))
-        .color_scheme(ColorScheme::System)
+        .color_scheme(ThemePreference::load().color_scheme())
         .window_backdrop(WindowBackdrop::Mica)
         .keep_running()
         .release_gpu_when_closed()

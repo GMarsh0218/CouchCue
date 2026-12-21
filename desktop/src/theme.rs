@@ -3,7 +3,7 @@
 
 use std::sync::LazyLock;
 
-use rune::{hex, Color, Family, TextStyle};
+use rune::{Color, Family, TextStyle, hex};
 
 pub struct Colors {
     pub bg: Color,
@@ -133,11 +133,7 @@ static DARK: LazyLock<Colors> = LazyLock::new(|| Colors {
 });
 
 pub fn palette(dark: bool) -> &'static Colors {
-    if dark {
-        &DARK
-    } else {
-        &LIGHT
-    }
+    if dark { &DARK } else { &LIGHT }
 }
 
 pub const SANS: Family = Family::Named("Segoe UI");

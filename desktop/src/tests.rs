@@ -10,10 +10,10 @@ use rune::{Env, Runtime};
 use crate::api::{self, SecretAction, ServerStatusData, TorrentItem};
 use crate::backend::BackendProcess;
 use crate::state::{
-    validate_open_directory, AppState, ConfirmDownloadAction, DropdownId, SettingsTab,
-    ThemePreference, ViewTab,
+    AppState, ConfirmDownloadAction, ConnectionsScope, DropdownId, OptionsScope, SettingsTab,
+    ThemePreference, ViewTab, validate_open_directory,
 };
-use crate::view::{view, TITLEBAR_HEIGHT, TITLEBAR_HEIGHT_COMPACT};
+use crate::view::{TITLEBAR_HEIGHT, TITLEBAR_HEIGHT_COMPACT, view};
 
 fn tap(rt: &mut Runtime<AppState>, key: &str, t: f64) {
     let (x, y) = rt
@@ -136,7 +136,7 @@ fn connect_and_settings_navigation_and_dropdowns_work_headlessly() {
     // Saving clears the secret input and resets action to Keep.
     rt.update(|s, _| {
         s.connections.prowlarr_key_secret.replace_str("fixture-key");
-        s.save_or_test_connections(Some("prowlarr"));
+        s.save_connections(ConnectionsScope::Prowlarr, true);
     });
     rt.frame(0.7);
     assert_eq!(rt.state.connections.prowlarr_key_action, SecretAction::Keep);
@@ -408,11 +408,13 @@ fn stale_poll_does_not_overwrite_mutation_and_queues_fresh_fetch() {
     // Stale data must be discarded and a fresh fetch requested.
     assert!(needs_refetch);
     assert_eq!(state.downloads.items.len(), 2);
-    assert!(!state
-        .downloads
-        .items
-        .iter()
-        .any(|t| t.torrent_id == removed_id));
+    assert!(
+        !state
+            .downloads
+            .items
+            .iter()
+            .any(|t| t.torrent_id == removed_id)
+    );
 
     // A fresh poll at the current generation applies cleanly and does not loop.
     let current_gen = state.downloads.data_gen;
@@ -650,9 +652,11 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
         assert_eq!(page, index);
     }
 
-    assert!(api::fetch_devices(&state.desktop_origin, &state.code)
-        .unwrap()
-        .is_empty());
+    assert!(
+        api::fetch_devices(&state.desktop_origin, &state.code)
+            .unwrap()
+            .is_empty()
+    );
 
     ureq::post(format!("{}/api/devices/pair", state.desktop_origin))
         .header("X-Pairing-Code", state.code.as_str())
@@ -662,35 +666,65 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].label, "Test phone");
     api::revoke_device(&state.desktop_origin, &state.code, &devices[0].device_id).unwrap();
-    assert!(api::fetch_devices(&state.desktop_origin, &state.code)
-        .unwrap()
-        .is_empty());
+    assert!(
+        api::fetch_devices(&state.desktop_origin, &state.code)
+            .unwrap()
+            .is_empty()
+    );
 
     // Fetch & save integrations through the real loopback Axum API.
     let loaded = api::fetch_integrations(&state.desktop_origin, &state.code).unwrap();
-    let payload = api::build_integrations_payload(
+    let payload = api::build_prowlarr_payload(
         &loaded.environment_controlled,
-        "yts",
         "http://localhost:9696",
         "4",
         "",
         SecretAction::Replace,
         "fixture-key",
-        SecretAction::Keep,
-        "",
     )
     .unwrap();
     let saved = api::save_integrations(&state.desktop_origin, &state.code, &payload).unwrap();
+    assert!(saved.prowlarr_api_key_set);
+    // Changing only the release source keeps the saved Prowlarr settings.
+    let saved = api::save_integrations(
+        &state.desktop_origin,
+        &state.code,
+        &serde_json::json!({ "releaseProvider": "yts" }),
+    )
+    .unwrap();
     assert_eq!(saved.release_provider, "yts");
     assert!(saved.prowlarr_api_key_set);
+    assert_eq!(saved.prowlarr_indexer_ids, vec![4]);
 
     // Save options (real folder + simultaneous downloads = 7) and verify persistence.
     let chosen_str = chosen_dir.to_string_lossy().into_owned();
-    let form_opts =
-        api::validate_options_form(&chosen_str, "", "", "0", "0", "7", "ratio", "1.5").unwrap();
-    let saved_opts = api::save_options(&state.desktop_origin, &state.code, &form_opts).unwrap();
+    let folders = api::build_folders_payload(&chosen_str, "", "").unwrap();
+    api::save_options(&state.desktop_origin, &state.code, &folders).unwrap();
+    let limits = api::build_limits_payload("0", "0", "7", "ratio", "1.5").unwrap();
+    let saved_opts = api::save_options(&state.desktop_origin, &state.code, &limits).unwrap();
     assert_eq!(saved_opts.max_downloads, 7);
     assert!((saved_opts.seed_ratio - 1.5).abs() < 1e-6);
+    assert!(saved_opts.download_folder.contains("chosen-downloads"));
+
+    // Suggestion links are listed and revoked through the allowlisted desktop API.
+    assert!(
+        api::fetch_invites(&state.desktop_origin, &state.code)
+            .unwrap()
+            .is_empty()
+    );
+    ureq::post(format!("{}/api/invites", state.desktop_origin))
+        .header("X-Pairing-Code", state.code.as_str())
+        .send(r#"{"label":"Movie night"}"#)
+        .unwrap();
+    let invites = api::fetch_invites(&state.desktop_origin, &state.code).unwrap();
+    assert_eq!(invites.len(), 1);
+    assert_eq!(invites[0].label, "Movie night");
+    api::revoke_invite(&state.desktop_origin, &state.code, &invites[0].invite_id).unwrap();
+    assert!(
+        api::fetch_invites(&state.desktop_origin, &state.code)
+            .unwrap()
+            .is_empty()
+    );
 
     // Media libraries endpoint returns cleanly.
     let _libs = api::fetch_media_libraries(&state.desktop_origin, &state.code).unwrap();
@@ -761,15 +795,17 @@ fn download_posters_allowlist_decode_and_render_without_strips_headlessly() {
 
         // Loaded and fallback posters both omit the old strip.
         assert!(rt.find(&format!("torrent-poster-{id_a}")).is_some());
-        assert!(rt
-            .find(&format!("torrent-poster-fallback-{id_a}"))
-            .is_none());
+        assert!(
+            rt.find(&format!("torrent-poster-fallback-{id_a}"))
+                .is_none()
+        );
         assert!(rt.find(&format!("torrent-strip-{id_a}")).is_none());
 
         assert!(rt.find(&format!("torrent-poster-{id_b}")).is_none());
-        assert!(rt
-            .find(&format!("torrent-poster-fallback-{id_b}"))
-            .is_some());
+        assert!(
+            rt.find(&format!("torrent-poster-fallback-{id_b}"))
+                .is_some()
+        );
         assert!(rt.find(&format!("torrent-strip-{id_b}")).is_none());
     }
 }
@@ -778,8 +814,75 @@ fn download_posters_allowlist_decode_and_render_without_strips_headlessly() {
 fn device_requests_are_limited_to_listing_and_revocation() {
     assert!(api::is_allowed_request("GET", "/devices"));
     assert!(api::is_allowed_request("POST", "/devices/revoke"));
-    for path in ["/devices", "/devices/pair", "/devices/forget"] {
+    assert!(api::is_allowed_request("GET", "/invites"));
+    assert!(api::is_allowed_request("POST", "/invites/revoke"));
+    for path in ["/devices", "/devices/pair", "/devices/forget", "/invites"] {
         assert!(!api::is_allowed_request("POST", path));
     }
     assert!(!api::is_allowed_request("GET", "/devices/revoke"));
+}
+
+#[test]
+fn settings_saves_are_scoped_and_keep_other_drafts() {
+    let mut state = AppState::default_scene();
+    state.scene_settings(SettingsTab::Root);
+    let saved = state.saved_options.clone().unwrap();
+
+    // Changing the release source must not commit an abandoned credential change.
+    state.connections.tmdb_action = SecretAction::Clear;
+    state.connections.prowlarr_url = rune::TextEdit::new("http://draft:9696");
+    state.connections.release_provider = "yts".to_string();
+    state.save_connections(ConnectionsScope::ReleaseSource, false);
+    let snapshot = state.connections.snapshot.as_ref().unwrap();
+    assert_eq!(snapshot.release_provider, "yts");
+    assert_eq!(snapshot.prowlarr_url, "http://localhost:9696");
+    assert_eq!(state.connections.tmdb_action, SecretAction::Clear);
+    assert_eq!(state.connections.prowlarr_url.text, "http://draft:9696");
+
+    // Saving limits must not commit a folder draft, and an invalid limit must not block folders.
+    state.options.movies_folder = rune::TextEdit::new(r"Z:\Draft");
+    state.options.max_downloads = rune::TextEdit::new("7");
+    state.save_options(OptionsScope::Limits);
+    let after = state.saved_options.clone().unwrap();
+    assert_eq!(after.max_downloads, 7);
+    assert_eq!(after.movies_folder, saved.movies_folder);
+    assert_eq!(state.options.movies_folder.text, r"Z:\Draft");
+    state.options.max_downloads = rune::TextEdit::new("0");
+    state.save_options(OptionsScope::Folders);
+    assert!(state.options.error.is_empty());
+    assert_eq!(state.saved_options.unwrap().movies_folder, r"Z:\Draft");
+}
+
+#[test]
+fn settings_load_failures_stay_visible_with_retry_on_every_screen() {
+    let mut state = AppState::default_scene();
+    state.scene_settings(SettingsTab::Root);
+    state.connections.snapshot = None;
+    state.connections.error = "Could not reach Couch Cue.".to_string();
+    state.options.loaded = false;
+    state.saved_options = None;
+    state.options.error = "Could not reach Couch Cue.".to_string();
+    let mut rt = Runtime::new(state, view, (660.0, 1200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("connections-retry").is_some());
+    assert!(rt.find("options-reload").is_some());
+
+    tap(&mut rt, "overview-tile-prowlarr", 0.1);
+    assert!(rt.find("connections-retry").is_some());
+    tap(&mut rt, "overview-tile-folders", 0.2);
+    assert!(rt.find("options-reload").is_some());
+}
+
+#[test]
+fn prowlarr_advanced_options_collapse_even_with_saved_values() {
+    let mut state = AppState::default_scene();
+    state.scene_settings(SettingsTab::Prowlarr);
+    let mut snapshot = state.connections.snapshot.clone().unwrap();
+    snapshot.prowlarr_indexer_ids = vec![4];
+    state.connections.apply_snapshot(snapshot);
+    let mut rt = Runtime::new(state, view, (660.0, 1200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("integration-indexers").is_some());
+    tap(&mut rt, "prowlarr-advanced-toggle", 0.1);
+    assert!(rt.find("integration-indexers").is_none());
 }

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -282,6 +282,8 @@ pub fn is_allowed_request(method: &str, path: &str) -> bool {
             | ("GET", "/media-libraries")
             | ("GET", "/devices")
             | ("POST", "/devices/revoke")
+            | ("GET", "/invites")
+            | ("POST", "/invites/revoke")
             | ("GET" | "POST", "/integrations")
             | ("POST", "/integrations/test")
     )
@@ -405,11 +407,7 @@ pub fn fetch_options(origin: &str, code: &str) -> Result<OptionsData, String> {
     serde_json::from_value(val).map_err(|e| format!("Invalid options payload: {e}"))
 }
 
-pub fn save_options(
-    origin: &str,
-    code: &str,
-    payload: &OptionsData,
-) -> Result<OptionsData, String> {
+pub fn save_options(origin: &str, code: &str, payload: &Value) -> Result<OptionsData, String> {
     let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
     let val = request_json(origin, code, "POST", "/options", Some(&body))?;
     serde_json::from_value(val).map_err(|e| format!("Invalid options payload: {e}"))
@@ -665,17 +663,29 @@ pub fn format_pause_reason(reason: &str) -> Option<String> {
     }
 }
 
-/// Validates and constructs the `/api/integrations` POST payload matching `IntegrationSettings.jsx`.
-pub fn build_integrations_payload(
+fn secret_payload(action: SecretAction, value: &str) -> Value {
+    match action {
+        SecretAction::Replace => json!({ "action": "replace", "value": value }),
+        other => json!({ "action": other.as_str() }),
+    }
+}
+
+/// Builds the TMDB-only `/api/integrations` payload, leaving Prowlarr settings untouched.
+pub fn build_tmdb_payload(env_controlled: &[String], action: SecretAction, value: &str) -> Value {
+    if env_controlled.iter().any(|f| f == "tmdbReadAccessToken") {
+        return json!({});
+    }
+    json!({ "tmdbReadAccessToken": secret_payload(action, value) })
+}
+
+/// Validates and builds the Prowlarr-only `/api/integrations` payload matching `FolderOptions.jsx`.
+pub fn build_prowlarr_payload(
     env_controlled: &[String],
-    release_provider: &str,
     prowlarr_url: &str,
     indexer_ids_raw: &str,
     redirect_hosts_raw: &str,
     prowlarr_key_action: SecretAction,
     prowlarr_key_value: &str,
-    tmdb_action: SecretAction,
-    tmdb_value: &str,
 ) -> Result<Value, String> {
     let mut indexer_ids: Vec<i64> = Vec::new();
     let trimmed_ids = indexer_ids_raw.trim();
@@ -713,93 +723,68 @@ pub fn build_integrations_payload(
     let mut obj = Map::new();
     obj.insert("prowlarrIndexerIds".to_string(), json!(indexer_ids));
     obj.insert("prowlarrRedirectHosts".to_string(), json!(redirect_hosts));
-    obj.insert("releaseProvider".to_string(), json!(release_provider));
     if !controlled("prowlarrUrl") {
         obj.insert("prowlarrUrl".to_string(), json!(prowlarr_url.trim()));
     }
     if !controlled("prowlarrApiKey") {
-        let secret = match prowlarr_key_action {
-            SecretAction::Replace => {
-                json!({ "action": "replace", "value": prowlarr_key_value })
-            }
-            other => json!({ "action": other.as_str() }),
-        };
-        obj.insert("prowlarrApiKey".to_string(), secret);
-    }
-    if !controlled("tmdbReadAccessToken") {
-        let secret = match tmdb_action {
-            SecretAction::Replace => {
-                json!({ "action": "replace", "value": tmdb_value })
-            }
-            other => json!({ "action": other.as_str() }),
-        };
-        obj.insert("tmdbReadAccessToken".to_string(), secret);
+        obj.insert(
+            "prowlarrApiKey".to_string(),
+            secret_payload(prowlarr_key_action, prowlarr_key_value),
+        );
     }
 
     Ok(Value::Object(obj))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OptionsErrorTab {
-    Folders,
-    Downloads,
-}
-
-/// Validates Folder & Download fields matching `FolderOptions.jsx`.
-pub fn validate_options_form(
+/// Builds the folder-only `/api/options` payload, leaving transfer settings untouched.
+pub fn build_folders_payload(
     download_folder: &str,
     movies_folder: &str,
     tv_folder: &str,
+) -> Result<Value, String> {
+    if download_folder.trim().is_empty() {
+        return Err("Choose a download folder.".to_string());
+    }
+    Ok(json!({
+        "downloadFolder": download_folder,
+        "moviesFolder": movies_folder,
+        "tvFolder": tv_folder,
+    }))
+}
+
+/// Validates the transfer fields and builds a payload that leaves folder locations untouched.
+pub fn build_limits_payload(
     download_limit_raw: &str,
     upload_limit_raw: &str,
     max_downloads_raw: &str,
     seeding_mode: &str,
     seed_ratio_raw: &str,
-) -> Result<OptionsData, (OptionsErrorTab, String)> {
-    let parse_int = |raw: &str, min: i64, max: i64| -> Result<i64, (OptionsErrorTab, String)> {
-        let t = raw.trim();
-        let val = t.parse::<i64>().ok().filter(|&v| v >= min && v <= max);
-        val.ok_or_else(|| {
-            (
-                OptionsErrorTab::Downloads,
-                "Enter whole numbers: speed limits must be between 0 and 2,097,151 KiB/s, and simultaneous downloads between 1 and 100.".to_string(),
-            )
-        })
+) -> Result<Value, String> {
+    let parse_int = |raw: &str, min: i64, max: i64| -> Result<i64, String> {
+        raw.trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|v| (min..=max).contains(v))
+            .ok_or_else(|| "Enter whole numbers: speed limits must be between 0 and 2,097,151 KiB/s, and simultaneous downloads between 1 and 100.".to_string())
     };
-
-    let download_limit_ki_b = parse_int(download_limit_raw, 0, 2_097_151)?;
-    let upload_limit_ki_b = parse_int(upload_limit_raw, 0, 2_097_151)?;
+    let download_limit = parse_int(download_limit_raw, 0, 2_097_151)?;
+    let upload_limit = parse_int(upload_limit_raw, 0, 2_097_151)?;
     let max_downloads = parse_int(max_downloads_raw, 1, 100)?;
-
-    let seed_ratio: f64 = seed_ratio_raw
+    let seed_ratio = seed_ratio_raw
         .trim()
         .parse::<f64>()
         .ok()
         .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1000.0)
         .ok_or_else(|| {
-            (
-                OptionsErrorTab::Downloads,
-                "The share ratio must be greater than zero and no more than 1,000.".to_string(),
-            )
+            "The share ratio must be greater than zero and no more than 1,000.".to_string()
         })?;
-
-    if download_folder.trim().is_empty() {
-        return Err((
-            OptionsErrorTab::Folders,
-            "Choose a download folder.".to_string(),
-        ));
-    }
-
-    Ok(OptionsData {
-        tv_folder: tv_folder.to_string(),
-        movies_folder: movies_folder.to_string(),
-        download_folder: download_folder.to_string(),
-        download_limit_ki_b,
-        upload_limit_ki_b,
-        max_downloads,
-        seeding_mode: seeding_mode.to_string(),
-        seed_ratio,
-    })
+    Ok(json!({
+        "downloadLimitKiB": download_limit,
+        "uploadLimitKiB": upload_limit,
+        "maxDownloads": max_downloads,
+        "seedingMode": seeding_mode,
+        "seedRatio": seed_ratio,
+    }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1279,53 +1264,56 @@ mod tests {
     }
 
     #[test]
-    fn validates_integrations_payload_and_respects_env_controlled() {
-        let val = build_integrations_payload(
+    fn integration_payloads_are_scoped_and_respect_env_controlled() {
+        let val = build_prowlarr_payload(
             &["prowlarrUrl".to_string()],
-            "prowlarr",
             "http://localhost:9696",
             "4, 12",
             "",
             SecretAction::Replace,
             "fixture-key",
-            SecretAction::Keep,
-            "",
         )
         .expect("valid payload");
-        assert!(val.get("prowlarrUrl").is_none());
-        assert_eq!(val["releaseProvider"], "prowlarr");
-        assert_eq!(val["prowlarrIndexerIds"], json!([4, 12]));
         assert_eq!(
-            val["prowlarrApiKey"],
-            json!({ "action": "replace", "value": "fixture-key" })
+            val,
+            json!({
+                "prowlarrIndexerIds": [4, 12],
+                "prowlarrRedirectHosts": [],
+                "prowlarrApiKey": { "action": "replace", "value": "fixture-key" },
+            })
         );
-        assert_eq!(val["tmdbReadAccessToken"], json!({ "action": "keep" }));
+        assert!(build_prowlarr_payload(&[], "", "0, 5", "", SecretAction::Keep, "").is_err());
 
-        assert!(build_integrations_payload(
-            &[],
-            "auto",
-            "",
-            "0, 5",
-            "",
-            SecretAction::Keep,
-            "",
-            SecretAction::Keep,
-            "",
-        )
-        .is_err());
+        assert_eq!(
+            build_tmdb_payload(&[], SecretAction::Clear, ""),
+            json!({ "tmdbReadAccessToken": { "action": "clear" } })
+        );
+        assert_eq!(
+            build_tmdb_payload(&["tmdbReadAccessToken".to_string()], SecretAction::Keep, ""),
+            json!({})
+        );
     }
 
     #[test]
-    fn validates_options_form_ranges_and_required_folder() {
-        assert!(
-            validate_options_form("C:\\Downloads", "", "", "0", "0", "7", "ratio", "1.5",).is_ok()
+    fn options_payloads_are_scoped_and_validated() {
+        assert_eq!(
+            build_folders_payload("C:\\Downloads", "", "D:\\TV").unwrap(),
+            json!({ "downloadFolder": "C:\\Downloads", "moviesFolder": "", "tvFolder": "D:\\TV" })
         );
-        let (tab, _) = validate_options_form("", "", "", "0", "0", "3", "ratio", "1").unwrap_err();
-        assert_eq!(tab, OptionsErrorTab::Folders);
+        assert!(build_folders_payload(" ", "", "").is_err());
 
-        let (tab, _) = validate_options_form("C:\\Downloads", "", "", "0", "0", "0", "ratio", "1")
-            .unwrap_err();
-        assert_eq!(tab, OptionsErrorTab::Downloads);
+        assert_eq!(
+            build_limits_payload("0", "500", "7", "ratio", "1.5").unwrap(),
+            json!({
+                "downloadLimitKiB": 0,
+                "uploadLimitKiB": 500,
+                "maxDownloads": 7,
+                "seedingMode": "ratio",
+                "seedRatio": 1.5,
+            })
+        );
+        assert!(build_limits_payload("0", "0", "0", "ratio", "1").is_err());
+        assert!(build_limits_payload("0", "0", "3", "ratio", "0").is_err());
     }
 
     #[test]

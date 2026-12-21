@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { BrandIcon, ProwlarrSettingsPanel, TmdbSettingsPanel } from './IntegrationSettings';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { BrandIcon, StatusPill, ProwlarrSettingsPanel, TmdbSettingsPanel } from './IntegrationSettings';
 import GuestInvites from './GuestInvites';
 import { PairedDevices } from './PairedDevices';
 import './settings.css';
@@ -11,6 +11,10 @@ function TMDBLogo() {
 
 const emptySecret = () => ({ action: 'keep', value: '' });
 const defaults = { tvFolder: '', moviesFolder: '', downloadFolder: '', downloadLimitKiB: 0, uploadLimitKiB: 0, maxDownloads: 3, seedingMode: 'ratio', seedRatio: 1 };
+const optionFields = {
+  folders: ['tvFolder', 'moviesFolder', 'downloadFolder'],
+  limits: ['downloadLimitKiB', 'uploadLimitKiB', 'maxDownloads', 'seedingMode', 'seedRatio'],
+};
 
 function SvgIco({ d }) {
   return <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d}/></svg>;
@@ -21,9 +25,12 @@ export function OptionsPage({
   deviceStatus, computer, themeMode = 'system', onThemeModeChange, onForget, onDisconnect, onOpenInbox,
 }) {
   const [screen, setScreen] = useState(initialScreen);
+  const pageRef = useRef(null);
+  const previousScreen = useRef(initialScreen);
 
-  // Options state (/options)
+  // Options state (/options). `folders` holds the editable draft; the overview shows `savedOptions`.
   const [folders, setFolders] = useState(null);
+  const [savedOptions, setSavedOptions] = useState(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -52,21 +59,36 @@ export function OptionsPage({
 
   const showAccess = Boolean(deviceStatus?.devicePairingAvailable || deviceStatus?.guestInvitesAvailable === true);
 
-  const applyIntegration = useCallback(data => {
+  // Without a scope every field is refreshed. A scoped save leaves drafts on other screens alone.
+  const applyIntegration = useCallback((data, scope) => {
     setSnapshot(data);
     setProvider(data.releaseProvider || 'auto');
-    setUrl(data.prowlarrUrl || '');
-    setIds((data.prowlarrIndexerIds || []).join(', '));
-    setHosts((data.prowlarrRedirectHosts || []).join(', '));
-    setProwlarrKey(emptySecret());
-    setTmdbToken(emptySecret());
+    if (!scope || scope === 'prowlarr') {
+      setUrl(data.prowlarrUrl || '');
+      setIds((data.prowlarrIndexerIds || []).join(', '));
+      setHosts((data.prowlarrRedirectHosts || []).join(', '));
+      setProwlarrKey(emptySecret());
+    }
+    if (!scope || scope === 'tmdb') setTmdbToken(emptySecret());
   }, []);
+
+  // Rows and the back button unmount when the screen changes, so hand keyboard focus on.
+  useEffect(() => {
+    const previous = previousScreen.current;
+    previousScreen.current = screen;
+    if (previous === screen || (document.activeElement && document.activeElement !== document.body)) return;
+    pageRef.current?.querySelector(screen === 'root' ? `[data-screen="${previous}"]` : '.settings-back')?.focus();
+  }, [screen]);
 
   useEffect(() => {
     const controller = new AbortController();
     setError('');
     api('/options', { signal: controller.signal })
-      .then(data => { if (!controller.signal.aborted) setFolders({ ...defaults, ...data }); })
+      .then(data => {
+        if (controller.signal.aborted) return;
+        setFolders({ ...defaults, ...data });
+        setSavedOptions({ ...defaults, ...data });
+      })
       .catch(err => { if (!controller.signal.aborted) setError(err.message); });
     return () => controller.abort();
   }, [api, retry]);
@@ -97,7 +119,11 @@ export function OptionsPage({
 
   const controlled = field => (snapshot?.environmentControlled || []).includes(field);
 
-  function buildIntegrationPayload(overrideProvider) {
+  function buildIntegrationPayload(scope) {
+    if (scope === 'tmdb') {
+      if (controlled('tmdbReadAccessToken')) return {};
+      return { tmdbReadAccessToken: tmdbToken.action === 'replace' ? tmdbToken : { action: tmdbToken.action } };
+    }
     const parts = ids.trim() ? ids.split(',').map(x => x.trim()) : [];
     if (parts.some(x => !/^[1-9]\d*$/.test(x) || !Number.isSafeInteger(Number(x))) || parts.length > 100) {
       throw new Error('Enter valid positive indexer IDs separated by commas.');
@@ -105,32 +131,43 @@ export function OptionsPage({
     const values = {
       prowlarrIndexerIds: parts.map(Number),
       prowlarrRedirectHosts: hosts.trim() ? hosts.split(',').map(x => x.trim()) : [],
-      releaseProvider: overrideProvider ?? provider,
     };
     if (!controlled('prowlarrUrl')) values.prowlarrUrl = url.trim();
-    if (!controlled('prowlarrApiKey')) values.prowlarrApiKey = prowlarrKey.action === 'replace' ? { action: 'replace', value: prowlarrKey.value } : { action: prowlarrKey.action };
-    if (!controlled('tmdbReadAccessToken')) values.tmdbReadAccessToken = tmdbToken.action === 'replace' ? { action: 'replace', value: tmdbToken.value } : { action: tmdbToken.action };
+    if (!controlled('prowlarrApiKey')) values.prowlarrApiKey = prowlarrKey.action === 'replace' ? prowlarrKey : { action: prowlarrKey.action };
     return values;
   }
 
-  async function saveOrTestIntegration(testProvider, overrideProvider) {
+  async function saveReleaseSource(next) {
+    setProvider(next);
+    setIntBusy(true);
+    setIntError('');
+    setRootToast('');
+    try {
+      applyIntegration(await api('/integrations', { method: 'POST', body: JSON.stringify({ releaseProvider: next }) }), 'provider');
+      onIntegrationsChanged?.();
+      setRootToast('Release source saved.');
+    } catch (err) {
+      setProvider(snapshot?.releaseProvider || 'auto');
+      setIntError(err.message);
+    } finally {
+      setIntBusy(false);
+    }
+  }
+
+  async function saveOrTestIntegration(scope, test) {
     setIntBusy(true);
     setIntError('');
     setIntMessage('');
-    setRootToast('');
     try {
-      const values = buildIntegrationPayload(overrideProvider);
-      const result = await api('/integrations', { method: 'POST', body: JSON.stringify(values) });
-      applyIntegration(result);
+      const values = buildIntegrationPayload(scope);
+      applyIntegration(await api('/integrations', { method: 'POST', body: JSON.stringify(values) }), scope);
       onIntegrationsChanged?.();
-      if (!testProvider) {
-        const msg = 'Connection settings saved.';
-        setIntMessage(msg);
-        if (overrideProvider !== undefined) setRootToast(msg);
+      if (!test) {
+        setIntMessage('Connection settings saved.');
         return;
       }
-      const tested = await api('/integrations/test', { method: 'POST', body: JSON.stringify({ provider: testProvider }) });
-      if (testProvider === 'prowlarr') {
+      const tested = await api('/integrations/test', { method: 'POST', body: JSON.stringify({ provider: scope }) });
+      if (scope === 'prowlarr') {
         setIndexers(tested.indexers || []);
         setIntMessage(`Prowlarr connection succeeded${tested.version ? ` (version ${tested.version})` : ''}. ${(tested.warnings || []).join(' ')}`.trim());
       } else {
@@ -157,32 +194,34 @@ export function OptionsPage({
 
   async function saveOptions(e, scope) {
     e.preventDefault();
+    if (scope === 'folders' && !canManageFolders) return;
     setError('');
     setMessage('');
-    const values = { ...folders };
-    if (!canManageFolders) for (const key of ['tvFolder', 'moviesFolder', 'downloadFolder']) delete values[key];
-    for (const key of ['downloadLimitKiB', 'uploadLimitKiB', 'maxDownloads']) {
-      values[key] = Number(folders[key]);
-      if (String(folders[key]).trim() === '' || !Number.isSafeInteger(values[key]) || values[key] < (key === 'maxDownloads' ? 1 : 0) || values[key] > (key === 'maxDownloads' ? 100 : 2097151)) {
-        setScreen('limits');
-        setError('Enter whole numbers: speed limits must be between 0 and 2,097,151 KiB/s, and simultaneous downloads between 1 and 100.');
+    const values = Object.fromEntries(optionFields[scope].map(key => [key, folders[key]]));
+    if (scope === 'folders') {
+      if (!values.downloadFolder.trim()) {
+        setError('Choose a download folder.');
+        return;
+      }
+    } else {
+      for (const key of ['downloadLimitKiB', 'uploadLimitKiB', 'maxDownloads']) {
+        values[key] = Number(folders[key]);
+        if (String(folders[key]).trim() === '' || !Number.isSafeInteger(values[key]) || values[key] < (key === 'maxDownloads' ? 1 : 0) || values[key] > (key === 'maxDownloads' ? 100 : 2097151)) {
+          setError('Enter whole numbers: speed limits must be between 0 and 2,097,151 KiB/s, and simultaneous downloads between 1 and 100.');
+          return;
+        }
+      }
+      values.seedRatio = Number(folders.seedRatio);
+      if (!Number.isFinite(values.seedRatio) || values.seedRatio <= 0 || values.seedRatio > 1000) {
+        setError('The share ratio must be greater than zero and no more than 1,000.');
         return;
       }
     }
-    values.seedRatio = Number(folders.seedRatio);
-    if (!Number.isFinite(values.seedRatio) || values.seedRatio <= 0 || values.seedRatio > 1000) {
-      setScreen('limits');
-      setError('The share ratio must be greater than zero and no more than 1,000.');
-      return;
-    }
-    if (canManageFolders && !values.downloadFolder.trim()) {
-      setScreen('folders');
-      setError('Choose a download folder.');
-      return;
-    }
     setSaving(true);
     try {
-      setFolders({ ...defaults, ...await api('/options', { method: 'POST', body: JSON.stringify(values) }) });
+      const saved = { ...savedOptions, ...await api('/options', { method: 'POST', body: JSON.stringify(values) }) };
+      setSavedOptions(saved);
+      setFolders(current => ({ ...current, ...Object.fromEntries(optionFields[scope].map(key => [key, saved[key]])) }));
       setMessage(scope === 'folders' ? 'Folder locations saved on your computer.' : 'Settings saved on your computer. Available to every paired device.');
     } catch (err) {
       setError(err.message);
@@ -193,9 +232,11 @@ export function OptionsPage({
 
   function openScreen(next) {
     setIntMessage('');
-    setIntError('');
     setMessage('');
-    setError('');
+    setRootToast('');
+    // Keep load failures so every screen can still explain them and offer Retry.
+    if (snapshot) setIntError('');
+    if (folders) setError('');
     setScreen(next);
   }
 
@@ -206,9 +247,11 @@ export function OptionsPage({
   const locked = saving || finding;
   const inSub = screen !== 'root';
 
-  // Overview computed labels
+  // Overview computed labels. These describe saved settings, never unsaved drafts.
+  const intPending = intError ? 'Unavailable' : 'Loading…';
+  const optionsPending = error ? 'Unavailable' : 'Loading…';
   const effectiveSource = snapshot?.effectiveReleaseProvider === 'prowlarr' ? 'Prowlarr' : 'YTS';
-  const sourceSub = !snapshot ? 'Loading…'
+  const sourceSub = !snapshot ? 'Release settings'
     : provider === 'auto' ? `Auto${indexers.length ? ` · ${indexers.length} indexers` : ''}`
       : provider === 'prowlarr' ? `Manual${indexers.length ? ` · ${indexers.length} indexers` : ''}`
         : 'Movies only';
@@ -216,12 +259,12 @@ export function OptionsPage({
   const tmdbReady = Boolean(snapshot?.tmdbConfigured);
   const prowlarrReady = Boolean(snapshot?.prowlarrConfigured);
 
-  const folderCount = folders ? [folders.downloadFolder, folders.moviesFolder, folders.tvFolder].filter(v => String(v || '').trim()).length : 0;
-  const folderTileVal = folders ? `${folderCount} configured` : 'Loading…';
-  const folderTileSub = !folders ? 'Checking paths'
-    : folders.moviesFolder && folders.tvFolder ? 'Movies & TV set'
-      : folders.moviesFolder ? 'Movies set'
-        : folders.tvFolder ? 'TV set'
+  const folderCount = savedOptions ? [savedOptions.downloadFolder, savedOptions.moviesFolder, savedOptions.tvFolder].filter(v => String(v || '').trim()).length : 0;
+  const folderTileVal = savedOptions ? `${folderCount} configured` : optionsPending;
+  const folderTileSub = !savedOptions ? 'Download and library paths'
+    : savedOptions.moviesFolder && savedOptions.tvFolder ? 'Movies & TV set'
+      : savedOptions.moviesFolder ? 'Movies set'
+        : savedOptions.tvFolder ? 'TV set'
           : 'Staging folder only';
 
   const accessParts = [];
@@ -230,21 +273,21 @@ export function OptionsPage({
     else if (!canManageFolders) accessParts.push(deviceStatus.authMode === 'device' ? 'This device' : 'Session');
   }
   if (deviceStatus?.guestInvitesAvailable === true && guestCount !== null) {
-    accessParts.push(`${guestCount} ${guestCount === 1 ? 'guest' : 'guests'}`);
+    accessParts.push(`${guestCount} ${guestCount === 1 ? 'link' : 'links'}`);
   }
   const accessTileVal = accessParts.length ? accessParts.join(' · ') : 'Manage access';
 
-  const limitsSub = !folders ? 'Loading…' : [
-    folders.downloadLimitKiB > 0 ? `${Number(folders.downloadLimitKiB).toLocaleString()} KiB/s down` : 'Unlimited down',
-    folders.uploadLimitKiB > 0 ? `${Number(folders.uploadLimitKiB).toLocaleString()} KiB/s up` : 'Unlimited up',
-    folders.seedingMode === 'ratio' ? `Ratio ${folders.seedRatio}` : folders.seedingMode === 'unlimited' ? 'Keep sharing' : 'Stop sharing',
-    `Max ${folders.maxDownloads}`,
+  const limitsSub = !savedOptions ? optionsPending : [
+    savedOptions.downloadLimitKiB > 0 ? `${Number(savedOptions.downloadLimitKiB).toLocaleString()} KiB/s down` : 'Unlimited down',
+    savedOptions.uploadLimitKiB > 0 ? `${Number(savedOptions.uploadLimitKiB).toLocaleString()} KiB/s up` : 'Unlimited up',
+    savedOptions.seedingMode === 'ratio' ? `Ratio ${savedOptions.seedRatio}` : savedOptions.seedingMode === 'unlimited' ? 'Keep sharing' : 'Stop sharing',
+    `Max ${savedOptions.maxDownloads}`,
   ].join(' · ');
 
-  const foldersRowSub = !folders ? 'Loading…'
-    : [folders.moviesFolder, folders.tvFolder].filter(Boolean).join(' · ') || folders.downloadFolder || 'Set download and library paths';
+  const foldersRowSub = !savedOptions ? optionsPending
+    : [savedOptions.moviesFolder, savedOptions.tvFolder].filter(Boolean).join(' · ') || savedOptions.downloadFolder || 'Set download and library paths';
 
-  return <section className="settings-page">
+  return <section className="settings-page" ref={pageRef}>
     <div className="settings-head">
       <div>
         <h1>Settings</h1>
@@ -262,14 +305,14 @@ export function OptionsPage({
     <section className={`settings-overview ${showAccess ? '' : 'has-3'} ${inSub ? 'is-recessed' : ''}`} aria-label="Settings overview">
       <button type="button" className={`settings-tile ${screen === 'prowlarr' ? 'is-current' : ''}`} aria-current={screen === 'prowlarr' ? 'page' : undefined} onClick={() => toggleTile('prowlarr')}>
         <span className="settings-tile-label">Release source</span>
-        <strong className="settings-tile-value"><span className={`settings-dot ${prowlarrReady || effectiveSource === 'YTS' ? '' : 'is-warn'}`}/>{snapshot ? effectiveSource : '…'}</strong>
+        <strong className="settings-tile-value">{snapshot && <span className={`settings-dot ${prowlarrReady || effectiveSource === 'YTS' ? '' : 'is-warn'}`}/>}{snapshot ? effectiveSource : intPending}</strong>
         <span className="settings-tile-sub">{sourceSub}</span>
       </button>
 
       <button type="button" className={`settings-tile ${screen === 'tmdb' ? 'is-current' : ''}`} aria-current={screen === 'tmdb' ? 'page' : undefined} onClick={() => toggleTile('tmdb')}>
         <span className="settings-tile-label">Movie catalog</span>
-        <strong className="settings-tile-value"><span className={`settings-dot ${tmdbReady ? '' : 'is-warn'}`}/>{snapshot ? (tmdbReady ? 'TMDB' : 'YTS only') : '…'}</strong>
-        <span className="settings-tile-sub">{snapshot ? (tmdbReady ? 'Connected' : 'Add TMDB for filters') : 'Loading…'}</span>
+        <strong className="settings-tile-value">{snapshot && <span className={`settings-dot ${tmdbReady ? '' : 'is-warn'}`}/>}{snapshot ? (tmdbReady ? 'TMDB' : 'YTS only') : intPending}</strong>
+        <span className="settings-tile-sub">{snapshot ? (tmdbReady ? 'Configured' : 'Add TMDB for filters') : 'Catalog settings'}</span>
       </button>
 
       <button type="button" className={`settings-tile ${screen === 'folders' ? 'is-current' : ''}`} aria-current={screen === 'folders' ? 'page' : undefined} onClick={() => toggleTile('folders')}>
@@ -305,11 +348,7 @@ export function OptionsPage({
             className="settings-inline-select"
             value={provider}
             disabled={intBusy || !snapshot || !canManageFolders}
-            onChange={e => {
-              const next = e.target.value;
-              setProvider(next);
-              if (canManageFolders) saveOrTestIntegration(null, next);
-            }}
+            onChange={e => saveReleaseSource(e.target.value)}
           >
             <option value="auto">Automatic</option>
             <option value="prowlarr">Prowlarr</option>
@@ -317,24 +356,21 @@ export function OptionsPage({
           </select>
         </div>
 
-        <button type="button" className="settings-row" onClick={() => openScreen('prowlarr')}>
+        <button type="button" className="settings-row" data-screen="prowlarr" onClick={() => openScreen('prowlarr')}>
           <div className="settings-row-left">
             <BrandIcon src="/prowlarr.svg" fallback="P" className="is-brand"/>
             <div className="settings-row-text">
               <span className="settings-row-title">Prowlarr</span>
-              <span className="settings-row-sub">{url || 'Search torrent indexers for movies and TV'}</span>
+              <span className="settings-row-sub">{snapshot?.prowlarrUrl || 'Search torrent indexers for movies and TV'}</span>
             </div>
           </div>
           <span className="settings-row-right">
-            <span className={`settings-pill ${prowlarrReady ? '' : 'is-warn'}`}>
-              <span className={`settings-dot ${prowlarrReady ? '' : 'is-warn'}`}/>
-              {prowlarrReady ? 'Connected' : 'Setup needed'}
-            </span>
+            <StatusPill loaded={Boolean(snapshot)} configured={prowlarrReady} pending={intPending}/>
             <span className="settings-chev" aria-hidden="true">›</span>
           </span>
         </button>
 
-        <button type="button" className="settings-row" onClick={() => openScreen('tmdb')}>
+        <button type="button" className="settings-row" data-screen="tmdb" onClick={() => openScreen('tmdb')}>
           <div className="settings-row-left">
             <BrandIcon src="/tmdb.svg" fallback="T" className="is-brand is-tmdb"/>
             <div className="settings-row-text">
@@ -343,10 +379,7 @@ export function OptionsPage({
             </div>
           </div>
           <span className="settings-row-right">
-            <span className={`settings-pill ${tmdbReady ? '' : 'is-warn'}`}>
-              <span className={`settings-dot ${tmdbReady ? '' : 'is-warn'}`}/>
-              {tmdbReady ? 'Connected' : 'Setup needed'}
-            </span>
+            <StatusPill loaded={Boolean(snapshot)} configured={tmdbReady} pending={intPending}/>
             <span className="settings-chev" aria-hidden="true">›</span>
           </span>
         </button>
@@ -354,7 +387,7 @@ export function OptionsPage({
 
       <div className="settings-group-label">Storage &amp; downloads</div>
       <div className="settings-group">
-        <button type="button" className="settings-row" onClick={() => openScreen('folders')}>
+        <button type="button" className="settings-row" data-screen="folders" onClick={() => openScreen('folders')}>
           <div className="settings-row-left">
             <span className="settings-row-ico" aria-hidden="true"><SvgIco d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></span>
             <div className="settings-row-text">
@@ -365,7 +398,7 @@ export function OptionsPage({
           <span className="settings-row-right"><span className="settings-chev" aria-hidden="true">›</span></span>
         </button>
 
-        <button type="button" className="settings-row" onClick={() => openScreen('limits')}>
+        <button type="button" className="settings-row" data-screen="limits" onClick={() => openScreen('limits')}>
           <div className="settings-row-left">
             <span className="settings-row-ico" aria-hidden="true"><SvgIco d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></span>
             <div className="settings-row-text">
@@ -397,7 +430,7 @@ export function OptionsPage({
 
       <div className="settings-group-label">Appearance, household &amp; about</div>
       <div className="settings-group">
-        {showAccess && <button type="button" className="settings-row" onClick={() => openScreen('access')}>
+        {showAccess && <button type="button" className="settings-row" data-screen="access" onClick={() => openScreen('access')}>
           <div className="settings-row-left">
             <span className="settings-row-ico" aria-hidden="true"><SvgIco d="M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm5 16h.01"/></span>
             <div className="settings-row-text">
@@ -428,7 +461,7 @@ export function OptionsPage({
           </div>
         </div>
 
-        <button type="button" className="settings-row" onClick={() => openScreen('credits')}>
+        <button type="button" className="settings-row" data-screen="credits" onClick={() => openScreen('credits')}>
           <div className="settings-row-left">
             <span className="settings-row-ico" aria-hidden="true">✦</span>
             <div className="settings-row-text">
@@ -463,8 +496,8 @@ export function OptionsPage({
       hosts={hosts}
       setHosts={setHosts}
       indexers={indexers}
-      onSave={() => saveOrTestIntegration(null)}
-      onTest={() => saveOrTestIntegration('prowlarr')}
+      onSave={() => saveOrTestIntegration('prowlarr')}
+      onTest={() => saveOrTestIntegration('prowlarr', true)}
     />}
 
     {/* TMDB SUB-SCREEN */}
@@ -477,8 +510,8 @@ export function OptionsPage({
       onRetry={() => { setIntError(''); setIntRetry(n => n + 1); }}
       token={tmdbToken}
       setToken={setTmdbToken}
-      onSave={() => saveOrTestIntegration(null)}
-      onTest={() => saveOrTestIntegration('tmdb')}
+      onSave={() => saveOrTestIntegration('tmdb')}
+      onTest={() => saveOrTestIntegration('tmdb', true)}
     />}
 
     {/* FOLDERS SUB-SCREEN */}
@@ -535,7 +568,7 @@ export function OptionsPage({
           </div>
         </div>
 
-        <small style={{ color: 'var(--muted)', fontSize: 12 }}>Folder changes apply to new downloads only; existing downloads keep their destination.</small>
+        <small style={{ color: 'var(--muted)', fontSize: 12 }}>Folder changes apply to new downloads only; existing downloads keep their destination, including any folder chosen with Move download.</small>
 
         {canManageFolders && <div className="settings-actions">
           <button className="primary" disabled={locked}>{saving ? 'Saving…' : 'Save folders'}</button>
@@ -589,7 +622,7 @@ export function OptionsPage({
           {folders.seedingMode === 'ratio' && <div className="settings-field">
             <label htmlFor="seedRatio">Target share ratio</label>
             <input id="seedRatio" type="number" required min="0" max="1000" step="any" value={folders.seedRatio} disabled={locked} onChange={e => edit('seedRatio', e.target.value)}/>
-            <small>A ratio of 1 means you have uploaded as much as you downloaded. Downloads pause at the target.</small>
+            <small>A ratio of 1 means you have uploaded as much as you downloaded. Downloads pause at the target. Choose Resume to keep sharing beyond it.</small>
           </div>}
         </div>
 

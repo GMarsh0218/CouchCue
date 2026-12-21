@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 export function BrandIcon({ src, fallback, className = '' }) {
   const [failed, setFailed] = useState(false);
@@ -7,7 +7,25 @@ export function BrandIcon({ src, fallback, className = '' }) {
   </span>;
 }
 
+export function StatusPill({ loaded, configured, pending = 'Loading…' }) {
+  if (!loaded) return <span className="settings-pill is-muted">{pending}</span>;
+  return <span className={`settings-pill ${configured ? '' : 'is-warn'}`}>
+    <span className={`settings-dot ${configured ? '' : 'is-warn'}`}/>
+    {configured ? 'Configured' : 'Setup needed'}
+  </span>;
+}
+
 function SecretField({ label, idPrefix, isSet, controlled, busy, value, onChange, placeholder }) {
+  // Replace, Clear, Undo and Cancel swap the field's controls, so keep focus inside it.
+  const field = useRef(null);
+  const switched = useRef(false);
+  const choose = action => { switched.current = true; onChange({ action, value: '' }); };
+  useEffect(() => {
+    if (!switched.current) return;
+    switched.current = false;
+    field.current?.querySelector('input, button')?.focus();
+  }, [value.action]);
+
   if (controlled) {
     return <div className="settings-field">
       <div className="settings-field-head">
@@ -20,33 +38,33 @@ function SecretField({ label, idPrefix, isSet, controlled, busy, value, onChange
 
   if (isSet && value.action !== 'replace') {
     if (value.action === 'clear') {
-      return <div className="settings-field">
+      return <div className="settings-field" role="group" aria-label={label} ref={field}>
         <div className="settings-field-head">
-          <label>{label}</label>
+          <span className="settings-field-label">{label}</span>
           <span className="settings-field-hint">Pending removal</span>
         </div>
         <div className="settings-secret-bar is-clearing">
           <span>Key will be cleared when you save.</span>
-          <button type="button" className="settings-mini-btn" disabled={busy} onClick={() => onChange({ action: 'keep', value: '' })}>Undo</button>
+          <button type="button" className="settings-mini-btn" disabled={busy} onClick={() => choose('keep')}>Undo</button>
         </div>
       </div>;
     }
-    return <div className="settings-field">
+    return <div className="settings-field" role="group" aria-label={label} ref={field}>
       <div className="settings-field-head">
-        <label>{label}</label>
+        <span className="settings-field-label">{label}</span>
         <span className="settings-field-hint">Saved locally</span>
       </div>
       <div className="settings-secret-bar">
         <span className="settings-secret-mask">••••••••••••</span>
         <div className="settings-secret-actions">
-          <button type="button" className="settings-mini-btn" disabled={busy} onClick={() => onChange({ action: 'replace', value: '' })}>Replace</button>
-          <button type="button" className="settings-mini-btn is-ghost" disabled={busy} onClick={() => onChange({ action: 'clear', value: '' })}>Clear</button>
+          <button type="button" className="settings-mini-btn" disabled={busy} onClick={() => choose('replace')}>Replace</button>
+          <button type="button" className="settings-mini-btn is-ghost" disabled={busy} onClick={() => choose('clear')}>Clear</button>
         </div>
       </div>
     </div>;
   }
 
-  return <div className="settings-field">
+  return <div className="settings-field" ref={field}>
     <label htmlFor={`${idPrefix}-input`}>{isSet ? `New ${label}` : label}</label>
     <div className="settings-secret-edit">
       <input
@@ -59,7 +77,7 @@ function SecretField({ label, idPrefix, isSet, controlled, busy, value, onChange
         placeholder={placeholder}
         onChange={e => onChange({ action: 'replace', value: e.target.value })}
       />
-      {isSet && <button type="button" className="settings-mini-btn is-ghost" disabled={busy} onClick={() => onChange({ action: 'keep', value: '' })}>Cancel</button>}
+      {isSet && <button type="button" className="settings-mini-btn is-ghost" disabled={busy} onClick={() => choose('keep')}>Cancel</button>}
     </div>
   </div>;
 }
@@ -71,6 +89,10 @@ export function ProwlarrSettingsPanel({
 }) {
   const controlled = field => (snapshot?.environmentControlled || []).includes(field);
   const configured = Boolean(snapshot?.prowlarrConfigured);
+  const hasAdvanced = Boolean(ids.trim() || hosts.trim() || indexers.length);
+  const [advancedOpen, setAdvancedOpen] = useState(hasAdvanced);
+  // Reveal saved or discovered values, but never collapse the section while someone is editing it.
+  useEffect(() => { if (hasAdvanced) setAdvancedOpen(true); }, [snapshot, indexers]);
 
   return <section className="settings-card" aria-label="Prowlarr settings">
     <div className="settings-card-head">
@@ -81,10 +103,7 @@ export function ProwlarrSettingsPanel({
           <p>Searches your torrent indexers for movies and TV seasons.</p>
         </div>
       </div>
-      <span className={`settings-pill ${configured ? '' : 'is-warn'}`}>
-        <span className={`settings-dot ${configured ? '' : 'is-warn'}`}/>
-        {configured ? 'Connected' : 'Setup needed'}
-      </span>
+      <StatusPill loaded={Boolean(snapshot)} configured={configured} pending={error ? 'Unavailable' : 'Loading…'}/>
     </div>
 
     {error && <p className="error-text" role="alert">{error}{!snapshot && <button type="button" className="text-button" onClick={onRetry}>Retry</button>}</p>}
@@ -109,8 +128,8 @@ export function ProwlarrSettingsPanel({
           placeholder="Paste Prowlarr API key"
         />
 
-        <details className="settings-advanced" open={Boolean(ids.trim() || hosts.trim() || indexers.length)}>
-          <summary>▸ Advanced indexer options (Indexer IDs, private redirect hosts)</summary>
+        <details className="settings-advanced" open={advancedOpen} onToggle={e => setAdvancedOpen(e.currentTarget.open)}>
+          <summary><span className="settings-advanced-mark" aria-hidden="true">▸</span>Advanced indexer options (Indexer IDs, private redirect hosts)</summary>
           <div className="settings-advanced-body">
             <div className="settings-field">
               <label htmlFor="integration-indexers">Indexer IDs (optional)</label>
@@ -154,10 +173,7 @@ export function TmdbSettingsPanel({
           <p>Supplies movie discovery, posters, ratings, and genre filters with either release source.</p>
         </div>
       </div>
-      <span className={`settings-pill ${configured ? '' : 'is-warn'}`}>
-        <span className={`settings-dot ${configured ? '' : 'is-warn'}`}/>
-        {configured ? 'Connected' : 'Setup needed'}
-      </span>
+      <StatusPill loaded={Boolean(snapshot)} configured={configured} pending={error ? 'Unavailable' : 'Loading…'}/>
     </div>
 
     {error && <p className="error-text" role="alert">{error}{!snapshot && <button type="button" className="text-button" onClick={onRetry}>Retry</button>}</p>}
