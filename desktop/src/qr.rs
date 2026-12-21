@@ -6,6 +6,8 @@ use image::ImageFormat;
 use rune::{Pixels, TrayIcon};
 
 const COUCH_CUE_ICO: &[u8] = include_bytes!("../../public/couch-cue.ico");
+const PROWLARR_PNG: &[u8] = include_bytes!("../assets/prowlarr.png");
+const TMDB_PNG: &[u8] = include_bytes!("../assets/tmdb.png");
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// Extracts PNG-encoded entries `(width, height, png_bytes)` from a standard `.ico` container.
@@ -26,8 +28,16 @@ fn ico_png_frames(ico: &[u8]) -> Vec<(u32, u32, &[u8])> {
         let Some(entry) = ico.get(entry_start..entry_start + 16) else {
             break;
         };
-        let width = if entry[0] == 0 { 256 } else { u32::from(entry[0]) };
-        let height = if entry[1] == 0 { 256 } else { u32::from(entry[1]) };
+        let width = if entry[0] == 0 {
+            256
+        } else {
+            u32::from(entry[0])
+        };
+        let height = if entry[1] == 0 {
+            256
+        } else {
+            u32::from(entry[1])
+        };
         let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
         let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
         let Some(end) = offset.checked_add(size) else {
@@ -79,6 +89,25 @@ static BRAND_PIXELS: LazyLock<Option<Pixels>> = LazyLock::new(|| {
 /// Returns the cached Couch Cue brand icon pixels ready on frame 1 (live & headless).
 pub fn brand_logo_pixels() -> Option<&'static Pixels> {
     BRAND_PIXELS.as_ref()
+}
+
+fn decode_icon_png(bytes: &[u8]) -> Option<Pixels> {
+    let img = image::load_from_memory_with_format(bytes, ImageFormat::Png).ok()?;
+    let resized = img.thumbnail(64, 64);
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    (w > 0 && h > 0).then(|| Pixels::from_rgba(w, h, rgba.into_raw()))
+}
+
+static PROWLARR_PIXELS: LazyLock<Option<Pixels>> = LazyLock::new(|| decode_icon_png(PROWLARR_PNG));
+static TMDB_PIXELS: LazyLock<Option<Pixels>> = LazyLock::new(|| decode_icon_png(TMDB_PNG));
+
+pub fn prowlarr_icon_pixels() -> Option<&'static Pixels> {
+    PROWLARR_PIXELS.as_ref()
+}
+
+pub fn tmdb_icon_pixels() -> Option<&'static Pixels> {
+    TMDB_PIXELS.as_ref()
 }
 
 /// Decodes a downloaded poster image (JPEG, PNG, or WebP) into bounded RGBA `Pixels`.
@@ -196,7 +225,10 @@ mod tests {
     #[test]
     fn extracts_app_icon_png_and_sets_rune_app_icon() {
         let frames = ico_png_frames(COUCH_CUE_ICO);
-        assert!(frames.len() >= 2, "expected multi-size PNG entries in couch-cue.ico");
+        assert!(
+            frames.len() >= 2,
+            "expected multi-size PNG entries in couch-cue.ico"
+        );
         let (max_w, max_h, _) = *frames.last().unwrap();
         assert_eq!((max_w, max_h), (256, 256));
 

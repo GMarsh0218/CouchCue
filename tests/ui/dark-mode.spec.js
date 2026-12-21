@@ -70,19 +70,26 @@ test('follows system dark mode with the Rust desktop palette across views', asyn
     badgeColor: 'rgb(216, 232, 214)', // #d8e8d6
   });
 
-  // Settings view matches Rust desktop tab bar & active pill tokens
+  // Settings view matches Rust desktop overview strip & segmented theme control tokens
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Settings', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Connections', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
   const settingsColors = await page.evaluate(() => ({
-    tabsBg: getComputedStyle(document.querySelector('.settings-tabs')).backgroundColor,
-    activeTabBg: getComputedStyle(document.querySelector('.settings-tabs [aria-selected="true"]')).backgroundColor,
-    activeTabColor: getComputedStyle(document.querySelector('.settings-tabs [aria-selected="true"]')).color,
+    overviewBg: getComputedStyle(document.querySelector('.settings-overview')).backgroundColor,
+    activeThemeBg: getComputedStyle(document.querySelector('.settings-segmented button[aria-pressed="true"]')).backgroundColor,
+    activeThemeColor: getComputedStyle(document.querySelector('.settings-segmented button[aria-pressed="true"]')).color,
   }));
   expect(settingsColors).toEqual({
-    tabsBg: 'rgb(35, 42, 37)',          // #232a25
-    activeTabBg: 'rgb(60, 104, 78)',    // #3c684e
-    activeTabColor: 'rgb(246, 248, 244)', // #f6f8f4
+    overviewBg: 'rgb(35, 42, 37)',          // #232a25
+    activeThemeBg: 'rgb(60, 104, 78)',      // #3c684e
+    activeThemeColor: 'rgb(246, 248, 244)', // #f6f8f4
   });
+
+  // 3-way theme button in Settings switches Light, Dark, and back to System
+  const themeGroup = page.getByRole('group', { name: 'Theme' });
+  await themeGroup.getByRole('button', { name: 'Light', exact: true }).click();
+  expect(await page.evaluate(() => getComputedStyle(document.body).backgroundColor)).toBe('rgb(246, 245, 239)');
+  await themeGroup.getByRole('button', { name: 'System', exact: true }).click();
+  expect(await page.evaluate(() => getComputedStyle(document.body).backgroundColor)).toBe('rgb(24, 29, 26)');
 });
 
 test('manual toggle switches themes, overrides system preference, and persists across reload', async ({ page }) => {

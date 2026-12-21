@@ -1031,6 +1031,7 @@ dependencies = [
 name = "couch-cue-desktop"
 version = "1.0.0"
 dependencies = [
+ "chrono",
  "couch-core",
  "image",
  "rune",

@@ -260,7 +260,7 @@ test('catalog setup warnings link to settings and retry after returning', async 
   });
   await expect(page.getByText('Set up TMDB on the computer to browse movies.', { exact: false })).toBeVisible();
   await page.getByRole('button', { name: 'Open settings' }).click();
-  await expect(page.getByRole('heading', { name: 'Connections' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
   ready = true;
   await page.getByRole('navigation').getByRole('button', { name: 'Discover' }).click();
   await expect(page.getByRole('heading', { name: 'Movie', exact: true })).toBeVisible();

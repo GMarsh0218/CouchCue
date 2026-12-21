@@ -9,8 +9,8 @@ use std::time::Duration;
 use rune::{AppHandle, FileDialogOptions, Pixels, SecretInput, TextEdit, Tray, Tx};
 
 use crate::api::{
-    self, IntegrationsData, MediaLibrariesData, OptionsData, OptionsErrorTab, ProwlarrIndexer,
-    SecretAction, ServerStatusData, TorrentItem,
+    self, IntegrationsData, MediaLibrariesData, OptionsData, ProwlarrIndexer, SecretAction,
+    ServerStatusData, TorrentItem,
 };
 use crate::backend::{BackendEvent, BackendProcess};
 use crate::qr::render_qr_pixels;
@@ -27,27 +27,95 @@ pub enum ViewTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemePreference {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    /// Matches the native title bar and Mica backdrop to the chosen palette.
+    pub fn color_scheme(self) -> rune::ColorScheme {
+        match self {
+            Self::System => rune::ColorScheme::System,
+            Self::Light => rune::ColorScheme::Light,
+            Self::Dark => rune::ColorScheme::Dark,
+        }
+    }
+
+    pub fn load() -> Self {
+        if cfg!(test) {
+            return Self::System;
+        }
+        let Some(path) = Self::path() else {
+            return Self::System;
+        };
+        match std::fs::read_to_string(path).ok().as_deref().map(str::trim) {
+            Some("light") => Self::Light,
+            Some("dark") => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub fn save(self) {
+        if cfg!(test) {
+            return;
+        }
+        let Some(path) = Self::path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let val = match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "system",
+        };
+        let _ = std::fs::write(path, val);
+    }
+
+    fn path() -> Option<PathBuf> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+            .or_else(|| std::env::var_os("HOME"))?;
+        Some(
+            PathBuf::from(base)
+                .join("CouchCue")
+                .join("desktop-theme.txt"),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
-    Connections,
+    Root,
+    Prowlarr,
+    Tmdb,
     Folders,
     Downloads,
+    Access,
     Credits,
 }
 
-impl SettingsTab {
-    pub const ALL: [(SettingsTab, &'static str); 4] = [
-        (Self::Connections, "Connections"),
-        (Self::Folders, "Folders"),
-        (Self::Downloads, "Downloads"),
-        (Self::Credits, "Credits"),
-    ];
+/// The part of the connection settings a save applies to. Drafts outside it are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionsScope {
+    ReleaseSource,
+    Prowlarr,
+    Tmdb,
+}
+
+/// The part of the download options a save applies to. Drafts outside it are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionsScope {
+    Folders,
+    Limits,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropdownId {
     ReleaseProvider,
-    ProwlarrKeyAction,
-    TmdbTokenAction,
     SeedingMode,
     DownloadFilter,
     MoveDestination,
@@ -72,6 +140,7 @@ pub struct ConnectionsForm {
     pub prowlarr_key_secret: SecretInput,
     pub tmdb_action: SecretAction,
     pub tmdb_secret: SecretInput,
+    pub prowlarr_advanced_open: bool,
     pub indexers: Vec<ProwlarrIndexer>,
     pub error: String,
     pub message: String,
@@ -91,6 +160,7 @@ impl Default for ConnectionsForm {
             prowlarr_key_secret: SecretInput::empty().single_line(),
             tmdb_action: SecretAction::Keep,
             tmdb_secret: SecretInput::empty().single_line(),
+            prowlarr_advanced_open: false,
             indexers: Vec::new(),
             error: String::new(),
             message: String::new(),
@@ -100,11 +170,41 @@ impl Default for ConnectionsForm {
 
 impl ConnectionsForm {
     pub fn apply_snapshot(&mut self, data: IntegrationsData) {
-        self.release_provider = if data.release_provider.is_empty() {
-            "auto".to_string()
-        } else {
-            data.release_provider.clone()
-        };
+        self.apply_prowlarr(&data);
+        self.apply_tmdb();
+        self.set_snapshot(data);
+    }
+
+    pub fn apply_saved(&mut self, data: IntegrationsData, scope: ConnectionsScope) {
+        match scope {
+            ConnectionsScope::ReleaseSource => {}
+            ConnectionsScope::Prowlarr => self.apply_prowlarr(&data),
+            ConnectionsScope::Tmdb => self.apply_tmdb(),
+        }
+        self.set_snapshot(data);
+    }
+
+    fn set_snapshot(&mut self, data: IntegrationsData) {
+        self.snapshot = Some(data);
+        self.reset_release_provider();
+    }
+
+    /// Shows the saved release source again, for example after a failed save.
+    fn reset_release_provider(&mut self) {
+        self.release_provider = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.release_provider.clone())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "auto".to_string());
+    }
+
+    fn apply_tmdb(&mut self) {
+        self.tmdb_action = SecretAction::Keep;
+        self.tmdb_secret.clear_and_hide();
+    }
+
+    fn apply_prowlarr(&mut self, data: &IntegrationsData) {
         self.prowlarr_url = TextEdit::new(data.prowlarr_url.clone());
         let ids = data
             .prowlarr_indexer_ids
@@ -116,9 +216,9 @@ impl ConnectionsForm {
         self.prowlarr_redirect_hosts = TextEdit::new(data.prowlarr_redirect_hosts.join(", "));
         self.prowlarr_key_action = SecretAction::Keep;
         self.prowlarr_key_secret.clear_and_hide();
-        self.tmdb_action = SecretAction::Keep;
-        self.tmdb_secret.clear_and_hide();
-        self.snapshot = Some(data);
+        // Reveal saved advanced values; the toggle can still collapse them.
+        self.prowlarr_advanced_open |=
+            !data.prowlarr_indexer_ids.is_empty() || !data.prowlarr_redirect_hosts.is_empty();
     }
 
     pub fn is_controlled(&self, field: &str) -> bool {
@@ -173,16 +273,24 @@ impl Default for OptionsForm {
 impl OptionsForm {
     pub fn apply_options(&mut self, data: OptionsData) {
         self.loaded = true;
-        self.download_folder = TextEdit::new(data.download_folder);
-        self.movies_folder = TextEdit::new(data.movies_folder);
-        self.tv_folder = TextEdit::new(data.tv_folder);
+        self.apply_saved(&data, OptionsScope::Folders);
+        self.apply_saved(&data, OptionsScope::Limits);
+    }
+
+    pub fn apply_saved(&mut self, data: &OptionsData, scope: OptionsScope) {
+        if scope == OptionsScope::Folders {
+            self.download_folder = TextEdit::new(data.download_folder.clone());
+            self.movies_folder = TextEdit::new(data.movies_folder.clone());
+            self.tv_folder = TextEdit::new(data.tv_folder.clone());
+            return;
+        }
         self.download_limit = TextEdit::new(data.download_limit_ki_b.to_string());
         self.upload_limit = TextEdit::new(data.upload_limit_ki_b.to_string());
         self.max_downloads = TextEdit::new(data.max_downloads.to_string());
         self.seeding_mode = if data.seeding_mode.is_empty() {
             "ratio".to_string()
         } else {
-            data.seeding_mode
+            data.seeding_mode.clone()
         };
         let ratio_str = if data.seed_ratio.fract() == 0.0 {
             format!("{}", data.seed_ratio as i64)
@@ -397,12 +505,15 @@ impl DownloadsState {
                     ..
                 } => {
                     let idx = if *choice == "source" { 0 } else { 1 };
-                    items.iter().find(|t| &t.torrent_id == torrent_id).is_some_and(|t| {
-                        !t.deletion_pending
-                            && !t.recovery_metadata_fetching
-                            && t.recovery_paths.len() == 2
-                            && t.recovery_paths.get(idx).is_some_and(|p| p == path)
-                    })
+                    items
+                        .iter()
+                        .find(|t| &t.torrent_id == torrent_id)
+                        .is_some_and(|t| {
+                            !t.deletion_pending
+                                && !t.recovery_metadata_fetching
+                                && t.recovery_paths.len() == 2
+                                && t.recovery_paths.get(idx).is_some_and(|p| p == path)
+                        })
                 }
             };
             if !still_valid {
@@ -471,6 +582,7 @@ pub struct AppState {
     pub view: ViewTab,
     pub previous_view: ViewTab,
     pub settings_tab: SettingsTab,
+    pub theme_preference: ThemePreference,
     pub open_dropdown: Option<DropdownId>,
     pub toast: String,
     pub window_focused: bool,
@@ -478,6 +590,12 @@ pub struct AppState {
     pub devices: Vec<couch_core::device_auth::DeviceRecord>,
     pub devices_busy: bool,
     pub devices_error: String,
+    pub invites: Vec<api::InviteItem>,
+    pub invites_busy: bool,
+    pub invites_error: String,
+    pub invites_message: String,
+    /// Suggestion link waiting for the user to confirm its removal.
+    pub confirm_invite: Option<String>,
     pub connections: ConnectionsForm,
     pub options: OptionsForm,
     /// Last persisted options snapshot returned by the server (kept separate from the editable
@@ -508,13 +626,19 @@ impl AppState {
             error: String::new(),
             view: ViewTab::Connect,
             previous_view: ViewTab::Connect,
-            settings_tab: SettingsTab::Connections,
+            settings_tab: SettingsTab::Root,
+            theme_preference: ThemePreference::load(),
             open_dropdown: None,
             toast: String::new(),
             window_focused: true,
             devices: Vec::new(),
             devices_busy: false,
             devices_error: String::new(),
+            invites: Vec::new(),
+            invites_busy: false,
+            invites_error: String::new(),
+            invites_message: String::new(),
+            confirm_invite: None,
             connections: ConnectionsForm::default(),
             options: OptionsForm::default(),
             saved_options: None,
@@ -607,6 +731,7 @@ impl AppState {
             self.previous_view = view;
         }
         self.view = view;
+        self.clear_invite_prompts();
         self.toast.clear();
         self.open_dropdown = None;
         if self.ready {
@@ -639,6 +764,47 @@ impl AppState {
     pub fn switch_settings_tab(&mut self, tab: SettingsTab) {
         self.settings_tab = tab;
         self.open_dropdown = None;
+        // Keep load failures so every screen can still explain them and offer Retry.
+        if self.connections.snapshot.is_some() {
+            self.connections.error.clear();
+        }
+        if self.options.loaded {
+            self.options.error.clear();
+        }
+        self.connections.message.clear();
+        self.options.message.clear();
+        self.clear_invite_prompts();
+        if tab == SettingsTab::Access {
+            // Phones can create links and pair while Settings is open.
+            self.update_devices(None);
+            self.update_invites(None);
+        }
+    }
+
+    fn clear_invite_prompts(&mut self) {
+        self.confirm_invite = None;
+        self.invites_message.clear();
+    }
+
+    pub fn toggle_settings_tile(&mut self, tab: SettingsTab) {
+        if self.settings_tab == tab {
+            self.switch_settings_tab(SettingsTab::Root);
+        } else {
+            self.switch_settings_tab(tab);
+        }
+    }
+
+    pub fn effective_dark(&self, system_dark: bool) -> bool {
+        match self.theme_preference {
+            ThemePreference::Light => false,
+            ThemePreference::Dark => true,
+            ThemePreference::System => system_dark,
+        }
+    }
+
+    pub fn set_theme_preference(&mut self, pref: ThemePreference) {
+        self.theme_preference = pref;
+        pref.save();
     }
 
     pub fn toggle_dropdown(&mut self, id: DropdownId) {
@@ -655,12 +821,56 @@ impl AppState {
             return;
         }
         self.update_devices(None);
+        self.update_invites(None);
         if self.connections.snapshot.is_none() && !self.connections.loading {
             self.load_connections();
         }
         if !self.options.loaded && !self.options.loading {
             self.load_options();
         }
+    }
+
+    fn apply_revoked_invite(&mut self, id: &str) {
+        self.invites.retain(|invite| invite.invite_id != id);
+        self.invites_message = "Link revoked.".to_string();
+    }
+
+    pub fn update_invites(&mut self, revoke: Option<String>) {
+        if self.invites_busy || !self.ready || self.shutting_down {
+            return;
+        }
+        self.clear_invite_prompts();
+        self.invites_error.clear();
+        let Some(handle) = self.app_handle.clone() else {
+            // Headless demo mode without a live server.
+            if let Some(id) = revoke {
+                self.apply_revoked_invite(&id);
+            }
+            return;
+        };
+        self.invites_busy = true;
+        let origin = self.desktop_origin.clone();
+        let code = self.code.clone();
+        let _ = rune::task::spawn("update invites", move || {
+            let revoked = revoke
+                .as_deref()
+                .map_or(Ok(()), |id| api::revoke_invite(&origin, &code, id));
+            let result = match &revoked {
+                Ok(()) => api::fetch_invites(&origin, &code),
+                Err(err) => Err(err.clone()),
+            };
+            handle.update(move |s, _| {
+                s.invites_busy = false;
+                // Drop the link even if refreshing the list afterwards fails.
+                if let (Some(id), Ok(())) = (&revoke, &revoked) {
+                    s.apply_revoked_invite(id);
+                }
+                match result {
+                    Ok(items) => s.invites = items,
+                    Err(err) => s.invites_error = err,
+                }
+            });
+        });
     }
 
     pub fn update_devices(&mut self, revoke: Option<String>) {
@@ -738,7 +948,7 @@ impl AppState {
         });
     }
 
-    pub fn save_or_test_connections(&mut self, test_provider: Option<&'static str>) {
+    pub fn save_connections(&mut self, scope: ConnectionsScope, test: bool) {
         if self.connections.busy || !self.ready || self.shutting_down {
             return;
         }
@@ -755,17 +965,23 @@ impl AppState {
 
         let payload_res = self.connections.prowlarr_key_secret.expose_secret(|pk| {
             self.connections.tmdb_secret.expose_secret(|tk| {
-                api::build_integrations_payload(
-                    &env_controlled,
-                    &self.connections.release_provider,
-                    &self.connections.prowlarr_url.text,
-                    &self.connections.prowlarr_indexer_ids.text,
-                    &self.connections.prowlarr_redirect_hosts.text,
-                    self.connections.prowlarr_key_action,
-                    pk,
-                    self.connections.tmdb_action,
-                    tk,
-                )
+                let c = &self.connections;
+                match scope {
+                    ConnectionsScope::ReleaseSource => {
+                        Ok(serde_json::json!({ "releaseProvider": c.release_provider }))
+                    }
+                    ConnectionsScope::Prowlarr => api::build_prowlarr_payload(
+                        &env_controlled,
+                        &c.prowlarr_url.text,
+                        &c.prowlarr_indexer_ids.text,
+                        &c.prowlarr_redirect_hosts.text,
+                        c.prowlarr_key_action,
+                        pk,
+                    ),
+                    ConnectionsScope::Tmdb => {
+                        Ok(api::build_tmdb_payload(&env_controlled, c.tmdb_action, tk))
+                    }
+                }
             })
         });
 
@@ -779,15 +995,24 @@ impl AppState {
 
         let Some(handle) = self.app_handle.clone() else {
             // Headless demo mode without a live server.
-            self.connections.prowlarr_key_action = SecretAction::Keep;
-            self.connections.prowlarr_key_secret.clear_and_hide();
-            self.connections.tmdb_action = SecretAction::Keep;
-            self.connections.tmdb_secret.clear_and_hide();
-            self.connections.message = match test_provider {
-                Some("prowlarr") => "Prowlarr connection succeeded.".to_string(),
-                Some("tmdb") => "TMDB connection succeeded.".to_string(),
-                _ => "Connection settings saved.".to_string(),
-            };
+            let mut saved = self.connections.snapshot.clone().unwrap_or_default();
+            match scope {
+                ConnectionsScope::ReleaseSource => {
+                    saved.release_provider = self.connections.release_provider.clone();
+                }
+                ConnectionsScope::Prowlarr => {
+                    saved.prowlarr_url = self.connections.prowlarr_url.text.clone();
+                }
+                ConnectionsScope::Tmdb => {}
+            }
+            self.connections.apply_saved(saved, scope);
+            self.connections.message = match (scope, test) {
+                (ConnectionsScope::ReleaseSource, _) => "Release source saved.",
+                (ConnectionsScope::Prowlarr, true) => "Prowlarr connection succeeded.",
+                (ConnectionsScope::Tmdb, true) => "TMDB connection succeeded.",
+                _ => "Connection settings saved.",
+            }
+            .to_string();
             return;
         };
 
@@ -797,22 +1022,27 @@ impl AppState {
 
         let _ = rune::task::spawn("save connections", move || {
             let saved = api::save_integrations(&origin, &code, &payload);
-            let test_res = match (&saved, test_provider) {
-                (Ok(_), Some(provider)) => {
-                    Some((provider, api::test_integration(&origin, &code, provider)))
-                }
-                _ => None,
+            let provider = match scope {
+                ConnectionsScope::Tmdb => "tmdb",
+                _ => "prowlarr",
             };
+            let test_res = (test && saved.is_ok())
+                .then(|| (provider, api::test_integration(&origin, &code, provider)));
             handle.update(move |s, _| {
                 s.connections.busy = false;
                 match saved {
                     Ok(snapshot) => {
-                        s.connections.apply_snapshot(snapshot);
+                        s.connections.apply_saved(snapshot, scope);
                         match test_res {
                             None => {
-                                s.connections.message = "Connection settings saved.".to_string();
+                                s.connections.message = match scope {
+                                    ConnectionsScope::ReleaseSource => "Release source saved.",
+                                    _ => "Connection settings saved.",
+                                }
+                                .to_string();
                             }
                             Some(("prowlarr", Ok(res))) => {
+                                s.connections.prowlarr_advanced_open |= !res.indexers.is_empty();
                                 s.connections.indexers = res.indexers;
                                 let ver = res
                                     .version
@@ -837,6 +1067,7 @@ impl AppState {
                         }
                     }
                     Err(err) => {
+                        s.connections.reset_release_provider();
                         s.connections.error = err;
                     }
                 }
@@ -844,7 +1075,7 @@ impl AppState {
         });
     }
 
-    pub fn save_options(&mut self) {
+    pub fn save_options(&mut self, scope: OptionsScope) {
         if self.options.locked() || !self.ready || self.shutting_down {
             return;
         }
@@ -852,34 +1083,46 @@ impl AppState {
         self.options.error.clear();
         self.options.message.clear();
 
-        let validated = api::validate_options_form(
-            &self.options.download_folder.text,
-            &self.options.movies_folder.text,
-            &self.options.tv_folder.text,
-            &self.options.download_limit.text,
-            &self.options.upload_limit.text,
-            &self.options.max_downloads.text,
-            &self.options.seeding_mode,
-            &self.options.seed_ratio.text,
-        );
-
-        let payload = match validated {
+        let o = &self.options;
+        let built = match scope {
+            OptionsScope::Folders => api::build_folders_payload(
+                &o.download_folder.text,
+                &o.movies_folder.text,
+                &o.tv_folder.text,
+            ),
+            OptionsScope::Limits => api::build_limits_payload(
+                &o.download_limit.text,
+                &o.upload_limit.text,
+                &o.max_downloads.text,
+                &o.seeding_mode,
+                &o.seed_ratio.text,
+            ),
+        };
+        let payload = match built {
             Ok(p) => p,
-            Err((tab, msg)) => {
-                self.settings_tab = match tab {
-                    OptionsErrorTab::Folders => SettingsTab::Folders,
-                    OptionsErrorTab::Downloads => SettingsTab::Downloads,
-                };
+            Err(msg) => {
                 self.options.error = msg;
                 return;
             }
         };
+        let message = match scope {
+            OptionsScope::Folders => "Folder locations saved on your computer.",
+            OptionsScope::Limits => {
+                "Settings saved on your computer. Available to every paired device."
+            }
+        };
 
         let Some(handle) = self.app_handle.clone() else {
-            self.saved_options = Some(payload.clone());
-            self.options.apply_options(payload);
-            self.options.message =
-                "Settings saved on your computer. Available to every paired device.".to_string();
+            // Headless demo mode: merge the partial payload the way the server does.
+            let mut merged = serde_json::json!(self.saved_options.clone().unwrap_or_default());
+            if let (Some(all), Some(changed)) = (merged.as_object_mut(), payload.as_object()) {
+                all.extend(changed.clone());
+            }
+            if let Ok(data) = serde_json::from_value::<OptionsData>(merged) {
+                self.options.apply_saved(&data, scope);
+                self.saved_options = Some(data);
+                self.options.message = message.to_string();
+            }
             return;
         };
 
@@ -892,11 +1135,9 @@ impl AppState {
                 s.options.saving = false;
                 match result {
                     Ok(data) => {
-                        s.saved_options = Some(data.clone());
-                        s.options.apply_options(data);
-                        s.options.message =
-                            "Settings saved on your computer. Available to every paired device."
-                                .to_string();
+                        s.options.apply_saved(&data, scope);
+                        s.saved_options = Some(data);
+                        s.options.message = message.to_string();
                     }
                     Err(err) => s.options.error = err,
                 }
@@ -1042,10 +1283,7 @@ impl AppState {
                             s.downloads.poller_stop.store(true, Ordering::Release);
                             return;
                         }
-                        if s.ready
-                            && s.view == ViewTab::Downloads
-                            && !s.downloads.loading
-                        {
+                        if s.ready && s.view == ViewTab::Downloads && !s.downloads.loading {
                             s.refresh_downloads(true);
                         }
                     });
@@ -1406,9 +1644,7 @@ impl AppState {
             self.downloads.moving = None;
         }
         let Some(handle) = self.app_handle.clone() else {
-            self.downloads
-                .items
-                .retain(|t| t.torrent_id != torrent_id);
+            self.downloads.items.retain(|t| t.torrent_id != torrent_id);
             self.downloads.message = if delete_files {
                 "Torrent and downloaded files removed.".to_string()
             } else {
@@ -1430,9 +1666,7 @@ impl AppState {
                 s.downloads.invalidate_inflight_polls();
                 match res {
                     Ok(msg) => {
-                        s.downloads
-                            .items
-                            .retain(|t| t.torrent_id != torrent_id);
+                        s.downloads.items.retain(|t| t.torrent_id != torrent_id);
                         s.downloads.message = if msg.message.is_empty() {
                             "Torrent removed.".to_string()
                         } else {
@@ -1665,7 +1899,12 @@ impl AppState {
                     "tvFolder" => mv.tv_folder.trim().to_string(),
                     _ => custom.clone(),
                 };
-                (mv.torrent_id.clone(), mv.folder_key.clone(), custom, preview)
+                (
+                    mv.torrent_id.clone(),
+                    mv.folder_key.clone(),
+                    custom,
+                    preview,
+                )
             })
         else {
             return;
@@ -1908,6 +2147,20 @@ impl AppState {
         self.populate_sample_ready();
         self.view = ViewTab::Settings;
         self.settings_tab = tab;
+        self.invites = vec![
+            api::InviteItem {
+                invite_id: "sample-family".to_string(),
+                label: "Family".to_string(),
+                created_at: "2026-12-18T19:30:00.000Z".to_string(),
+                last_seen_at: Some("2026-12-20T01:15:00.000Z".to_string()),
+            },
+            api::InviteItem {
+                invite_id: "sample-movie-night".to_string(),
+                label: "Movie night".to_string(),
+                created_at: "2026-12-20T17:05:00.000Z".to_string(),
+                last_seen_at: None,
+            },
+        ];
         if tab == SettingsTab::Folders {
             self.options.libraries = Some(MediaLibrariesData {
                 servers: vec!["Jellyfin".to_string()],
@@ -1949,13 +2202,13 @@ fn sample_qr_bits() -> String {
     draw_finder(&mut grid, 0, N - 7);
     for y in 0..N {
         for x in 0..N {
-            let in_finder = (x < 8 && y < 8)
-                || (x >= N - 8 && y < 8)
-                || (x < 8 && y >= N - 8);
+            let in_finder = (x < 8 && y < 8) || (x >= N - 8 && y < 8) || (x < 8 && y >= N - 8);
             if !in_finder {
                 grid[y * N + x] = ((x * 7 + y * 13 + (x ^ y) * 3) % 5) < 2;
             }
         }
     }
-    grid.into_iter().map(|b| if b { '1' } else { '0' }).collect()
+    grid.into_iter()
+        .map(|b| if b { '1' } else { '0' })
+        .collect()
 }

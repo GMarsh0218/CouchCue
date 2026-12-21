@@ -119,12 +119,12 @@ pub fn anchor_bottom_right_with_insets(
 
     // visible_right = x + outer_w - inset_right = area.x + area.width - margin
     // visible_left  = x + inset_left >= area.x
-    let x = (area.x + area.width - margin - (metrics.outer_w - inset_right))
-        .max(area.x - inset_left);
+    let x =
+        (area.x + area.width - margin - (metrics.outer_w - inset_right)).max(area.x - inset_left);
     // visible_bottom = y + outer_h - inset_bottom = area.y + area.height - margin
     // visible_top    = y + inset_top >= area.y
-    let y = (area.y + area.height - margin - (metrics.outer_h - inset_bottom))
-        .max(area.y - inset_top);
+    let y =
+        (area.y + area.height - margin - (metrics.outer_h - inset_bottom)).max(area.y - inset_top);
     (x, y)
 }
 
@@ -176,13 +176,7 @@ pub fn work_area_for_tray(tray_rect: Option<(f64, f64, f64, f64)>) -> Option<Mon
             }
         }
         let mut r: RECT = std::mem::zeroed();
-        if SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            (&mut r as *mut RECT).cast(),
-            0,
-        ) != 0
-        {
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut r as *mut RECT).cast(), 0) != 0 {
             return Some(MonitorWorkArea {
                 area: WorkArea {
                     x: r.left,

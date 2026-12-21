@@ -617,12 +617,19 @@ function useTheme() {
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute('content', isDark ? '#181d1a' : '#f6f5ef');
   }, [preference, isDark]);
-  const toggleTheme = useCallback(() => {
-    const next = isDark ? 'light' : 'dark';
+  const themeMode = preference || 'system';
+  const setThemeMode = useCallback(mode => {
+    const next = mode === 'light' || mode === 'dark' ? mode : null;
     setPreference(next);
-    try { localStorage.setItem('couch-theme', next); } catch {}
-  }, [isDark]);
-  return { isDark, toggleTheme };
+    try {
+      if (next) localStorage.setItem('couch-theme', next);
+      else localStorage.removeItem('couch-theme');
+    } catch {}
+  }, []);
+  const toggleTheme = useCallback(() => {
+    setThemeMode(isDark ? 'light' : 'dark');
+  }, [isDark, setThemeMode]);
+  return { isDark, themeMode, setThemeMode, toggleTheme };
 }
 
 function deviceName() {
@@ -695,7 +702,7 @@ function Session() {
     setShowAdvanced(checked);
     try { localStorage.setItem('couch-downloads-advanced', checked ? '1' : '0'); } catch {}
   }, []);
-  const { isDark, toggleTheme } = useTheme();
+  const { isDark, themeMode, setThemeMode, toggleTheme } = useTheme();
   const [auth, setAuth] = useState(() => {
     const guestToken = sessionStorage.getItem('couch-guest-token');
     if (guestToken !== null) return { guestToken };
@@ -1093,9 +1100,10 @@ function Session() {
     } finally { setSending(false); }
   }
 
-  const openSettings = useCallback(() => {
+  const [settingsScreen, setSettingsScreen] = useState('root');
+  const openSettings = useCallback((initialScreen = 'root') => {
     if (isGuest) return;
-    setSelected(null); setView('options'); setPage(1); setError('');
+    setSelected(null); setSettingsScreen(typeof initialScreen === 'string' ? initialScreen : 'root'); setView('options'); setPage(1); setError('');
   }, [isGuest]);
   const list = view === 'inbox' ? inbox : items;
   const isInbox = view === 'inbox';
@@ -1129,7 +1137,7 @@ function Session() {
         </button> : <button className={`connection ${computer && !reconnecting ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{reconnecting ? 'Reconnecting…' : computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button>}<button type="button" className="theme-toggle" aria-label="Dark mode" aria-pressed={isDark} title={isDark ? 'Switch to light mode' : 'Switch to dark mode'} onClick={toggleTheme}><Icon name={isDark ? 'sun' : 'moon'} size={17}/></button></div></header>
     <main>
       {reconnecting && !selected && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}
-      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage showAdvanced={showAdvanced} toggleAdvanced={toggleAdvanced} api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches} deviceStatus={deviceStatus} onForget={forget} onDisconnect={disconnect} onOpenInbox={() => changeView('inbox')}/> : view === 'torrents' ? <DownloadsPage showAdvanced={showAdvanced} api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
+      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage initialScreen={settingsScreen} showAdvanced={showAdvanced} toggleAdvanced={toggleAdvanced} api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches} deviceStatus={deviceStatus} computer={computer} themeMode={themeMode} onThemeModeChange={setThemeMode} onForget={forget} onDisconnect={disconnect} onOpenInbox={() => changeView('inbox')}/> : view === 'torrents' ? <DownloadsPage showAdvanced={showAdvanced} api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
       {view === 'discover' ? <>
         <form className="search" onSubmit={e => { e.preventDefault(); searchRef.current?.blur(); setSearchQuery(query.trim()); setPage(1); setCatalogRefresh(r => r + 1); }}><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="Search movies and TV shows…" aria-label="Search movies and TV shows" enterKeyHint="search" maxLength={200}/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); setSearchQuery(''); setPage(1); }}><Icon name="close" size={17}/></button>}<button className="search-submit" aria-label="Search">Search<Icon name="arrow" size={18}/></button></form>
         <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => { setKind(value); setFilters(current => ({ ...current, genre: '' })); setPage(1); }}>{label}</button>)}</div><label className="sort"><span>Sort by</span><select aria-label="Sort results" aria-describedby={sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) ? 'catalog-sort-scope' : undefined} value={sort} onChange={e => { setSort(e.target.value); setPage(1); }}><option value="popular">Catalog order</option><option value="rating">{kind === 'movie' && !searchQuery ? 'Top rated' : 'Rating (loaded)'}</option><option value="newest">{kind === 'movie' && !searchQuery ? 'Newest release' : 'Year (loaded)'}</option></select></label></div>
@@ -1156,7 +1164,7 @@ function Session() {
             ].filter(Boolean).join(' · ')}</p>}
           </div>
           <div className="inbox-header-actions">
-            {deviceStatus?.guestInvitesAvailable === true && <CreateSuggestionLink api={api} Dialog={Dialog} onManageLinks={openSettings}/>}
+            {deviceStatus?.guestInvitesAvailable === true && <CreateSuggestionLink api={api} Dialog={Dialog} onManageLinks={() => openSettings('access')}/>}
             <button type="button" className="secondary inbox-refresh" aria-label="Refresh inbox" title="Refresh" disabled={loading || Boolean(removingReceipt)} onClick={() => setInboxRefresh(r => r + 1)}><Icon name="refresh" size={17}/></button>
           </div>
         </div>
