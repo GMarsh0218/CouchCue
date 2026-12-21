@@ -58,13 +58,4 @@
 .device-row > * { min-width: 0; }
 .paired-devices p:not(.error-text) { color: var(--muted); margin: 5px 0; font-size: 14px; }
 
-.guest-invites .guest-form { max-width: 440px; }
-.guest-invites small { color: var(--muted); line-height: 1.5; }
-.invite-created {
-  padding: 16px;
-  border-radius: 8px;
-  border: 1px solid var(--border-card);
-  background: var(--surface-hover);
-}
-.invite-url-row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
-.invite-url-row input { flex: 1 1 240px; }
+.guest-invites-actions { margin: 12px 0 4px; }

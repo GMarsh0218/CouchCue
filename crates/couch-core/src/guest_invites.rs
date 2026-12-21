@@ -126,10 +126,7 @@ impl GuestInviteStore {
         // Serialize mutations with the DB lock. Release the entries lock before writing last-seen timestamps.
         let db = self.db.lock();
         if self.entries.lock().len() >= 50 {
-            return Err(
-                "Revoke a suggestion link in Settings on the computer before adding another."
-                    .into(),
-            );
+            return Err("Revoke a suggestion link in Settings before adding another.".into());
         }
         let cleaned: String = label.chars().filter(|c| !c.is_control()).collect();
         let label: String = cleaned.trim().chars().take(60).collect();
@@ -251,7 +248,7 @@ mod tests {
         }
         assert_eq!(
             store.create("Overflow").unwrap_err(),
-            "Revoke a suggestion link in Settings on the computer before adding another."
+            "Revoke a suggestion link in Settings before adding another."
         );
         store.revoke(&first.invite_id).unwrap();
         store.create("Replacement").unwrap();

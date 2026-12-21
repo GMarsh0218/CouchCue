@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
 import './style.css';
 import { OptionsPage, MoveTorrent } from './FolderOptions';
+import { CreateSuggestionLink } from './GuestInvites';
 import RescueReleaseDialog from './RescueReleaseDialog';
 import ReleasePicker from './ReleasePicker';
 
@@ -170,6 +171,28 @@ function LibraryBadge({ match, detail = false }) {
     ' · ' + (seasons.length === 1 ? (seasons[0] === 0 ? 'Specials' : 'Season ' + seasons[0]) : 'Seasons ' + seasons.join(', '))}</span>;
 }
 
+function formatShortDate(value, { relative = false, savedPrefix = false } = {}) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  const sameDay = date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
+  if (sameDay) {
+    if (savedPrefix) return 'Saved today';
+    if (relative) {
+      const diffMins = Math.floor((now.getTime() - date.getTime()) / 60000);
+      if (diffMins >= 0 && diffMins < 1) return 'Just now';
+      if (diffMins >= 1 && diffMins < 60) return `${diffMins}m ago`;
+      if (diffMins >= 60 && diffMins < 1440) return `${Math.floor(diffMins / 60)}h ago`;
+    }
+    return 'Today';
+  }
+  const sameYear = date.getFullYear() === now.getFullYear();
+  const label = date.toLocaleDateString(undefined, sameYear
+    ? { month: 'short', day: 'numeric' }
+    : { month: 'short', day: 'numeric', year: 'numeric' });
+  return savedPrefix ? `Saved ${label}` : label;
+}
+
 const MediaCard = React.memo(function MediaCard({ item, match, index, isInbox, onOpen, onRemove, removingReceipt }) {
   const removing = Boolean(removingReceipt);
   const isRemovingThis = removingReceipt === item.receiptId;
@@ -179,17 +202,20 @@ const MediaCard = React.memo(function MediaCard({ item, match, index, isInbox, o
         <Poster item={item} variant="card" priority={index < 6}/>
         <span className="type-pill">{item.kind === 'tv' ? 'SERIES' : 'FILM'}</span>
         {item.rating > 0 && <span className="rating"><span>★</span> {Number(item.rating).toFixed(1)}</span>}
-        <span className="poster-action">{isInbox ? 'View selection' : 'Take a closer look'}<Icon name="arrow" size={17}/></span>
+        <span className="poster-action">{isInbox ? 'View details' : 'Take a closer look'}<Icon name="arrow" size={17}/></span>
       </div>
       <div className="card-meta">
         <h3>{item.title}</h3>
         <p>{item.year || 'Year unknown'}<span>·</span>{item.genres?.[0] || (item.kind === 'tv' ? 'TV series' : 'Movie')}</p>
         <LibraryBadge match={match}/>
         {item.season && <small className="inbox-season">{seasonLabel(item.season)}</small>}
-        {isInbox && <><small>Saved {new Date(item.receivedAt).toLocaleString()}</small>{item.handlerWarning && <small className="error-text handler-warning">{item.handlerWarning}</small>}</>}
+        {isInbox && item.handlerWarning && <small className="error-text handler-warning">{item.handlerWarning}</small>}
       </div>
     </button>
-    {isInbox && <button className="text-button inbox-remove" disabled={removing || !item.receiptId} aria-label={`Remove ${item.title}${item.season ? ` — ${seasonLabel(item.season)}` : ''} from saved list`} onClick={() => onRemove(item)}>{isRemovingThis ? 'Removing…' : 'Remove from saved list'}</button>}
+    {isInbox && <div className="inbox-card-foot">
+      {item.receivedAt && <small className="inbox-card-date">{formatShortDate(item.receivedAt, { savedPrefix: true })}</small>}
+      <button type="button" className="inbox-remove" disabled={removing || !item.receiptId} aria-label={`Remove ${item.title}${item.season ? ` — ${seasonLabel(item.season)}` : ''} from Inbox`} onClick={() => onRemove(item)}>{isRemovingThis ? 'Removing…' : 'Remove'}</button>
+    </div>}
   </div>;
 });
 
@@ -1001,7 +1027,7 @@ function Session() {
         return;
       }
       setInbox(entries => entries.filter(entry => entry.receiptId !== item.receiptId));
-      setInboxMessage(`${item.title}${item.season ? ` — ${seasonLabel(item.season)}` : ''} removed from saved list.`);
+      setInboxMessage(`${item.title}${item.season ? ` — ${seasonLabel(item.season)}` : ''} removed from Inbox.`);
       setInboxRefresh(r => r + 1);
     } catch (err) { setInboxError(err.message); }
     finally { setRemovingReceipt(''); }
@@ -1084,8 +1110,6 @@ function Session() {
 
   const pending = deviceStatus?.pendingSuggestionsCount || 0;
   const badge = pending > 0 && <span className="nav-badge">{pending}</span>;
-  const manageLinks = canManageFolders && deviceStatus?.guestInvitesAvailable === true &&
-    <button className="text-button" onClick={openSettings}>Manage suggestion links</button>;
 
   if (isGuest && (guestRevoked || !connected || !guestName)) return <main>
     <section className="guest-entry connect-empty">
@@ -1105,7 +1129,7 @@ function Session() {
         </button> : <button className={`connection ${computer && !reconnecting ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{reconnecting ? 'Reconnecting…' : computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button>}<button type="button" className="theme-toggle" aria-label="Dark mode" aria-pressed={isDark} title={isDark ? 'Switch to light mode' : 'Switch to dark mode'} onClick={toggleTheme}><Icon name={isDark ? 'sun' : 'moon'} size={17}/></button></div></header>
     <main>
       {reconnecting && !selected && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}
-      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage showAdvanced={showAdvanced} toggleAdvanced={toggleAdvanced} api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches} deviceStatus={deviceStatus} onForget={forget} onDisconnect={disconnect}/> : view === 'torrents' ? <DownloadsPage showAdvanced={showAdvanced} api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
+      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage showAdvanced={showAdvanced} toggleAdvanced={toggleAdvanced} api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches} deviceStatus={deviceStatus} onForget={forget} onDisconnect={disconnect} onOpenInbox={() => changeView('inbox')}/> : view === 'torrents' ? <DownloadsPage showAdvanced={showAdvanced} api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
       {view === 'discover' ? <>
         <form className="search" onSubmit={e => { e.preventDefault(); searchRef.current?.blur(); setSearchQuery(query.trim()); setPage(1); setCatalogRefresh(r => r + 1); }}><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="Search movies and TV shows…" aria-label="Search movies and TV shows" enterKeyHint="search" maxLength={200}/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); setSearchQuery(''); setPage(1); }}><Icon name="close" size={17}/></button>}<button className="search-submit" aria-label="Search">Search<Icon name="arrow" size={18}/></button></form>
         <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => { setKind(value); setFilters(current => ({ ...current, genre: '' })); setPage(1); }}>{label}</button>)}</div><label className="sort"><span>Sort by</span><select aria-label="Sort results" aria-describedby={sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) ? 'catalog-sort-scope' : undefined} value={sort} onChange={e => { setSort(e.target.value); setPage(1); }}><option value="popular">Catalog order</option><option value="rating">{kind === 'movie' && !searchQuery ? 'Top rated' : 'Rating (loaded)'}</option><option value="newest">{kind === 'movie' && !searchQuery ? 'Newest release' : 'Year (loaded)'}</option></select></label></div>
@@ -1122,26 +1146,62 @@ function Session() {
         </div>
         {searchQuery && <div className="section-heading"><h2>Results for “{searchQuery}”</h2></div>}
         {sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) && <p id="catalog-sort-scope" className="catalog-sort-note" style={{ fontSize: 12, lineHeight: 1.6, margin: '-8px 0 22px' }}>{kind === 'movie' ? 'Movie search results are sorted within the results loaded so far. Load more to compare more titles.' : 'TV titles are sorted within the results loaded so far. Load more to compare more titles.'}</p>}
-      </> : <section className="inbox-intro"><div className="section-heading"><h1 ref={inboxHeading} tabIndex={-1}>Inbox: your saved list</h1><button className="text-button" disabled={loading || Boolean(removingReceipt)} onClick={() => setInboxRefresh(r => r + 1)}>Refresh inbox <Icon name="arrow" size={16}/></button></div><p>Save titles and seasons here for later. Saving does not start a download.</p><p>Showing the newest 50 unique saved titles and seasons. Remove an entry to clear it from this list; downloads and files are kept.</p><p role="status">{loading ? 'Loading saved list…' : `${inbox.length} of up to 50 entries shown.`} {inboxMessage}</p>{!suggestions.length && manageLinks}{inboxError && <p className="error-text" role="alert">{inboxError}</p>}</section>}
+      </> : <section className="inbox-header">
+        <div className="inbox-header-row">
+          <div className="inbox-header-title">
+            <h1 ref={inboxHeading} tabIndex={-1}>Inbox</h1>
+            {(loading || suggestions.length > 0 || inbox.length > 0) && <p className="inbox-summary">{loading && !suggestions.length && !inbox.length ? 'Loading…' : [
+              suggestions.length > 0 ? `${suggestions.length} ${suggestions.length === 1 ? 'suggestion' : 'suggestions'}` : '',
+              inbox.length > 0 ? `${inbox.length} saved` : '',
+            ].filter(Boolean).join(' · ')}</p>}
+          </div>
+          <div className="inbox-header-actions">
+            {deviceStatus?.guestInvitesAvailable === true && <CreateSuggestionLink api={api} Dialog={Dialog} onManageLinks={openSettings}/>}
+            <button type="button" className="secondary inbox-refresh" aria-label="Refresh inbox" title="Refresh" disabled={loading || Boolean(removingReceipt)} onClick={() => setInboxRefresh(r => r + 1)}><Icon name="refresh" size={17}/></button>
+          </div>
+        </div>
+        {inboxMessage && <p className="inbox-status" role="status">{inboxMessage}</p>}
+        {inboxError && <p className="error-text inbox-alert" role="alert">{inboxError}</p>}
+      </section>}
       <>
         {warnings.length > 0 && <div className="notice" role="status">{warnings.join(' ')} {view === 'discover' && !pageComplete && 'Retry this page to load the missing titles before exploring more.'} <button disabled={loading} onClick={() => setCatalogRefresh(r => r + 1)}>Retry</button> {!isGuest && <button onClick={openSettings}>Open settings</button>}</div>}
         {error && <div className="notice error" role="alert">{error} <button onClick={() => view === 'inbox' ? setInboxRefresh(r => r + 1) : setCatalogRefresh(r => r + 1)}>Try again</button></div>}
         {isInbox && suggestions.length > 0 && <section className="suggestions-section" aria-label="Pending suggestions">
-          <div className="section-heading"><h2>Suggestions ({suggestions.length} pending)</h2>{manageLinks}</div>
-          <div className="grid">
-            {suggestions.map((item, index) => <article key={item.suggestionId}>
-              <MediaCard item={item} index={index} match={matches[keyOf(item)]} onOpen={openItem}/>
-              <p className="suggestion-meta">Suggested by {item.suggestedBy} · {new Date(item.suggestedAt).toLocaleString()}</p>
-              <div className="suggestion-actions">
-                <button className="primary" disabled={sending} aria-label={`Approve ${item.title} suggested by ${item.suggestedBy}`} onClick={() => openItem(item)}>Approve</button>
-                <button className="secondary" disabled={sending} aria-label={`Deny ${item.title} suggested by ${item.suggestedBy}`} onClick={() => review(item, 'deny')}>Deny</button>
-              </div>
-            </article>)}
+          <div className="inbox-section-head"><h2>Suggestions <span className="inbox-count is-accent">{suggestions.length}</span></h2></div>
+          <div className="suggestion-list">
+            {suggestions.map(item => {
+              const tag = item.season
+                ? seasonLabel(item.season)
+                : item.kind === 'tv'
+                  ? `Series${item.year ? ` · ${item.year}` : ''}`
+                  : `Film${item.year ? ` · ${item.year}` : ''}`;
+              return <article className="suggestion-row" key={item.suggestionId}>
+                <button type="button" className="suggestion-open" onClick={() => openItem(item)}>
+                  <div className="suggestion-thumb"><Poster item={item} variant="card"/></div>
+                  <div className="suggestion-info">
+                    <div className="suggestion-title-line">
+                      <h3>{item.title}</h3>
+                      <span className="suggestion-tag">{tag}</span>
+                      <LibraryBadge match={matches[keyOf(item)]}/>
+                    </div>
+                    <p className="suggestion-meta">
+                      Suggested by <strong>{item.suggestedBy}</strong>
+                      {item.suggestedAt && <> · {formatShortDate(item.suggestedAt, { relative: true })}</>}
+                      {item.rating > 0 && <> · ★ {Number(item.rating).toFixed(1)}</>}
+                    </p>
+                  </div>
+                </button>
+                <div className="suggestion-actions">
+                  <button className="primary" disabled={sending} aria-label={`Approve ${item.title} suggested by ${item.suggestedBy}`} onClick={() => openItem(item)}>Approve</button>
+                  <button className="secondary" disabled={sending} aria-label={`Deny ${item.title} suggested by ${item.suggestedBy}`} onClick={() => review(item, 'deny')}>Deny</button>
+                </div>
+              </article>;
+            })}
           </div>
-          {inbox.length > 0 && <h2>Saved list</h2>}
         </section>}
+        {isInbox && inbox.length > 0 && <div className="inbox-section-head"><h2>Saved <span className="inbox-count">{inbox.length}</span></h2></div>}
         <CatalogGrid list={list} matches={matches} loading={loading} page={page} isInbox={isInbox} onOpen={openItem} onRemove={removeSaved} removingReceipt={removingReceipt}/>
-        {!loading && !error && list.length === 0 && (!isInbox || !suggestions.length) && <div className="empty"><Icon name={view === 'inbox' ? 'inbox' : 'search'} size={32}/><h3>{view === 'inbox' ? 'Your next movie night starts here.' : 'No titles found.'}</h3><p>{view === 'inbox' ? 'Choose a title in Discover and save it to your inbox. Saving does not start a download.' : filtersActive ? (more ? 'No matches on the pages loaded so far. Explore more or change your filters.' : 'Try changing or clearing your filters.') : 'Try another title or switch between movies and TV shows.'}</p></div>}
+        {!loading && !error && list.length === 0 && (!isInbox || !suggestions.length) && <div className="empty"><Icon name={view === 'inbox' ? 'inbox' : 'search'} size={32}/><h3>{view === 'inbox' ? 'Inbox is empty.' : 'No titles found.'}</h3><p>{view === 'inbox' ? 'Save titles from Discover or share a Wi-Fi link for suggestions.' : filtersActive ? (more ? 'No matches on the pages loaded so far. Explore more or change your filters.' : 'Try changing or clearing your filters.') : 'Try another title or switch between movies and TV shows.'}</p></div>}
         {view === 'discover' && more && !error && <div className="load-more"><button className="secondary" disabled={loading || !pageComplete} onClick={() => { if (!loading && pageComplete) setPage(p => p + 1); }}>{loading ? 'Finding more…' : 'Explore more'}<Icon name="arrow" size={18}/></button></div>}
       </>
       </>}
@@ -1218,7 +1278,7 @@ function Session() {
                 <button className="disconnect" disabled={sending || downloadSending} onClick={() => review(selected, 'deny')}>Deny suggestion</button>
               </>}
           {sendError && <p className="error-text" role="alert">{sendError}</p>}
-        </div> : <div className="send-box"><button className="secondary full" disabled={(selected.kind === 'movie' && selected.receiptId && (selected.source === 'yts' || !selected.source)) || sending || sent || downloadSending || (selected.kind === 'tv' && (seasonsLoading || (seasonId && !seasons.some(s => s.id === seasonId))))} onClick={send}><Icon name={sent ? 'check' : 'inbox'} size={19}/>{sent ? 'Saved to inbox.' : sending ? 'Saving…' : 'Save to inbox'}</button>{selected.kind === 'movie' && selected.receiptId && (selected.source === 'yts' || !selected.source) && <p>To save this movie again, find its current listing in Discover.</p>}<small>Saves this selection in your inbox for later. Saving does not start a download. The inbox shows the newest 50 unique titles and seasons.</small>{sendError && <p className="error-text" role="alert">{sendError}</p>}{sendWarning && <p className="error-text" role="status">{sendWarning}</p>}</div>}
+        </div> : <div className="send-box"><button className="secondary full" disabled={(selected.kind === 'movie' && selected.receiptId && (selected.source === 'yts' || !selected.source)) || sending || sent || downloadSending || (selected.kind === 'tv' && (seasonsLoading || (seasonId && !seasons.some(s => s.id === seasonId))))} onClick={send}><Icon name={sent ? 'check' : 'inbox'} size={19}/>{sent ? 'Saved to inbox.' : sending ? 'Saving…' : 'Save to inbox'}</button>{selected.kind === 'movie' && selected.receiptId && (selected.source === 'yts' || !selected.source) && <p>To save this movie again, find its current listing in Discover.</p>}<small>Saves to Inbox for later without downloading. Keeps the newest 50.</small>{sendError && <p className="error-text" role="alert">{sendError}</p>}{sendWarning && <p className="error-text" role="status">{sendWarning}</p>}</div>}
       </>}
     </div></Dialog>}
   </>;

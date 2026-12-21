@@ -1246,7 +1246,7 @@ impl AppBackend {
             Err(_) => (
                 None,
                 Some(
-                    "Connect this computer to Wi-Fi or Ethernet and refresh to share links on your home network."
+                    "Connect the computer to Wi-Fi or Ethernet and refresh to share links on your home network."
                         .to_string(),
                 ),
             ),
@@ -2036,7 +2036,6 @@ async fn dispatch_request(
 }
 
 const GUEST_FORBIDDEN: &str = "This action is not available with a suggestion link.";
-const MANAGE_INVITES: &str = "Manage suggestion links on the server PC.";
 
 fn guest_allowed(method: &Method, path: &str) -> bool {
     match *method {
@@ -2172,8 +2171,8 @@ async fn handle_api_get(
 ) -> Result<Value, ApiFailure> {
     match path {
         "/api/invites" => {
-            if !can_manage {
-                return Err(ApiFailure::Forbidden(MANAGE_INVITES.into()));
+            if matches!(auth, AuthContext::Guest(_)) {
+                return Err(ApiFailure::Forbidden(GUEST_FORBIDDEN.into()));
             }
             let (lan_base_url, lan_error) = state.lan_endpoint();
             Ok(json!({
@@ -2479,6 +2478,24 @@ async fn handle_post(
     }
 }
 
+fn encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            )
+        {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 async fn handle_api_post(
     state: &Arc<AppBackend>,
     path: &str,
@@ -2487,8 +2504,8 @@ async fn handle_api_post(
     auth: AuthContext,
 ) -> Result<Value, ApiFailure> {
     match path {
-        "/api/invites" | "/api/invites/revoke" if !can_manage => {
-            Err(ApiFailure::Forbidden(MANAGE_INVITES.into()))
+        "/api/invites" | "/api/invites/revoke" if matches!(auth, AuthContext::Guest(_)) => {
+            Err(ApiFailure::Forbidden(GUEST_FORBIDDEN.into()))
         }
         "/api/invites" => {
             let label = match payload.get("label") {
@@ -2500,16 +2517,45 @@ async fn handle_api_post(
                     ));
                 }
             };
+            let prefill_name: String = label
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(40)
+                .collect();
             let store = state.guest_invites.clone();
             let (record, token) = tokio::task::spawn_blocking(move || store.create(&label))
                 .await
                 .map_err(|e| ApiFailure::Internal(e.to_string()))?
                 .map_err(ApiFailure::BadRequest)?;
             let (lan_base_url, lan_error) = state.lan_endpoint();
+            let share_url = lan_base_url.as_ref().map(|base| {
+                let base = base.trim_end_matches('/');
+                if prefill_name.is_empty() {
+                    format!("{base}/#suggest={token}")
+                } else {
+                    format!(
+                        "{base}/#suggest={token}&name={}",
+                        encode_uri_component(&prefill_name)
+                    )
+                }
+            });
+            let (qr_bits, qr_error) = match share_url.as_deref() {
+                Some(url) => match encode_qr_bits(url) {
+                    Ok(bits) => (Some(bits), None),
+                    Err(err) => (None, Some(err)),
+                },
+                None => (None, None),
+            };
             let mut response = json!(record);
             response["token"] = Value::String(token);
             response["lanBaseUrl"] = json!(lan_base_url);
             response["lanError"] = json!(lan_error);
+            response["shareUrl"] = json!(share_url);
+            response["qrBits"] = json!(qr_bits);
+            response["qrError"] = json!(qr_error);
             Ok(response)
         }
         "/api/invites/revoke" => {
@@ -4013,7 +4059,7 @@ mod hot_path_tests {
     }
 
     #[tokio::test]
-    async fn suggestion_links_are_managed_locally_and_only_reveal_tokens_once() {
+    async fn suggestion_links_can_be_managed_by_connected_owners_and_only_reveal_tokens_once() {
         let tmp = tempfile::tempdir().unwrap();
         let mut opts = ServerOptions::for_root(tmp.path().to_owned());
         opts.bind_host = "127.0.0.1".into();
@@ -4031,58 +4077,90 @@ mod hot_path_tests {
             ("invites", Some(json!({}))),
             ("invites/revoke", Some(json!({}))),
         ] {
-            assert_eq!(
-                device_request(state, true, token, path, body, 403).await["error"],
-                MANAGE_INVITES
-            );
+            let req = match body {
+                Some(body) => Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/{path}"))
+                    .body(Body::from(body.to_string())),
+                None => Request::builder()
+                    .uri(format!("/api/{path}"))
+                    .body(Body::empty()),
+            }
+            .unwrap();
+            let resp = dispatch_request(
+                State(state.clone()),
+                ConnectInfo("192.0.2.9:1234".parse().unwrap()),
+                req,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
         }
         for bad in [
             json!({"label":5}),
             json!({"other":true}),
             json!({"label":"x","extra":0}),
         ] {
-            device_request(state, false, None, "invites", Some(bad), 400).await;
+            device_request(state, true, token, "invites", Some(bad), 400).await;
         }
-        let link = device_request(
-            state,
-            false,
-            token,
-            "invites",
-            Some(json!({"label":" Family\n "})),
-            200,
-        )
-        .await;
-        assert_eq!(link["lanBaseUrl"], lan);
-        assert_eq!(link["lanError"], Value::Null);
-        let guest = Some(("x-guest-token", link["token"].as_str().unwrap()));
-        let listed = device_request(state, false, None, "invites", None, 200).await;
-        assert_eq!(listed["lanBaseUrl"], lan);
-        assert!(listed["lanError"].is_null());
-        assert_eq!(listed["items"][0].as_object().unwrap().len(), 4);
-        assert_eq!(listed["items"][0]["inviteId"], link["inviteId"]);
-        assert_eq!(listed["items"][0]["label"], "Family");
-        assert!(!listed.to_string().contains(guest.unwrap().1));
-        api_request(state, true, guest, "status", None, 200).await;
-        for bad in [
-            json!({"inviteId":"bad"}),
-            json!({"inviteId":link["inviteId"],"extra":true}),
-        ] {
-            device_request(state, false, None, "invites/revoke", Some(bad), 400).await;
+        for (remote, cred) in [(true, token), (true, None), (false, None)] {
+            let link = device_request(
+                state,
+                remote,
+                cred,
+                "invites",
+                Some(json!({"label":" Family Room\n "})),
+                200,
+            )
+            .await;
+            assert_eq!(link["lanBaseUrl"], lan);
+            assert_eq!(link["lanError"], Value::Null);
+            let guest_token = link["token"].as_str().unwrap();
+            assert_eq!(
+                link["shareUrl"],
+                format!("{lan}/#suggest={guest_token}&name=Family%20Room")
+            );
+            let qr_bits = link["qrBits"].as_str().unwrap();
+            let qr_side = (qr_bits.len() as f64).sqrt().round() as usize;
+            assert!(qr_side >= 21 && qr_side * qr_side == qr_bits.len());
+            assert!(qr_bits.bytes().all(|b| b == b'0' || b == b'1'));
+            assert_eq!(link["qrError"], Value::Null);
+            let guest = Some(("x-guest-token", guest_token));
+            let listed = device_request(state, remote, cred, "invites", None, 200).await;
+            assert_eq!(listed["lanBaseUrl"], lan);
+            assert!(listed["lanError"].is_null());
+            assert_eq!(listed["items"][0].as_object().unwrap().len(), 4);
+            assert_eq!(listed["items"][0]["inviteId"], link["inviteId"]);
+            assert_eq!(listed["items"][0]["label"], "Family Room");
+            assert!(!listed.to_string().contains(guest_token));
+            assert!(!listed.to_string().contains(qr_bits));
+            api_request(state, true, guest, "status", None, 200).await;
+            for bad in [
+                json!({"inviteId":"bad"}),
+                json!({"inviteId":link["inviteId"],"extra":true}),
+            ] {
+                device_request(state, remote, cred, "invites/revoke", Some(bad), 400).await;
+            }
+            let revoked = device_request(
+                state,
+                remote,
+                cred,
+                "invites/revoke",
+                Some(json!({"inviteId":link["inviteId"]})),
+                200,
+            )
+            .await;
+            assert_eq!(revoked, json!({"revoked":true,"inviteId":link["inviteId"]}));
+            assert_eq!(
+                api_request(state, true, guest, "status", None, 401).await,
+                json!({"code":"guest_revoked","error":"This suggestion link is no longer active. Ask the host for a new link."})
+            );
         }
-        let revoked = device_request(
-            state,
-            false,
-            None,
-            "invites/revoke",
-            Some(json!({"inviteId":link["inviteId"]})),
-            200,
-        )
-        .await;
-        assert_eq!(revoked, json!({"revoked":true,"inviteId":link["inviteId"]}));
+        let unnamed = device_request(state, true, token, "invites", Some(json!({})), 200).await;
         assert_eq!(
-            api_request(state, true, guest, "status", None, 401).await,
-            json!({"code":"guest_revoked","error":"This suggestion link is no longer active. Ask the host for a new link."})
+            unnamed["shareUrl"],
+            format!("{lan}/#suggest={}", unnamed["token"].as_str().unwrap())
         );
+        assert!(unnamed["qrBits"].as_str().is_some_and(|b| b.len() >= 441));
         server.shutdown().await;
 
         opts.phone_host = None;
@@ -4097,6 +4175,8 @@ mod hot_path_tests {
         )
         .await;
         assert!(link["lanBaseUrl"].is_null());
+        assert!(link["shareUrl"].is_null());
+        assert!(link["qrBits"].is_null());
         assert_eq!(link["lanError"], json!(server.phone_error));
         assert!(link["lanError"].as_str().unwrap().contains("localhost"));
         server.shutdown().await;

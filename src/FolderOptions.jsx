@@ -12,7 +12,7 @@ function TMDBLogo() {
 const settingsTabs = [['connections', 'Connections'], ['folders', 'Folders'], ['downloads', 'Downloads'], ['credits', 'Credits']];
 
 const defaults = { tvFolder: '', moviesFolder: '', downloadFolder: '', downloadLimitKiB: 0, uploadLimitKiB: 0, maxDownloads: 3, seedingMode: 'ratio', seedRatio: 1 };
-export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolders = false, onIntegrationsChanged, deviceStatus, onForget, onDisconnect }) {
+export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolders = false, onIntegrationsChanged, deviceStatus, onForget, onDisconnect, onOpenInbox }) {
   const [tab, setTab] = useState('connections');
   function tabKeyDown(event, index) {
     let next;
@@ -69,7 +69,7 @@ export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolder
     <div role="tabpanel" id="settings-panel-connections" aria-labelledby="settings-tab-connections" hidden={tab !== 'connections'} tabIndex={0}>
       <IntegrationSettings api={api} canManageIntegrations={canManageFolders} onSaved={onIntegrationsChanged}/>
       {deviceStatus?.devicePairingAvailable && <PairedDevices api={api} status={deviceStatus} onForget={onForget} onDisconnect={onDisconnect}/>}
-      {tab === 'connections' && deviceStatus?.guestInvitesAvailable === true && <GuestInvites api={api} canManageFolders={canManageFolders}/>}
+      {tab === 'connections' && deviceStatus?.guestInvitesAvailable === true && <GuestInvites api={api} onOpenInbox={onOpenInbox}/>}
     </div>
     <div className="settings-credits" role="tabpanel" id="settings-panel-credits" aria-labelledby="settings-tab-credits" hidden={tab !== 'credits'} tabIndex={0}>
       <h3>Credits</h3>

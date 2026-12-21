@@ -4,9 +4,10 @@ const movie = { source: 'tmdb', kind: 'movie', id: '1', title: 'Moonrise', year:
 const show = { source: 'tvmaze', kind: 'tv', id: '2', title: 'River' };
 const date = '2026-01-01T12:00:00Z';
 const lanBaseUrl = 'http://192.168.1.10:8080';
+const sampleQrBits = '10'.repeat(220) + '1';
 const button = (page, name) => page.getByRole('button', { name, exact: true });
 
-async function setup(page, { revoked, failApproval, long, phone, offline, duplicate, tv, conflict, expiredRelease, approvalFalse, coordinated, gate, warnings } = {}) {
+async function setup(page, { revoked, failApproval, long, phone, pairingCode, offline, duplicate, tv, conflict, expiredRelease, approvalFalse, coordinated, gate, warnings } = {}) {
   const calls = [];
   const items = duplicate ? [{ ...movie, receiptId: 'saved', receivedAt: date }] : [];
   const invites = [];
@@ -15,7 +16,10 @@ async function setup(page, { revoked, failApproval, long, phone, offline, duplic
     title: long ? 'Moonrise'.repeat(20) : movie.title, suggestedBy: long ? 'W'.repeat(40) : name
   }));
   if (tv) Object.assign(suggestions[0], show, { season: { id: '20', number: 1 } });
-  await page.addInitScript(() => localStorage.setItem('couch-device-token', 'owner-test'));
+  await page.addInitScript(useCode => {
+    if (useCode) sessionStorage.setItem('couch-code', 'code-123');
+    else localStorage.setItem('couch-device-token', 'owner-test');
+  }, Boolean(pairingCode));
   await page.route('https://**/*', route => route.abort());
   await page.route('**/api/**', async route => {
     const req = route.request();
@@ -66,7 +70,13 @@ async function setup(page, { revoked, failApproval, long, phone, offline, duplic
     if (path === 'invites' && body) {
       const invite = { inviteId: String(invites.length), label: body.label || 'Guest', createdAt: date, lastSeenAt: null };
       invites.push(invite);
-      return reply({ ...invite, lanBaseUrl, token: long ? 'a'.repeat(128) : 'tok123' });
+      const token = long ? 'a'.repeat(128) : 'tok123';
+      const suffix = body.label ? `&name=${encodeURIComponent(body.label)}` : '';
+      return reply({
+        ...invite, lanBaseUrl, token,
+        shareUrl: `${lanBaseUrl}/#suggest=${token}${suffix}`,
+        qrBits: sampleQrBits, qrError: null
+      });
     }
     if (path === 'invites') return reply({ items: invites, lanBaseUrl: offline ? null : lanBaseUrl });
     if (path === 'invites/revoke') {
@@ -149,8 +159,8 @@ test('revoked links clear guest credentials and preserve pairing', async ({ page
 async function download(page) {
   await page.goto('/');
   await button(page, 'Inbox 3').click();
-  await expect(page.getByText('Suggestions (3 pending)')).toBeVisible();
-  await expect(page.getByText('Your next movie night starts here.')).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: /^Suggestions 3$/ })).toBeVisible();
+  await expect(page.getByText('Inbox is empty.')).toHaveCount(0);
   await button(page, 'Approve Moonrise suggested by Alex').click();
   await expect(page.getByRole('dialog').getByText('Suggested by Alex')).toBeVisible();
   await page.getByRole('radio').click();
@@ -165,13 +175,13 @@ test('owner approves by downloading or saving and denies a suggestion', async ({
   await expect(button(page, 'Inbox 2')).toBeVisible();
   await button(page, 'Approve Moonrise suggested by Jo').click();
   await button(page, 'Approve and save for later').click();
-  await expect(button(page, 'Remove Moonrise from saved list')).toBeVisible();
+  await expect(button(page, 'Remove Moonrise from Inbox')).toBeVisible();
   await expect(button(page, 'Inbox 1')).toBeVisible();
   await button(page, 'Deny Moonrise suggested by Lee').click();
   await expect(button(page, 'Inbox')).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Inbox: your saved list' })).toBeFocused();
+  await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeFocused();
   await expect(page.getByText(/suggestion from Lee denied/)).toBeVisible();
-  await expect(button(page, 'Manage suggestion links')).toBeVisible();
+  await expect(button(page, 'Share link')).toBeVisible();
   expect(calls.filter(call => call.path.startsWith('suggestions/')).map(({ path, body }) => [path, body])).toEqual([
     ['suggestions/approve', { suggestionId: '0', saveToInbox: false }],
     ['suggestions/approve', { suggestionId: '1', saveToInbox: true }],
@@ -188,57 +198,119 @@ test('approval retries independently after download succeeds', async ({ page }) 
   expect(calls.filter(call => call.path === 'downloads')).toHaveLength(1);
 });
 
-test('create, copy, revoke and hide full LAN links after leaving Connections', async ({ page, context }) => {
+test('create in Inbox opens share dialog, shows QR code, copies link, hides after closing, and revokes in Connections', async ({ page, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   const calls = await setup(page);
   await page.goto('/');
-  await button(page, 'Settings').click();
-  await expect(page.getByText('No active suggestion links.')).toBeVisible();
-  await page.getByLabel('Prefill guest name (optional)').fill('Alex Jo');
-  await button(page, 'Create suggestion link').click();
-  const url = page.getByRole('textbox', { name: 'Suggestion link' });
+  await button(page, 'Inbox 3').click();
+  await button(page, 'Share link').click();
+  const shareDialog = page.getByRole('dialog', { name: 'Share a suggestion link' });
+  await expect(shareDialog).toBeVisible();
+  await shareDialog.getByLabel('Guest name (optional)').fill('Alex Jo');
+  await shareDialog.getByRole('button', { name: 'Create link', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Suggestion link QR code' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole('img', { name: 'QR code for suggestion link for Alex Jo' })).toBeVisible();
+  const url = dialog.getByRole('textbox', { name: 'Suggestion link' });
   const expected = lanBaseUrl + '/#suggest=tok123&name=Alex%20Jo';
   await expect(url).toHaveValue(expected);
-  await expect(page.getByText('Last used Never')).toBeVisible();
-  await button(page, 'Copy link').click();
-  await expect(page.getByText('Link copied.')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Copy', exact: true }).click();
+  await expect(dialog.getByText('Link copied.')).toBeVisible();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(expected);
-  page.once('dialog', async dialog => {
-    expect(dialog.message()).toContain('Alex Jo? Anyone using that link will lose access immediately.');
-    await dialog.accept();
+  await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(button(page, 'Share link')).toBeFocused();
+  await expect(page.getByRole('textbox', { name: 'Suggestion link' })).toHaveCount(0);
+  await button(page, 'Share link').click();
+  await shareDialog.getByRole('button', { name: 'Create link', exact: true }).click();
+  await expect(dialog.getByRole('img', { name: 'QR code for suggestion link' })).toBeVisible();
+  await expect(url).toHaveValue(lanBaseUrl + '/#suggest=tok123');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await button(page, 'Share link').click();
+  await shareDialog.getByRole('button', { name: 'Manage active links (2)', exact: true }).click();
+  await expect(page.getByText('Last used Never').first()).toBeVisible();
+  await expect(page.getByLabel('Guest name (optional)')).toHaveCount(0);
+  page.once('dialog', async confirm => {
+    expect(confirm.message()).toContain('Alex Jo? Anyone using that link will lose access immediately.');
+    await confirm.accept();
   });
   await button(page, 'Revoke suggestion link for Alex Jo').click();
-  await expect(url).toHaveCount(0);
-  await button(page, 'Create suggestion link').click();
-  await expect(url).toHaveValue(lanBaseUrl + '/#suggest=tok123');
-  await page.getByRole('tab', { name: 'Credits' }).click();
-  await page.getByRole('tab', { name: 'Connections' }).click();
   await expect(button(page, 'Revoke suggestion link for Guest')).toBeVisible();
-  await expect(url).toHaveCount(0);
   expect(calls.find(call => call.path === 'invites/revoke').body).toEqual({ inviteId: '0' });
+  await button(page, 'Create link in Inbox').click();
+  await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
 });
 
-for (const phone of [true, false]) {
-  test(phone ? 'paired phone cannot manage invites' : 'LAN address required for links', async ({ page }) => {
-    const calls = await setup(page, { phone, offline: true });
+for (const pairingCode of [false, true]) {
+  test(`connected phone (${pairingCode ? 'connection code' : 'paired device'}) creates QR link in Inbox, copies without clipboard API, and revokes in Settings`, async ({ page }) => {
+    await page.setViewportSize({ width: 370, height: 850 });
+    await page.addInitScript(rejectInputCopy => {
+      Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+      let copied = '';
+      window.__copiedText = () => copied;
+      const origExec = document.execCommand?.bind(document);
+      document.execCommand = cmd => {
+        if (cmd === 'copy') {
+          const active = document.activeElement;
+          if (!rejectInputCopy && active?.tagName === 'INPUT' && active.selectionEnd > active.selectionStart) {
+            copied = active.value.slice(active.selectionStart, active.selectionEnd);
+            return true;
+          }
+          const text = window.getSelection()?.toString() || '';
+          if (text) {
+            copied = text;
+            return true;
+          }
+          return false;
+        }
+        return origExec ? origExec(cmd) : false;
+      };
+    }, pairingCode);
+    const calls = await setup(page, { phone: true, pairingCode });
     await page.goto('/');
-    await button(page, 'Settings').click();
-    if (phone) {
-      await expect(page.getByText(/Create and revoke suggestion links/)).toBeVisible();
-      expect(calls.some(call => call.path === 'invites')).toBe(false);
-    } else {
-      await expect(page.getByText(/Wi-Fi or Ethernet/)).toBeVisible();
-      await expect(page.getByLabel('Prefill guest name (optional)')).toBeDisabled();
-      await expect(button(page, 'Create suggestion link')).toBeDisabled();
-      await page.locator('.guest-form').dispatchEvent('submit');
-      expect(calls.filter(call => call.path === 'invites' && call.body)).toHaveLength(0);
-    }
+    await page.locator('.mobile-nav').getByRole('button', { name: /Inbox/ }).click();
+    await button(page, 'Share link').click();
+    const shareDialog = page.getByRole('dialog', { name: 'Share a suggestion link' });
+    await shareDialog.getByLabel('Guest name (optional)').fill('Sam');
+    await shareDialog.getByRole('button', { name: 'Create link', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Suggestion link QR code' });
+    await expect(dialog.getByRole('img', { name: 'QR code for suggestion link for Sam' })).toBeVisible();
+    const expected = lanBaseUrl + '/#suggest=tok123&name=Sam';
+    const url = dialog.getByRole('textbox', { name: 'Suggestion link' });
+    await expect(url).toHaveValue(expected);
+    await dialog.getByRole('button', { name: 'Copy', exact: true }).click();
+    await expect(dialog.getByText('Link copied.')).toBeVisible();
+    expect(await page.evaluate(() => window.__copiedText())).toBe(expected);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(370);
+    await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+    const invitePost = calls.find(call => call.path === 'invites' && call.body);
+    expect(invitePost.headers[pairingCode ? 'x-pairing-code' : 'x-device-token']).toBe(pairingCode ? 'code-123' : 'owner-test');
+    await button(page, 'Share link').click();
+    await shareDialog.getByRole('button', { name: 'Manage active links (1)', exact: true }).click();
+    page.once('dialog', async confirm => { await confirm.accept(); });
+    await button(page, 'Revoke suggestion link for Sam').click();
+    await expect(page.getByText('No active suggestion links.')).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(370);
   });
 }
 
+test('LAN address required for links in Inbox', async ({ page }) => {
+  const calls = await setup(page, { offline: true });
+  await page.goto('/');
+  await button(page, 'Inbox 3').click();
+  await button(page, 'Share link').click();
+  const shareDialog = page.getByRole('dialog', { name: 'Share a suggestion link' });
+  await expect(shareDialog.getByText(/Wi-Fi or Ethernet/)).toBeVisible();
+  await expect(shareDialog.getByLabel('Guest name (optional)')).toBeDisabled();
+  await expect(shareDialog.getByRole('button', { name: 'Create link', exact: true })).toBeDisabled();
+  await shareDialog.locator('.guest-form').dispatchEvent('submit');
+  expect(calls.filter(call => call.path === 'invites' && call.body)).toHaveLength(0);
+});
+
 for (const width of [370, 700, 1280]) {
   for (const theme of ['light', 'dark', 'system']) {
-    test(`long guest names, titles and links fit at ${width}px in ${theme} mode`, async ({ page }) => {
+    test(`long guest names, titles, links and QR dialog fit at ${width}px in ${theme} mode`, async ({ page }) => {
       await page.setViewportSize({ width, height: 850 });
       await page.emulateMedia({ colorScheme: 'dark' });
       if (theme !== 'system') await page.addInitScript(value => localStorage.setItem('couch-theme', value), theme);
@@ -251,12 +323,21 @@ for (const width of [370, 700, 1280]) {
       await page.locator('.guest-badge').click();
       await button(page, 'Leave guest mode').click();
       await button(page, 'Inbox 3').click();
-      await expect(page.getByText('Suggestions (3 pending)')).toBeVisible();
+      await expect(page.getByRole('heading', { name: /^Suggestions 3$/ })).toBeVisible();
       await fits();
-      await button(page, 'Manage suggestion links').click();
-      await page.getByLabel('Prefill guest name (optional)').fill('W'.repeat(40));
-      await button(page, 'Create suggestion link').click();
-      await expect(button(page, 'Copy link')).toBeVisible();
+      await button(page, 'Share link').click();
+      const shareDialog = page.getByRole('dialog', { name: 'Share a suggestion link' });
+      await shareDialog.getByLabel('Guest name (optional)').fill('W'.repeat(40));
+      await shareDialog.getByRole('button', { name: 'Create link', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'Suggestion link QR code' });
+      await expect(dialog.getByRole('img', { name: /QR code/ })).toBeVisible();
+      await expect(dialog.getByRole('button', { name: 'Copy', exact: true })).toBeVisible();
+      expect(await page.evaluate(() => document.querySelector('.dialog').scrollWidth <= document.querySelector('.dialog').clientWidth)).toBe(true);
+      await fits();
+      await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+      await button(page, 'Share link').click();
+      await shareDialog.getByRole('button', { name: 'Manage active links (1)', exact: true }).click();
+      await expect(button(page, 'Revoke suggestion link for ' + 'W'.repeat(40))).toBeVisible();
       await fits();
     });
   }
@@ -307,7 +388,7 @@ for (const conflict of [409, 0]) {
       await expect(page.getByRole('dialog').getByText('Approved and added to downloads.')).toBeVisible();
       await page.keyboard.press('Escape');
     }
-    await expect(page.getByRole('heading', { name: 'Inbox: your saved list' })).toBeFocused();
+    await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeFocused();
     await expect(button(page, 'Inbox 2')).toBeVisible();
     await expect.poll(() => calls.filter(call => call.path === 'inbox').length).toBe(2);
     expect(calls.find(call => call.path === 'downloads').body.suggestionId).toBe('0');
@@ -332,7 +413,7 @@ test('save uses the chosen TV season and locks download controls', async ({ page
   await expect(button(page, 'Download 1080p')).toBeDisabled();
   await expect(button(page, 'Deny suggestion')).toBeDisabled();
   release();
-  await expect(page.getByRole('heading', { name: 'Inbox: your saved list' })).toBeFocused();
+  await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeFocused();
   expect(calls.find(call => call.path === 'suggestions/approve').body)
     .toEqual({ suggestionId: '0', saveToInbox: true, seasonId: '21' });
 });
@@ -378,7 +459,7 @@ test('switching a TV season suggestion to All seasons sends seasonId null', asyn
   await button(page, 'Approve River suggested by Alex').click();
   await page.locator('#season-select').selectOption('');
   await button(page, 'Approve and save for later').click();
-  await expect(page.getByRole('heading', { name: 'Inbox: your saved list' })).toBeFocused();
+  await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeFocused();
   expect(calls.find(call => call.path === 'suggestions/approve').body)
     .toEqual({ suggestionId: '0', saveToInbox: true, seasonId: null });
 });
