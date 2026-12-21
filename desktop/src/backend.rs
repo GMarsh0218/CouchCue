@@ -6,9 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use couch_core::{
-    EmbeddedServer, ServerOptions, resolve_runtime_paths, validate_pairing_code,
-};
+use couch_core::{EmbeddedServer, ServerOptions, resolve_runtime_paths, validate_pairing_code};
 
 use crate::api::validate_desktop_origin;
 use crate::win32::preferred_phone_host;
@@ -290,7 +288,10 @@ mod tests {
         }
         std::fs::write(dir.join(".env"), "BIND_HOST=192.0.2.10\n").unwrap();
         let err = BackendProcess::resolve_options(dir.clone()).unwrap_err();
-        assert!(err.contains("0.0.0.0 or 127.0.0.1"), "unexpected err: {err}");
+        assert!(
+            err.contains("0.0.0.0 or 127.0.0.1"),
+            "unexpected err: {err}"
+        );
 
         for k in keys {
             unsafe {
@@ -299,7 +300,10 @@ mod tests {
         }
         std::fs::write(dir.join(".env"), "BIND_HOST=::1\n").unwrap();
         let err = BackendProcess::resolve_options(dir.clone()).unwrap_err();
-        assert!(err.contains("0.0.0.0 or 127.0.0.1"), "unexpected err: {err}");
+        assert!(
+            err.contains("0.0.0.0 or 127.0.0.1"),
+            "unexpected err: {err}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
