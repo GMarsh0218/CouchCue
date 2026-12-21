@@ -27,27 +27,71 @@ pub enum ViewTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SettingsTab {
-    Connections,
-    Folders,
-    Downloads,
-    Credits,
+pub enum ThemePreference {
+    System,
+    Light,
+    Dark,
 }
 
-impl SettingsTab {
-    pub const ALL: [(SettingsTab, &'static str); 4] = [
-        (Self::Connections, "Connections"),
-        (Self::Folders, "Folders"),
-        (Self::Downloads, "Downloads"),
-        (Self::Credits, "Credits"),
-    ];
+impl ThemePreference {
+    pub fn load() -> Self {
+        if cfg!(test) {
+            return Self::System;
+        }
+        let Some(path) = Self::path() else {
+            return Self::System;
+        };
+        match std::fs::read_to_string(path).ok().as_deref().map(str::trim) {
+            Some("light") => Self::Light,
+            Some("dark") => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub fn save(self) {
+        if cfg!(test) {
+            return;
+        }
+        let Some(path) = Self::path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let val = match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "system",
+        };
+        let _ = std::fs::write(path, val);
+    }
+
+    fn path() -> Option<PathBuf> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+            .or_else(|| std::env::var_os("HOME"))?;
+        Some(
+            PathBuf::from(base)
+                .join("CouchCue")
+                .join("desktop-theme.txt"),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
+    Root,
+    Prowlarr,
+    Tmdb,
+    Folders,
+    Downloads,
+    Access,
+    Credits,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropdownId {
     ReleaseProvider,
-    ProwlarrKeyAction,
-    TmdbTokenAction,
     SeedingMode,
     DownloadFilter,
     MoveDestination,
@@ -72,6 +116,7 @@ pub struct ConnectionsForm {
     pub prowlarr_key_secret: SecretInput,
     pub tmdb_action: SecretAction,
     pub tmdb_secret: SecretInput,
+    pub prowlarr_advanced_open: bool,
     pub indexers: Vec<ProwlarrIndexer>,
     pub error: String,
     pub message: String,
@@ -91,6 +136,7 @@ impl Default for ConnectionsForm {
             prowlarr_key_secret: SecretInput::empty().single_line(),
             tmdb_action: SecretAction::Keep,
             tmdb_secret: SecretInput::empty().single_line(),
+            prowlarr_advanced_open: false,
             indexers: Vec::new(),
             error: String::new(),
             message: String::new(),
@@ -397,12 +443,15 @@ impl DownloadsState {
                     ..
                 } => {
                     let idx = if *choice == "source" { 0 } else { 1 };
-                    items.iter().find(|t| &t.torrent_id == torrent_id).is_some_and(|t| {
-                        !t.deletion_pending
-                            && !t.recovery_metadata_fetching
-                            && t.recovery_paths.len() == 2
-                            && t.recovery_paths.get(idx).is_some_and(|p| p == path)
-                    })
+                    items
+                        .iter()
+                        .find(|t| &t.torrent_id == torrent_id)
+                        .is_some_and(|t| {
+                            !t.deletion_pending
+                                && !t.recovery_metadata_fetching
+                                && t.recovery_paths.len() == 2
+                                && t.recovery_paths.get(idx).is_some_and(|p| p == path)
+                        })
                 }
             };
             if !still_valid {
@@ -471,6 +520,7 @@ pub struct AppState {
     pub view: ViewTab,
     pub previous_view: ViewTab,
     pub settings_tab: SettingsTab,
+    pub theme_preference: ThemePreference,
     pub open_dropdown: Option<DropdownId>,
     pub toast: String,
     pub window_focused: bool,
@@ -478,6 +528,9 @@ pub struct AppState {
     pub devices: Vec<couch_core::device_auth::DeviceRecord>,
     pub devices_busy: bool,
     pub devices_error: String,
+    pub invites: Vec<api::InviteItem>,
+    pub invites_busy: bool,
+    pub invites_error: String,
     pub connections: ConnectionsForm,
     pub options: OptionsForm,
     /// Last persisted options snapshot returned by the server (kept separate from the editable
@@ -508,13 +561,17 @@ impl AppState {
             error: String::new(),
             view: ViewTab::Connect,
             previous_view: ViewTab::Connect,
-            settings_tab: SettingsTab::Connections,
+            settings_tab: SettingsTab::Root,
+            theme_preference: ThemePreference::load(),
             open_dropdown: None,
             toast: String::new(),
             window_focused: true,
             devices: Vec::new(),
             devices_busy: false,
             devices_error: String::new(),
+            invites: Vec::new(),
+            invites_busy: false,
+            invites_error: String::new(),
             connections: ConnectionsForm::default(),
             options: OptionsForm::default(),
             saved_options: None,
@@ -639,6 +696,31 @@ impl AppState {
     pub fn switch_settings_tab(&mut self, tab: SettingsTab) {
         self.settings_tab = tab;
         self.open_dropdown = None;
+        self.connections.error.clear();
+        self.connections.message.clear();
+        self.options.error.clear();
+        self.options.message.clear();
+    }
+
+    pub fn toggle_settings_tile(&mut self, tab: SettingsTab) {
+        if self.settings_tab == tab {
+            self.switch_settings_tab(SettingsTab::Root);
+        } else {
+            self.switch_settings_tab(tab);
+        }
+    }
+
+    pub fn effective_dark(&self, system_dark: bool) -> bool {
+        match self.theme_preference {
+            ThemePreference::Light => false,
+            ThemePreference::Dark => true,
+            ThemePreference::System => system_dark,
+        }
+    }
+
+    pub fn set_theme_preference(&mut self, pref: ThemePreference) {
+        self.theme_preference = pref;
+        pref.save();
     }
 
     pub fn toggle_dropdown(&mut self, id: DropdownId) {
@@ -655,12 +737,39 @@ impl AppState {
             return;
         }
         self.update_devices(None);
+        self.update_invites(None);
         if self.connections.snapshot.is_none() && !self.connections.loading {
             self.load_connections();
         }
         if !self.options.loaded && !self.options.loading {
             self.load_options();
         }
+    }
+
+    pub fn update_invites(&mut self, revoke: Option<String>) {
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        if self.invites_busy || !self.ready || self.shutting_down {
+            return;
+        }
+        self.invites_busy = true;
+        self.invites_error.clear();
+        let origin = self.desktop_origin.clone();
+        let code = self.code.clone();
+        let _ = rune::task::spawn("update invites", move || {
+            let result = revoke
+                .as_deref()
+                .map_or(Ok(()), |id| api::revoke_invite(&origin, &code, id))
+                .and_then(|_| api::fetch_invites(&origin, &code));
+            handle.update(move |s, _| {
+                s.invites_busy = false;
+                match result {
+                    Ok(items) => s.invites = items,
+                    Err(err) => s.invites_error = err,
+                }
+            });
+        });
     }
 
     pub fn update_devices(&mut self, revoke: Option<String>) {
@@ -1042,10 +1151,7 @@ impl AppState {
                             s.downloads.poller_stop.store(true, Ordering::Release);
                             return;
                         }
-                        if s.ready
-                            && s.view == ViewTab::Downloads
-                            && !s.downloads.loading
-                        {
+                        if s.ready && s.view == ViewTab::Downloads && !s.downloads.loading {
                             s.refresh_downloads(true);
                         }
                     });
@@ -1406,9 +1512,7 @@ impl AppState {
             self.downloads.moving = None;
         }
         let Some(handle) = self.app_handle.clone() else {
-            self.downloads
-                .items
-                .retain(|t| t.torrent_id != torrent_id);
+            self.downloads.items.retain(|t| t.torrent_id != torrent_id);
             self.downloads.message = if delete_files {
                 "Torrent and downloaded files removed.".to_string()
             } else {
@@ -1430,9 +1534,7 @@ impl AppState {
                 s.downloads.invalidate_inflight_polls();
                 match res {
                     Ok(msg) => {
-                        s.downloads
-                            .items
-                            .retain(|t| t.torrent_id != torrent_id);
+                        s.downloads.items.retain(|t| t.torrent_id != torrent_id);
                         s.downloads.message = if msg.message.is_empty() {
                             "Torrent removed.".to_string()
                         } else {
@@ -1665,7 +1767,12 @@ impl AppState {
                     "tvFolder" => mv.tv_folder.trim().to_string(),
                     _ => custom.clone(),
                 };
-                (mv.torrent_id.clone(), mv.folder_key.clone(), custom, preview)
+                (
+                    mv.torrent_id.clone(),
+                    mv.folder_key.clone(),
+                    custom,
+                    preview,
+                )
             })
         else {
             return;
@@ -1949,13 +2056,13 @@ fn sample_qr_bits() -> String {
     draw_finder(&mut grid, 0, N - 7);
     for y in 0..N {
         for x in 0..N {
-            let in_finder = (x < 8 && y < 8)
-                || (x >= N - 8 && y < 8)
-                || (x < 8 && y >= N - 8);
+            let in_finder = (x < 8 && y < 8) || (x >= N - 8 && y < 8) || (x < 8 && y >= N - 8);
             if !in_finder {
                 grid[y * N + x] = ((x * 7 + y * 13 + (x ^ y) * 3) % 5) < 2;
             }
         }
     }
-    grid.into_iter().map(|b| if b { '1' } else { '0' }).collect()
+    grid.into_iter()
+        .map(|b| if b { '1' } else { '0' })
+        .collect()
 }

@@ -9,7 +9,7 @@ use rune::{
 
 use crate::api::{self, SecretAction, TorrentItem};
 use crate::state::{
-    AppState, ConfirmDownloadAction, DropdownId, FolderField, SettingsTab, ViewTab,
+    AppState, ConfirmDownloadAction, DropdownId, FolderField, SettingsTab, ThemePreference, ViewTab,
 };
 use crate::theme::{self as t, palette, Colors};
 
@@ -33,7 +33,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     } else {
         24.0
     };
-    let dark = cx.system_dark();
+    let dark = s.effective_dark(cx.system_dark());
     let pal = palette(dark);
 
     let titlebar_h = if compact {
@@ -1836,27 +1836,42 @@ fn settings_panel(
     } else {
         inner = inner
             .child(
-                text("Settings")
-                    .key("settings-title")
-                    .font(t::SETTINGS_H2)
-                    .color(pal.green),
+                col()
+                    .gap(4.0)
+                    .child(
+                        text("Settings")
+                            .key("settings-title")
+                            .font(t::SETTINGS_H2)
+                            .color(pal.green),
+                    )
+                    .child(
+                        text("Saved on this computer and shared across paired devices.")
+                            .font(t::SMALL)
+                            .color(pal.muted)
+                            .wrap(),
+                    ),
             )
-            .child(settings_tabs_bar(s, narrow, pal));
+            .child(settings_overview_strip(s, narrow, pal));
+
+        if s.settings_tab != SettingsTab::Root {
+            inner = inner.child(row().child(secondary_button(
+                "settings-back",
+                "← All settings",
+                false,
+                pal,
+                |s, _| s.switch_settings_tab(SettingsTab::Root),
+            )));
+        }
 
         inner = match s.settings_tab {
-            SettingsTab::Connections => inner.child(connections_tab(s, pal, overlays)),
+            SettingsTab::Root => inner.child(settings_root_list(s, narrow, pal, overlays)),
+            SettingsTab::Prowlarr => inner.child(prowlarr_panel(s, pal)),
+            SettingsTab::Tmdb => inner.child(tmdb_panel(s, pal)),
             SettingsTab::Folders => inner.child(folders_tab(s, pal)),
             SettingsTab::Downloads => inner.child(downloads_tab(s, narrow, pal, overlays)),
+            SettingsTab::Access => inner.child(access_panel(s, pal)),
             SettingsTab::Credits => inner.child(credits_tab(pal)),
         };
-
-        if matches!(
-            s.settings_tab,
-            SettingsTab::Folders | SettingsTab::Downloads
-        ) && s.options.loaded
-        {
-            inner = inner.child(options_save_bar(s, pal));
-        }
     }
 
     if !s.toast.is_empty() {
@@ -1881,67 +1896,913 @@ fn settings_panel(
         .child(inner)
 }
 
-fn settings_tabs_bar(s: &AppState, narrow: bool, pal: &'static Colors) -> El {
-    let mut track = row()
-        .key("settings-tabs")
-        .role("tablist")
-        .label("Settings categories")
-        .w_full()
-        .padding(4.0)
-        .gap(4.0)
+fn brand_icon_box(
+    key: &'static str,
+    pixels: Option<&'static rune::Pixels>,
+    fallback: &'static str,
+    bg: Color,
+    border: Color,
+    size: f32,
+    pal: &'static Colors,
+) -> El {
+    let mut box_el = el()
+        .key(key)
+        .size(size, size)
         .radius(9.0)
-        .fill(pal.surface)
+        .fill(bg)
+        .border(1.0, border)
+        .center()
+        .a11y_hidden();
+    if let Some(px) = pixels {
+        let inner = (size - 10.0).max(16.0);
+        box_el = box_el.child(el().size(inner, inner).pixels(px));
+    } else {
+        box_el = box_el.child(text(fallback).font(t::LABEL).color(pal.green));
+    }
+    box_el
+}
+
+fn status_pill(label: &str, ok: bool, pal: &'static Colors) -> El {
+    row()
+        .items_center()
+        .gap(5.0)
+        .px(8.0)
+        .py(3.0)
+        .radius(99.0)
+        .fill(if ok { pal.badge_bg } else { pal.notice_bg })
+        .border(
+            1.0,
+            if ok {
+                Color::TRANSPARENT
+            } else {
+                pal.notice_border
+            },
+        )
+        .child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(if ok { pal.dot_online } else { pal.dot_starting })
+                .a11y_hidden(),
+        )
+        .child(text(label.to_string()).font(t::BADGE).color(if ok {
+            pal.badge_text
+        } else {
+            pal.notice_text
+        }))
+}
+
+fn overview_tile(
+    key: &'static str,
+    label: &'static str,
+    value: String,
+    sub: String,
+    dot_ok: Option<bool>,
+    recessed: bool,
+    active: bool,
+    tab: SettingsTab,
+    pal: &'static Colors,
+) -> El {
+    let bg = if active { pal.card } else { Color::TRANSPARENT };
+    let border = if active {
+        pal.primary_fill
+    } else {
+        Color::TRANSPARENT
+    };
+    let title_color = if recessed && !active {
+        pal.muted
+    } else {
+        pal.green
+    };
+    let mut val_row = row().items_center().gap(6.0);
+    if let Some(ok) = dot_ok {
+        val_row = val_row.child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(if ok { pal.dot_online } else { pal.dot_starting })
+                .a11y_hidden(),
+        );
+    }
+    val_row = val_row.child(text(value).font(t::BODY_STRONG).color(title_color));
+
+    col()
+        .key(key)
+        .role("button")
+        .label(label)
+        .a11y_selected(active)
+        .focusable(true)
+        .grow(1.0)
+        .min_w(0.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(bg)
+        .border(1.0, border)
+        .hover(if active { pal.card } else { pal.surface })
+        .cursor(Cursor::Pointer)
+        .focus_ring(2.0, 2.0, pal.focus_ring)
+        .on_press(move |s: &mut AppState| s.toggle_settings_tile(tab))
+        .child(text(label).font(t::SMALL).color(pal.muted).a11y_hidden())
+        .child(val_row.a11y_hidden())
+        .child(text(sub).font(t::SMALL).color(pal.muted).a11y_hidden())
+}
+
+fn settings_overview_strip(s: &AppState, narrow: bool, pal: &'static Colors) -> El {
+    let recessed = s.settings_tab != SettingsTab::Root;
+    let snap = s.connections.snapshot.as_ref();
+
+    let source_val = match snap {
+        Some(sn) if sn.effective_release_provider == "prowlarr" => "Prowlarr".to_string(),
+        Some(_) => "YTS".to_string(),
+        None => "Loading…".to_string(),
+    };
+    let source_ok =
+        snap.is_some_and(|sn| sn.prowlarr_configured || sn.effective_release_provider == "yts");
+    let source_sub = match snap {
+        None => "Checking…".to_string(),
+        Some(_) => match s.connections.release_provider.as_str() {
+            "yts" => "Movies only".to_string(),
+            "prowlarr" => "Manual".to_string(),
+            _ => "Auto".to_string(),
+        },
+    };
+
+    let tmdb_ok = snap.is_some_and(|sn| sn.tmdb_configured);
+    let tmdb_val = match snap {
+        None => "Loading…".to_string(),
+        Some(_) if tmdb_ok => "TMDB".to_string(),
+        Some(_) => "YTS only".to_string(),
+    };
+    let tmdb_sub = match snap {
+        None => "Checking…".to_string(),
+        Some(_) if tmdb_ok => "Connected".to_string(),
+        Some(_) => "Add TMDB".to_string(),
+    };
+
+    let folder_count = [
+        &s.options.download_folder.text,
+        &s.options.movies_folder.text,
+        &s.options.tv_folder.text,
+    ]
+    .iter()
+    .filter(|p| !p.trim().is_empty())
+    .count();
+    let folders_val = if s.options.loaded {
+        format!("{folder_count} configured")
+    } else {
+        "Loading…".to_string()
+    };
+    let folders_sub = if !s.options.loaded {
+        "Checking paths".to_string()
+    } else if !s.options.movies_folder.text.trim().is_empty()
+        && !s.options.tv_folder.text.trim().is_empty()
+    {
+        "Movies & TV set".to_string()
+    } else {
+        "Staging only".to_string()
+    };
+
+    let dev_n = s.devices.len();
+    let inv_n = s.invites.len();
+    let access_val = format!(
+        "{dev_n} {} · {inv_n} {}",
+        if dev_n == 1 { "device" } else { "devices" },
+        if inv_n == 1 { "guest" } else { "guests" }
+    );
+
+    let t1 = overview_tile(
+        "overview-tile-prowlarr",
+        "Release source",
+        source_val,
+        source_sub,
+        Some(source_ok),
+        recessed,
+        s.settings_tab == SettingsTab::Prowlarr,
+        SettingsTab::Prowlarr,
+        pal,
+    );
+    let t2 = overview_tile(
+        "overview-tile-tmdb",
+        "Movie catalog",
+        tmdb_val,
+        tmdb_sub,
+        Some(tmdb_ok),
+        recessed,
+        s.settings_tab == SettingsTab::Tmdb,
+        SettingsTab::Tmdb,
+        pal,
+    );
+    let t3 = overview_tile(
+        "overview-tile-folders",
+        "Library folders",
+        folders_val,
+        folders_sub,
+        None,
+        recessed,
+        s.settings_tab == SettingsTab::Folders,
+        SettingsTab::Folders,
+        pal,
+    );
+    let t4 = overview_tile(
+        "overview-tile-access",
+        "Household access",
+        access_val,
+        "Devices & links".to_string(),
+        None,
+        recessed,
+        s.settings_tab == SettingsTab::Access,
+        SettingsTab::Access,
+        pal,
+    );
+
+    let strip_bg = if recessed {
+        pal.surface_recessed
+    } else {
+        pal.surface
+    };
+
+    let mut strip = col()
+        .key("settings-overview")
+        .w_full()
+        .padding(8.0)
+        .gap(6.0)
+        .radius(12.0)
+        .fill(strip_bg)
         .border(1.0, pal.border_card);
 
-    for (tab_id, label) in SettingsTab::ALL {
-        let active = s.settings_tab == tab_id;
-        let key = match tab_id {
-            SettingsTab::Connections => "settings-tab-connections",
-            SettingsTab::Folders => "settings-tab-folders",
-            SettingsTab::Downloads => "settings-tab-downloads",
-            SettingsTab::Credits => "settings-tab-credits",
-        };
-        track = track.child(
-            el().key(key)
-                .role("tab")
-                .label(label)
-                .a11y_selected(active)
-                .focusable(true)
+    if narrow {
+        strip = strip
+            .child(row().w_full().gap(6.0).child(t1).child(t2))
+            .child(row().w_full().gap(6.0).child(t3).child(t4));
+    } else {
+        strip = strip.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(t1)
+                .child(t2)
+                .child(t3)
+                .child(t4),
+        );
+    }
+    strip
+}
+
+fn settings_group_label(label: &'static str, pal: &'static Colors) -> El {
+    text(label)
+        .font(t::EYEBROW)
+        .color(pal.muted)
+        .pl(4.0)
+        .pt(4.0)
+}
+
+fn settings_nav_row(
+    key: &'static str,
+    ico: El,
+    title: &'static str,
+    subtitle: String,
+    right: Option<El>,
+    tab: SettingsTab,
+    pal: &'static Colors,
+) -> El {
+    let mut r = row()
+        .key(key)
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .w_full()
+        .items_center()
+        .gap(12.0)
+        .px(14.0)
+        .py(12.0)
+        .hover(pal.surface)
+        .cursor(Cursor::Pointer)
+        .focus_ring(2.0, -2.0, pal.focus_ring)
+        .on_press(move |s: &mut AppState| s.switch_settings_tab(tab))
+        .child(ico)
+        .child(
+            col()
                 .grow(1.0)
                 .min_w(0.0)
-                .h(38.0)
-                .px(if narrow { 4.0 } else { 8.0 })
+                .gap(2.0)
+                .a11y_hidden()
+                .child(text(title).font(t::LABEL).color(pal.green))
+                .child(
+                    text(subtitle)
+                        .font(t::SMALL)
+                        .color(pal.muted)
+                        .wrap_anywhere(),
+                ),
+        );
+    if let Some(badge) = right {
+        r = r.child(badge.a11y_hidden());
+    }
+    r.child(
+        text("›")
+            .font(t::SETTINGS_H3)
+            .color(pal.muted)
+            .a11y_hidden(),
+    )
+}
+
+fn settings_row_divider(pal: &'static Colors) -> El {
+    el().w_full().h(1.0).fill(pal.border).a11y_hidden()
+}
+
+fn settings_root_list(
+    s: &AppState,
+    narrow: bool,
+    pal: &'static Colors,
+    overlays: &mut Vec<El>,
+) -> El {
+    let c = &s.connections;
+    let o = &s.options;
+    let snap = c.snapshot.as_ref();
+    let prowlarr_ok = snap.is_some_and(|sn| sn.prowlarr_configured);
+    let tmdb_ok = snap.is_some_and(|sn| sn.tmdb_configured);
+
+    let provider_options: &[(&str, &str)] = &[
+        ("auto", "Automatic"),
+        ("prowlarr", "Prowlarr"),
+        ("yts", "YTS"),
+    ];
+    let release_row = row()
+        .key("settings-row-release-source")
+        .w_full()
+        .items_center()
+        .flex_wrap()
+        .gap(10.0)
+        .px(14.0)
+        .py(12.0)
+        .child(
+            el().size(34.0, 34.0)
+                .radius(9.0)
+                .fill(pal.surface)
+                .border(1.0, pal.border_card)
                 .center()
+                .a11y_hidden()
+                .child(text("⇄").font(t::LABEL).color(pal.green)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(140.0)
+                .gap(2.0)
+                .child(text("Release source").font(t::LABEL).color(pal.green))
+                .child(
+                    text("Automatic uses Prowlarr when reachable, otherwise YTS.")
+                        .font(t::SMALL)
+                        .color(pal.muted)
+                        .wrap(),
+                ),
+        )
+        .child(
+            el().w(if narrow { 136.0 } else { 150.0 })
+                .child(select_dropdown(
+                    s,
+                    DropdownId::ReleaseProvider,
+                    "integration-provider",
+                    "Release source",
+                    &c.release_provider,
+                    provider_options,
+                    c.busy || snap.is_none(),
+                    pal,
+                    |s, val| {
+                        s.connections.release_provider = val.to_string();
+                        s.save_or_test_connections(None);
+                    },
+                    overlays,
+                )),
+        );
+
+    let prowlarr_sub = if c.prowlarr_url.text.trim().is_empty() {
+        "Search torrent indexers for movies and TV".to_string()
+    } else {
+        c.prowlarr_url.text.trim().to_string()
+    };
+
+    let media_group = col()
+        .w_full()
+        .radius(12.0)
+        .fill(pal.card)
+        .border(1.0, pal.border_card)
+        .child(release_row)
+        .child(settings_row_divider(pal))
+        .child(settings_nav_row(
+            "settings-row-prowlarr",
+            brand_icon_box(
+                "ico-prowlarr",
+                crate::qr::prowlarr_icon_pixels(),
+                "P",
+                pal.card,
+                pal.border_card,
+                34.0,
+                pal,
+            ),
+            "Prowlarr",
+            prowlarr_sub,
+            Some(status_pill(
+                if prowlarr_ok {
+                    "Connected"
+                } else {
+                    "Setup needed"
+                },
+                prowlarr_ok,
+                pal,
+            )),
+            SettingsTab::Prowlarr,
+            pal,
+        ))
+        .child(settings_row_divider(pal))
+        .child(settings_nav_row(
+            "settings-row-tmdb",
+            brand_icon_box(
+                "ico-tmdb",
+                crate::qr::tmdb_icon_pixels(),
+                "T",
+                rune::hex("#0d253f").unwrap(),
+                rune::hex("#163b61").unwrap(),
+                34.0,
+                pal,
+            ),
+            "TMDB catalog",
+            "Movie browsing, ratings, and genre filters".to_string(),
+            Some(status_pill(
+                if tmdb_ok { "Connected" } else { "Setup needed" },
+                tmdb_ok,
+                pal,
+            )),
+            SettingsTab::Tmdb,
+            pal,
+        ));
+
+    let folders_sub = if !o.loaded {
+        "Loading…".to_string()
+    } else {
+        let parts: Vec<&str> = [o.movies_folder.text.trim(), o.tv_folder.text.trim()]
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            parts.join(" · ")
+        } else if !o.download_folder.text.trim().is_empty() {
+            o.download_folder.text.trim().to_string()
+        } else {
+            "Set download and library paths".to_string()
+        }
+    };
+
+    let limits_sub = if !o.loaded {
+        "Loading…".to_string()
+    } else {
+        let dl = if o.download_limit.text.trim() == "0" || o.download_limit.text.trim().is_empty() {
+            "Unlimited down".to_string()
+        } else {
+            format!("{} KiB/s down", o.download_limit.text.trim())
+        };
+        let seed = match o.seeding_mode.as_str() {
+            "unlimited" => "Keep sharing".to_string(),
+            "stop" => "Stop sharing".to_string(),
+            _ => format!("Ratio {}", o.seed_ratio.text.trim()),
+        };
+        format!("{dl} · {seed} · Max {}", o.max_downloads.text.trim())
+    };
+
+    let d = &s.downloads;
+    let advanced_row = row()
+        .key("downloads-advanced-toggle")
+        .role("checkbox")
+        .label("Show detailed torrent info")
+        .a11y_selected(d.show_advanced)
+        .focusable(true)
+        .w_full()
+        .items_center()
+        .gap(12.0)
+        .px(14.0)
+        .py(12.0)
+        .hover(pal.surface)
+        .cursor(Cursor::Pointer)
+        .focus_ring(2.0, -2.0, pal.focus_ring)
+        .on_press(|s: &mut AppState| s.toggle_downloads_advanced())
+        .child(
+            el().size(34.0, 34.0)
+                .radius(9.0)
+                .fill(pal.surface)
+                .border(1.0, pal.border_card)
+                .center()
+                .a11y_hidden()
+                .child(text("i").font(t::LABEL).color(pal.green)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .a11y_hidden()
+                .child(
+                    text("Show detailed torrent info")
+                        .font(t::LABEL)
+                        .color(pal.green),
+                )
+                .child(
+                    text("Raw release names, staging paths, and indexer tags")
+                        .font(t::SMALL)
+                        .color(pal.muted)
+                        .wrap(),
+                ),
+        )
+        .child({
+            let thumb = el().size(16.0, 16.0).radius(8.0).fill(pal.card);
+            let mut track = row().w_full().items_center();
+            if d.show_advanced {
+                track = track.child(el().grow(1.0));
+            }
+            el().size(40.0, 22.0)
+                .radius(11.0)
+                .fill(if d.show_advanced {
+                    pal.primary_fill
+                } else {
+                    pal.border_input
+                })
+                .px(3.0)
+                .py(3.0)
+                .a11y_hidden()
+                .child(track.child(thumb))
+        });
+
+    let storage_group = col()
+        .w_full()
+        .radius(12.0)
+        .fill(pal.card)
+        .border(1.0, pal.border_card)
+        .child(settings_nav_row(
+            "settings-row-folders",
+            el().size(34.0, 34.0)
+                .radius(9.0)
+                .fill(pal.surface)
+                .border(1.0, pal.border_card)
+                .center()
+                .a11y_hidden()
+                .child(text("📁").font(t::SMALL).color(pal.green)),
+            "Folder locations",
+            folders_sub,
+            None,
+            SettingsTab::Folders,
+            pal,
+        ))
+        .child(settings_row_divider(pal))
+        .child(settings_nav_row(
+            "settings-row-downloads",
+            el().size(34.0, 34.0)
+                .radius(9.0)
+                .fill(pal.surface)
+                .border(1.0, pal.border_card)
+                .center()
+                .a11y_hidden()
+                .child(text("↓").font(t::LABEL).color(pal.green)),
+            "Transfer limits & sharing",
+            limits_sub,
+            None,
+            SettingsTab::Downloads,
+            pal,
+        ))
+        .child(settings_row_divider(pal))
+        .child(advanced_row);
+
+    let mut theme_seg = row()
+        .key("settings-theme-group")
+        .padding(3.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(pal.surface)
+        .border(1.0, pal.border_card);
+    for (pref, key, label) in [
+        (ThemePreference::Light, "theme-opt-light", "Light"),
+        (ThemePreference::Dark, "theme-opt-dark", "Dark"),
+        (ThemePreference::System, "theme-opt-system", "System"),
+    ] {
+        let selected = s.theme_preference == pref;
+        theme_seg = theme_seg.child(
+            el().key(key)
+                .role("button")
+                .label(label)
+                .a11y_selected(selected)
+                .focusable(true)
+                .px(10.0)
+                .py(5.0)
                 .radius(6.0)
-                .fill(if active {
+                .fill(if selected {
                     pal.primary_fill
                 } else {
                     Color::TRANSPARENT
                 })
-                .hover(if active {
+                .hover(if selected {
                     pal.primary_hover
                 } else {
                     pal.surface_hover
                 })
                 .cursor(Cursor::Pointer)
                 .focus_ring(2.0, 2.0, pal.focus_ring)
-                .on_press(move |s: &mut AppState| s.switch_settings_tab(tab_id))
+                .on_press(move |s: &mut AppState| s.set_theme_preference(pref))
                 .child(
                     text(label)
-                        .font(if active { t::BUTTON_PRIMARY } else { t::BUTTON })
-                        .color(if active { pal.on_primary } else { pal.muted })
+                        .font(if selected {
+                            t::BUTTON_PRIMARY
+                        } else {
+                            t::BUTTON_COMPACT
+                        })
+                        .color(if selected { pal.on_primary } else { pal.muted })
                         .a11y_hidden(),
                 ),
         );
     }
-    track
+
+    let theme_row = row()
+        .key("settings-row-theme")
+        .w_full()
+        .items_center()
+        .flex_wrap()
+        .gap(10.0)
+        .px(14.0)
+        .py(12.0)
+        .child(
+            el().size(34.0, 34.0)
+                .radius(9.0)
+                .fill(pal.surface)
+                .border(1.0, pal.border_card)
+                .center()
+                .a11y_hidden()
+                .child(text("◐").font(t::LABEL).color(pal.green)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(130.0)
+                .gap(2.0)
+                .child(text("Theme").font(t::LABEL).color(pal.green))
+                .child(
+                    text("Choose light, dark, or match Windows")
+                        .font(t::SMALL)
+                        .color(pal.muted)
+                        .wrap(),
+                ),
+        )
+        .child(theme_seg);
+
+    let about_group = col()
+        .w_full()
+        .radius(12.0)
+        .fill(pal.card)
+        .border(1.0, pal.border_card)
+        .child(settings_nav_row(
+            "settings-row-access",
+            el().size(34.0, 34.0)
+                .radius(9.0)
+                .fill(pal.surface)
+                .border(1.0, pal.border_card)
+                .center()
+                .a11y_hidden()
+                .child(text("📱").font(t::SMALL).color(pal.green)),
+            "Paired devices & guest links",
+            format!(
+                "{} paired · {} active suggestion {}",
+                s.devices.len(),
+                s.invites.len(),
+                if s.invites.len() == 1 {
+                    "link"
+                } else {
+                    "links"
+                }
+            ),
+            None,
+            SettingsTab::Access,
+            pal,
+        ))
+        .child(settings_row_divider(pal))
+        .child(theme_row)
+        .child(settings_row_divider(pal))
+        .child(settings_nav_row(
+            "settings-row-credits",
+            el().size(34.0, 34.0)
+                .radius(9.0)
+                .fill(pal.surface)
+                .border(1.0, pal.border_card)
+                .center()
+                .a11y_hidden()
+                .child(text("✦").font(t::LABEL).color(pal.green)),
+            "Credits",
+            "TMDB & TVmaze catalog attribution".to_string(),
+            None,
+            SettingsTab::Credits,
+            pal,
+        ));
+
+    col()
+        .key("settings-root")
+        .w_full()
+        .gap(10.0)
+        .child(settings_group_label("MEDIA SOURCES", pal))
+        .child(media_group)
+        .child(settings_group_label("STORAGE & DOWNLOADS", pal))
+        .child(storage_group)
+        .child(settings_group_label("APPEARANCE, HOUSEHOLD & ABOUT", pal))
+        .child(about_group)
 }
 
-fn connections_tab(s: &AppState, pal: &'static Colors, overlays: &mut Vec<El>) -> El {
-    let c = &s.connections;
-    let mut panel = col().key("settings-panel-connections").w_full().gap(14.0);
+fn masked_secret_block(
+    key: &'static str,
+    label: &'static str,
+    input_key: &'static str,
+    replace_key: &'static str,
+    clear_key: &'static str,
+    undo_key: &'static str,
+    cancel_key: &'static str,
+    is_set: bool,
+    controlled: bool,
+    action: SecretAction,
+    secret: &rune::SecretInput,
+    busy: bool,
+    pal: &'static Colors,
+    on_action: fn(&mut AppState, SecretAction),
+    accessor: fn(&mut AppState) -> &mut rune::SecretInput,
+) -> El {
+    let mut group = col().key(key).w_full().gap(6.0);
+    let label_text = if controlled {
+        format!("{label} — controlled by environment")
+    } else if is_set && action == SecretAction::Keep {
+        format!("{label} (saved locally)")
+    } else {
+        label.to_string()
+    };
+    group = group.child(text(label_text).font(t::LABEL).color(pal.green));
 
-    panel = panel.child(text("Connections").font(t::SETTINGS_H3).color(pal.green));
+    if controlled {
+        return group.child(
+            el().w_full()
+                .px(12.0)
+                .py(10.0)
+                .radius(7.0)
+                .fill(pal.input_disabled)
+                .border(1.0, pal.border_input)
+                .child(
+                    text(if is_set {
+                        "•••••••••••• (set via environment)"
+                    } else {
+                        "Not set (controlled by environment)"
+                    })
+                    .font(t::SMALL)
+                    .color(pal.muted),
+                ),
+        );
+    }
+
+    if is_set && action == SecretAction::Keep {
+        return group.child(
+            row()
+                .w_full()
+                .items_center()
+                .flex_wrap()
+                .gap(8.0)
+                .px(12.0)
+                .py(8.0)
+                .radius(7.0)
+                .fill(pal.surface)
+                .border(1.0, pal.border_card)
+                .child(
+                    text("••••••••••••")
+                        .font(t::BODY)
+                        .color(pal.muted)
+                        .grow(1.0),
+                )
+                .child(secondary_button(
+                    replace_key,
+                    "Replace",
+                    busy,
+                    pal,
+                    move |s, _| on_action(s, SecretAction::Replace),
+                ))
+                .child(secondary_button(
+                    clear_key,
+                    "Clear",
+                    busy,
+                    pal,
+                    move |s, _| on_action(s, SecretAction::Clear),
+                )),
+        );
+    }
+
+    if is_set && action == SecretAction::Clear {
+        return group.child(
+            row()
+                .w_full()
+                .items_center()
+                .flex_wrap()
+                .gap(8.0)
+                .px(12.0)
+                .py(8.0)
+                .radius(7.0)
+                .fill(pal.notice_bg)
+                .border(1.0, pal.notice_border)
+                .child(
+                    text("Key will be cleared when you save.")
+                        .font(t::SMALL)
+                        .color(pal.notice_text)
+                        .grow(1.0),
+                )
+                .child(secondary_button(
+                    undo_key,
+                    "Undo",
+                    busy,
+                    pal,
+                    move |s, _| on_action(s, SecretAction::Keep),
+                )),
+        );
+    }
+
+    let mut field = secret_input(secret, t::INPUT)
+        .key(input_key)
+        .label(label)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(40.0)
+        .px(12.0)
+        .align_y(Align::Center)
+        .color(pal.green)
+        .caret(pal.green, pal.selection.alpha(0.2))
+        .placeholder(format!("Paste {label}"), pal.muted.alpha(0.6))
+        .radius(7.0)
+        .fill(if busy { pal.input_disabled } else { pal.bg })
+        .border(1.0, pal.border_input)
+        .disabled(busy)
+        .focus_ring(2.0, 1.0, pal.focus_ring);
+    if !busy {
+        field = field.on_secret_edit(accessor);
+    }
+    let mut input_row = row().w_full().items_center().gap(8.0).child(field);
+    if is_set {
+        input_row = input_row.child(secondary_button(
+            cancel_key,
+            "Cancel",
+            busy,
+            pal,
+            move |s, _| on_action(s, SecretAction::Keep),
+        ));
+    }
+    group.child(input_row)
+}
+
+fn prowlarr_panel(s: &AppState, pal: &'static Colors) -> El {
+    let c = &s.connections;
+    let mut card = col()
+        .key("settings-panel-prowlarr")
+        .w_full()
+        .padding(18.0)
+        .gap(14.0)
+        .radius(12.0)
+        .fill(pal.card)
+        .border(1.0, pal.border_card);
+
+    let configured = c.snapshot.as_ref().is_some_and(|sn| sn.prowlarr_configured);
+    card = card.child(
+        row()
+            .w_full()
+            .items_center()
+            .flex_wrap()
+            .gap(10.0)
+            .pb(12.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], pal.border)
+            .child(brand_icon_box(
+                "sub-ico-prowlarr",
+                crate::qr::prowlarr_icon_pixels(),
+                "P",
+                pal.card,
+                pal.border_card,
+                38.0,
+                pal,
+            ))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(140.0)
+                    .gap(2.0)
+                    .child(text("Prowlarr").font(t::SETTINGS_H3).color(pal.green))
+                    .child(
+                        text("Searches your torrent indexers for movies and TV seasons.")
+                            .font(t::SMALL)
+                            .color(pal.muted)
+                            .wrap(),
+                    ),
+            )
+            .child(status_pill(
+                if configured {
+                    "Connected"
+                } else {
+                    "Setup needed"
+                },
+                configured,
+                pal,
+            )),
+    );
 
     if !c.error.is_empty() {
         let mut err_row = row().items_center().gap(8.0).flex_wrap().child(
@@ -1962,7 +2823,7 @@ fn connections_tab(s: &AppState, pal: &'static Colors, overlays: &mut Vec<El>) -
                 },
             ));
         }
-        panel = panel.child(err_row);
+        card = card.child(err_row);
     }
 
     let Some(snap) = &c.snapshot else {
@@ -1971,60 +2832,8 @@ fn connections_tab(s: &AppState, pal: &'static Colors, overlays: &mut Vec<El>) -
         } else {
             "Loading connections…"
         };
-        return panel.child(text(status).role("status").font(t::BODY).color(pal.muted));
+        return card.child(text(status).role("status").font(t::BODY).color(pal.muted));
     };
-
-    let summary = format!(
-        "Prowlarr: {} · TMDB: {}",
-        if snap.prowlarr_configured {
-            "configured"
-        } else {
-            "setup needed"
-        },
-        if snap.tmdb_configured {
-            "configured"
-        } else {
-            "setup needed"
-        },
-    );
-    let source_summary = format!(
-        "Current release source: {}. YTS provides movies; TV downloads need Prowlarr or a manual magnet.",
-        if snap.effective_release_provider == "prowlarr" {
-            "Prowlarr"
-        } else {
-            "YTS"
-        }
-    );
-
-    panel = panel
-        .child(text(summary).font(t::BODY).color(pal.muted).wrap())
-        .child(text(source_summary).font(t::BODY).color(pal.muted).wrap());
-
-    let provider_options: &[(&str, &str)] = &[
-        ("auto", "Automatic"),
-        ("yts", "YTS"),
-        ("prowlarr", "Prowlarr"),
-    ];
-    panel = panel.child(
-        field_group(
-            "field-release-provider",
-            "Release source",
-            select_dropdown(
-                s,
-                DropdownId::ReleaseProvider,
-                "integration-provider",
-                "Release source",
-                &c.release_provider,
-                provider_options,
-                c.busy,
-                pal,
-                |s, val| s.connections.release_provider = val.to_string(),
-                overlays,
-            ),
-            Some("Automatic uses configured Prowlarr while it is reachable, otherwise YTS. YTS needs no API key or TMDB setup. Save to apply, then return to Discover."),
-            pal,
-        ),
-    );
 
     let url_controlled = c.is_controlled("prowlarrUrl");
     let url_label = if url_controlled {
@@ -2032,7 +2841,7 @@ fn connections_tab(s: &AppState, pal: &'static Colors, overlays: &mut Vec<El>) -
     } else {
         "Prowlarr URL"
     };
-    panel = panel.child(field_group(
+    card = card.child(field_group(
         "field-prowlarr-url",
         url_label,
         styled_text_input(
@@ -2048,164 +2857,281 @@ fn connections_tab(s: &AppState, pal: &'static Colors, overlays: &mut Vec<El>) -
         pal,
     ));
 
-    let pk_controlled = c.is_controlled("prowlarrApiKey");
-    let pk_label = format!(
-        "Prowlarr API key {}{}",
-        if snap.prowlarr_api_key_set {
-            "(set)"
-        } else {
-            "(not set)"
-        },
-        if pk_controlled {
-            " — controlled by environment"
-        } else {
-            ""
-        }
-    );
-    panel = panel.child(secret_credential_group(
-        s,
+    card = card.child(masked_secret_block(
         "field-prowlarr-key",
-        &pk_label,
-        DropdownId::ProwlarrKeyAction,
-        "integration-prowlarrApiKey-action",
+        "Prowlarr API key",
         "integration-prowlarrApiKey-input",
-        "New Prowlarr API key",
+        "prowlarr-key-replace",
+        "prowlarr-key-clear",
+        "prowlarr-key-undo",
+        "prowlarr-key-cancel",
+        snap.prowlarr_api_key_set,
+        c.is_controlled("prowlarrApiKey"),
         c.prowlarr_key_action,
         &c.prowlarr_key_secret,
-        c.busy || pk_controlled,
+        c.busy,
         pal,
         |s, act| {
             s.connections.prowlarr_key_action = act;
             s.connections.prowlarr_key_secret.clear_and_hide();
         },
         |s: &mut AppState| &mut s.connections.prowlarr_key_secret,
-        overlays,
     ));
 
-    let mut indexer_help = col().gap(4.0).child(
-        text("Separate IDs with commas; leave blank for all enabled torrent indexers.")
-            .font(t::SMALL)
-            .color(pal.muted)
-            .wrap(),
-    );
-    if !c.indexers.is_empty() {
-        let avail = c
-            .indexers
-            .iter()
-            .map(|i| format!("{} ({})", i.name, i.id))
-            .collect::<Vec<_>>()
-            .join(", ");
-        indexer_help = indexer_help.child(
-            text(format!("Available: {avail}"))
-                .key("available-indexers")
+    let adv_open = c.prowlarr_advanced_open
+        || !c.prowlarr_indexer_ids.text.trim().is_empty()
+        || !c.prowlarr_redirect_hosts.text.trim().is_empty()
+        || !c.indexers.is_empty();
+    card = card.child(
+        row()
+            .key("prowlarr-advanced-toggle")
+            .role("button")
+            .label("Advanced indexer options")
+            .focusable(true)
+            .pt(6.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], pal.border)
+            .cursor(Cursor::Pointer)
+            .focus_ring(2.0, 2.0, pal.focus_ring)
+            .on_press(|s: &mut AppState| {
+                s.connections.prowlarr_advanced_open = !s.connections.prowlarr_advanced_open;
+            })
+            .child(
+                text(if adv_open {
+                    "▾ Advanced indexer options (Indexer IDs, private redirect hosts)"
+                } else {
+                    "▸ Advanced indexer options (Indexer IDs, private redirect hosts)"
+                })
                 .font(t::SMALL)
+                .color(pal.muted),
+            ),
+    );
+
+    if adv_open {
+        let mut indexer_help = col().gap(4.0).child(
+            text("Separate IDs with commas; leave blank for all enabled torrent indexers.")
+                .font(t::SMALL)
+                .color(pal.muted)
+                .wrap(),
+        );
+        if !c.indexers.is_empty() {
+            let avail = c
+                .indexers
+                .iter()
+                .map(|i| format!("{} ({})", i.name, i.id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            indexer_help = indexer_help.child(
+                text(format!("Available: {avail}"))
+                    .key("available-indexers")
+                    .font(t::SMALL)
+                    .color(pal.green)
+                    .wrap(),
+            );
+        }
+        card = card
+            .child(
+                col()
+                    .key("field-indexers")
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        text("Indexer IDs (optional)")
+                            .font(t::LABEL)
+                            .color(pal.green),
+                    )
+                    .child(styled_text_input(
+                        "integration-indexers",
+                        "Indexer IDs (optional)",
+                        &c.prowlarr_indexer_ids,
+                        "All enabled torrent indexers",
+                        c.busy,
+                        pal,
+                        |s: &mut AppState| &mut s.connections.prowlarr_indexer_ids,
+                    ))
+                    .child(indexer_help),
+            )
+            .child(field_group(
+                "field-redirect-hosts",
+                "Allowed private redirect hosts (advanced)",
+                styled_text_input(
+                    "integration-hosts",
+                    "Allowed private redirect hosts (advanced)",
+                    &c.prowlarr_redirect_hosts,
+                    "Optional hostnames, separated by commas",
+                    c.busy,
+                    pal,
+                    |s: &mut AppState| &mut s.connections.prowlarr_redirect_hosts,
+                ),
+                Some("Only add private network tracker hosts you trust."),
+                pal,
+            ));
+    }
+
+    card = card.child(
+        row()
+            .key("connections-actions")
+            .gap(8.0)
+            .flex_wrap()
+            .child(primary_button(
+                "save-connections",
+                "Save Prowlarr",
+                c.busy,
+                pal,
+                |s, _| s.save_or_test_connections(None),
+            ))
+            .child(secondary_button(
+                "test-prowlarr",
+                "Test Prowlarr",
+                c.busy,
+                pal,
+                |s, _| s.save_or_test_connections(Some("prowlarr")),
+            )),
+    );
+
+    if c.busy {
+        card = card.child(
+            text("Saving connection settings…")
+                .key("connections-busy")
+                .role("status")
+                .font(t::BODY)
+                .color(pal.muted),
+        );
+    }
+    if !c.message.is_empty() {
+        card = card.child(
+            text(c.message.clone())
+                .key("connections-status")
+                .role("status")
+                .font(t::BODY)
                 .color(pal.green)
                 .wrap(),
         );
     }
-    panel = panel.child(
-        col()
-            .key("field-indexers")
+    card
+}
+
+fn tmdb_panel(s: &AppState, pal: &'static Colors) -> El {
+    let c = &s.connections;
+    let mut card = col()
+        .key("settings-panel-tmdb")
+        .w_full()
+        .padding(18.0)
+        .gap(14.0)
+        .radius(12.0)
+        .fill(pal.card)
+        .border(1.0, pal.border_card);
+
+    let configured = c.snapshot.as_ref().is_some_and(|sn| sn.tmdb_configured);
+    card = card.child(
+        row()
             .w_full()
-            .gap(6.0)
-            .child(
-                text("Indexer IDs (optional)")
-                    .font(t::LABEL)
-                    .color(pal.green),
-            )
-            .child(styled_text_input(
-                "integration-indexers",
-                "Indexer IDs (optional)",
-                &c.prowlarr_indexer_ids,
-                "All enabled torrent indexers",
-                c.busy,
+            .items_center()
+            .flex_wrap()
+            .gap(10.0)
+            .pb(12.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], pal.border)
+            .child(brand_icon_box(
+                "sub-ico-tmdb",
+                crate::qr::tmdb_icon_pixels(),
+                "T",
+                rune::hex("#0d253f").unwrap(),
+                rune::hex("#163b61").unwrap(),
+                38.0,
                 pal,
-                |s: &mut AppState| &mut s.connections.prowlarr_indexer_ids,
             ))
-            .child(indexer_help),
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(140.0)
+                    .gap(2.0)
+                    .child(text("TMDB catalog").font(t::SETTINGS_H3).color(pal.green))
+                    .child(
+                        text("Supplies movie discovery, posters, ratings, and genre filters.")
+                            .font(t::SMALL)
+                            .color(pal.muted)
+                            .wrap(),
+                    ),
+            )
+            .child(status_pill(
+                if configured {
+                    "Connected"
+                } else {
+                    "Setup needed"
+                },
+                configured,
+                pal,
+            )),
     );
 
-    panel = panel.child(field_group(
-        "field-redirect-hosts",
-        "Allowed private redirect hosts (advanced)",
-        styled_text_input(
-            "integration-hosts",
-            "Allowed private redirect hosts (advanced)",
-            &c.prowlarr_redirect_hosts,
-            "Optional hostnames, separated by commas",
+    if !c.error.is_empty() {
+        let mut err_row = row().items_center().gap(8.0).flex_wrap().child(
+            text(c.error.clone())
+                .key("connections-error")
+                .role("alert")
+                .font(t::BODY)
+                .color(pal.error_text)
+                .wrap(),
+        );
+        if c.snapshot.is_none() {
+            err_row = err_row.child(text_link_button(
+                "connections-retry",
+                "Retry",
+                pal,
+                |s, _| {
+                    s.load_connections();
+                },
+            ));
+        }
+        card = card.child(err_row);
+    }
+
+    let Some(snap) = &c.snapshot else {
+        let status = if !c.error.is_empty() {
+            "Could not load connections."
+        } else {
+            "Loading connections…"
+        };
+        return card.child(text(status).role("status").font(t::BODY).color(pal.muted));
+    };
+
+    card = card
+        .child(masked_secret_block(
+            "field-tmdb-token",
+            "TMDB API key or Read Access Token",
+            "integration-tmdbReadAccessToken-input",
+            "tmdb-key-replace",
+            "tmdb-key-clear",
+            "tmdb-key-undo",
+            "tmdb-key-cancel",
+            snap.tmdb_read_access_token_set,
+            c.is_controlled("tmdbReadAccessToken"),
+            c.tmdb_action,
+            &c.tmdb_secret,
             c.busy,
             pal,
-            |s: &mut AppState| &mut s.connections.prowlarr_redirect_hosts,
-        ),
-        Some("Only add private network tracker hosts you trust."),
-        pal,
-    ));
-
-    let tk_controlled = c.is_controlled("tmdbReadAccessToken");
-    let tk_label = format!(
-        "TMDB API key or Read Access Token {}{}",
-        if snap.tmdb_read_access_token_set {
-            "(set)"
-        } else {
-            "(not set)"
-        },
-        if tk_controlled {
-            " — controlled by environment"
-        } else {
-            ""
-        }
-    );
-    panel = panel.child(secret_credential_group(
-        s,
-        "field-tmdb-token",
-        &tk_label,
-        DropdownId::TmdbTokenAction,
-        "integration-tmdbReadAccessToken-action",
-        "integration-tmdbReadAccessToken-input",
-        "New TMDB API key or Read Access Token",
-        c.tmdb_action,
-        &c.tmdb_secret,
-        c.busy || tk_controlled,
-        pal,
-        |s, act| {
-            s.connections.tmdb_action = act;
-            s.connections.tmdb_secret.clear_and_hide();
-        },
-        |s: &mut AppState| &mut s.connections.tmdb_secret,
-        overlays,
-    ));
-
-    panel = panel
+            |s, act| {
+                s.connections.tmdb_action = act;
+                s.connections.tmdb_secret.clear_and_hide();
+            },
+            |s: &mut AppState| &mut s.connections.tmdb_secret,
+        ))
         .child(
-            text("Accepts the API Key (v3 auth) or API Read Access Token from your TMDB account. Choose Replace, paste it, then Save connections or Test TMDB. Configured TMDB supplies movie browsing with either release source.")
-                .font(t::SMALL)
-                .color(pal.muted)
-                .wrap(),
-        )
-        .child(
-            text("Testing saves these connection settings first, then tests the saved configuration.")
+            text("Accepts the API Key (v3 auth) or API Read Access Token from your TMDB account. Testing saves first, then verifies the key against TMDB.")
                 .font(t::SMALL)
                 .color(pal.muted)
                 .wrap(),
         )
         .child(
             row()
-                .key("connections-actions")
+                .key("tmdb-actions")
                 .gap(8.0)
                 .flex_wrap()
                 .child(primary_button(
-                    "save-connections",
-                    "Save connections",
+                    "save-tmdb",
+                    "Save TMDB",
                     c.busy,
                     pal,
                     |s, _| s.save_or_test_connections(None),
-                ))
-                .child(secondary_button(
-                    "test-prowlarr",
-                    "Test Prowlarr",
-                    c.busy,
-                    pal,
-                    |s, _| s.save_or_test_connections(Some("prowlarr")),
                 ))
                 .child(secondary_button(
                     "test-tmdb",
@@ -2217,7 +3143,7 @@ fn connections_tab(s: &AppState, pal: &'static Colors, overlays: &mut Vec<El>) -
         );
 
     if c.busy {
-        panel = panel.child(
+        card = card.child(
             text("Saving connection settings…")
                 .key("connections-busy")
                 .role("status")
@@ -2226,7 +3152,7 @@ fn connections_tab(s: &AppState, pal: &'static Colors, overlays: &mut Vec<El>) -
         );
     }
     if !c.message.is_empty() {
-        panel = panel.child(
+        card = card.child(
             text(c.message.clone())
                 .key("connections-status")
                 .role("status")
@@ -2235,30 +3161,57 @@ fn connections_tab(s: &AppState, pal: &'static Colors, overlays: &mut Vec<El>) -
                 .wrap(),
         );
     }
+    card
+}
 
-    panel = panel.child(
-        row()
-            .items_center()
-            .gap(12.0)
-            .flex_wrap()
-            .child(text("Paired devices").font(t::SETTINGS_H3).color(pal.green))
-            .child(secondary_button(
-                "refresh-devices",
-                "Refresh",
-                s.devices_busy,
-                pal,
-                |s, _| s.update_devices(None),
-            )),
-    );
+fn access_panel(s: &AppState, pal: &'static Colors) -> El {
+    let mut devices_card = col()
+        .key("settings-panel-access")
+        .w_full()
+        .padding(18.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(pal.card)
+        .border(1.0, pal.border_card)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .flex_wrap()
+                .gap(10.0)
+                .pb(10.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], pal.border)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(140.0)
+                        .gap(2.0)
+                        .child(text("Paired devices").font(t::SETTINGS_H3).color(pal.green))
+                        .child(
+                            text("Browsers signed in with your connection code.")
+                                .font(t::SMALL)
+                                .color(pal.muted)
+                                .wrap(),
+                        ),
+                )
+                .child(secondary_button(
+                    "refresh-devices",
+                    "Refresh",
+                    s.devices_busy,
+                    pal,
+                    |s, _| s.update_devices(None),
+                )),
+        );
+
     if !s.devices_error.is_empty() {
-        panel = panel.child(
+        devices_card = devices_card.child(
             text(s.devices_error.clone())
                 .role("alert")
                 .color(pal.error_text)
                 .wrap(),
         );
     } else if s.devices_busy || s.devices.is_empty() {
-        panel = panel.child(
+        devices_card = devices_card.child(
             text(if s.devices_busy {
                 "Updating devices…"
             } else {
@@ -2270,40 +3223,157 @@ fn connections_tab(s: &AppState, pal: &'static Colors, overlays: &mut Vec<El>) -
     }
     for device in &s.devices {
         let id = device.device_id.clone();
-        panel = panel.child(
-            col()
-                .gap(6.0)
+        devices_card = devices_card.child(
+            row()
+                .w_full()
+                .items_center()
+                .flex_wrap()
+                .gap(10.0)
                 .child(
-                    text(device.label.clone())
-                        .font(t::LABEL)
-                        .color(pal.green)
-                        .wrap(),
-                )
-                .child(
-                    text(format!(
-                        "Paired {} · Last seen {}",
-                        device.created_at, device.last_seen_at
-                    ))
-                    .font(t::SMALL)
-                    .color(pal.muted)
-                    .wrap(),
+                    col()
+                        .grow(1.0)
+                        .min_w(140.0)
+                        .gap(2.0)
+                        .child(
+                            text(device.label.clone())
+                                .font(t::LABEL)
+                                .color(pal.green)
+                                .wrap(),
+                        )
+                        .child(
+                            text(format!(
+                                "Paired {} · Last seen {}",
+                                device.created_at, device.last_seen_at
+                            ))
+                            .font(t::SMALL)
+                            .color(pal.muted)
+                            .wrap(),
+                        ),
                 )
                 .child(secondary_button(
                     format!("revoke-{id}"),
-                    "Revoke",
+                    "Revoke access",
                     s.devices_busy,
                     pal,
                     move |s, _| s.update_devices(Some(id.clone())),
                 )),
         );
     }
-    panel
+
+    let mut invites_card = col()
+        .key("settings-panel-invites")
+        .w_full()
+        .padding(18.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(pal.card)
+        .border(1.0, pal.border_card)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .flex_wrap()
+                .gap(10.0)
+                .pb(10.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], pal.border)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(140.0)
+                        .gap(2.0)
+                        .child(text("Suggestion links").font(t::SETTINGS_H3).color(pal.green))
+                        .child(
+                            text("Active Wi-Fi links that let guests suggest titles without starting downloads.")
+                                .font(t::SMALL)
+                                .color(pal.muted)
+                                .wrap(),
+                        ),
+                )
+                .child(secondary_button(
+                    "refresh-invites",
+                    "Refresh",
+                    s.invites_busy,
+                    pal,
+                    |s, _| s.update_invites(None),
+                )),
+        );
+
+    if !s.invites_error.is_empty() {
+        invites_card = invites_card.child(
+            text(s.invites_error.clone())
+                .role("alert")
+                .color(pal.error_text)
+                .wrap(),
+        );
+    } else if s.invites_busy || s.invites.is_empty() {
+        invites_card = invites_card.child(
+            text(if s.invites_busy {
+                "Updating links…"
+            } else {
+                "No active suggestion links."
+            })
+            .font(t::BODY)
+            .color(pal.muted),
+        );
+    }
+    for invite in &s.invites {
+        let id = invite.invite_id.clone();
+        let last_used = invite.last_seen_at.as_deref().unwrap_or("Never");
+        invites_card = invites_card.child(
+            row()
+                .w_full()
+                .items_center()
+                .flex_wrap()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(140.0)
+                        .gap(2.0)
+                        .child(
+                            text(invite.label.clone())
+                                .font(t::LABEL)
+                                .color(pal.green)
+                                .wrap(),
+                        )
+                        .child(
+                            text(format!(
+                                "Created {} · Last used {last_used}",
+                                invite.created_at
+                            ))
+                            .font(t::SMALL)
+                            .color(pal.muted)
+                            .wrap(),
+                        ),
+                )
+                .child(secondary_button(
+                    format!("revoke-invite-{id}"),
+                    "Revoke link",
+                    s.invites_busy,
+                    pal,
+                    move |s, _| s.update_invites(Some(id.clone())),
+                )),
+        );
+    }
+
+    col()
+        .w_full()
+        .gap(14.0)
+        .child(devices_card)
+        .child(invites_card)
 }
 
 fn folders_tab(s: &AppState, pal: &'static Colors) -> El {
     let o = &s.options;
     let locked = o.locked();
-    let mut panel = col().key("settings-panel-folders").w_full().gap(14.0);
+    let mut panel = col()
+        .key("settings-panel-folders")
+        .w_full()
+        .padding(18.0)
+        .gap(14.0)
+        .radius(12.0)
+        .fill(pal.card)
+        .border(1.0, pal.border_card);
 
     if !o.error.is_empty() {
         let mut err_row = row().items_center().gap(8.0).flex_wrap().child(
@@ -2391,7 +3461,7 @@ fn folders_tab(s: &AppState, pal: &'static Colors) -> El {
 
     if let Some(libs) = &o.libraries {
         let summary = if !libs.items.is_empty() {
-            "Choose a folder below, then Save settings to keep it."
+            "Choose a folder below, then Save folders to keep it."
         } else if !libs.servers.is_empty() {
             "Local server data found, but no accessible TV or movie folders were found."
         } else {
@@ -2443,8 +3513,7 @@ fn folders_tab(s: &AppState, pal: &'static Colors) -> El {
                         } else {
                             s.options.movies_folder = TextEdit::new(path_clone.clone());
                         }
-                        s.options.message =
-                            "Folder selected. Save settings to keep it.".to_string();
+                        s.options.message = "Folder selected. Save folders to keep it.".to_string();
                     },
                 )));
             lib_section = lib_section.child(card);
@@ -2461,68 +3530,23 @@ fn folders_tab(s: &AppState, pal: &'static Colors) -> El {
         }
     }
 
-    panel.child(lib_section)
+    panel
+        .child(lib_section)
+        .child(options_save_bar(s, "Save folders", pal))
 }
 
 fn downloads_tab(s: &AppState, narrow: bool, pal: &'static Colors, overlays: &mut Vec<El>) -> El {
     let o = &s.options;
     let locked = o.locked();
-    let d = &s.downloads;
-    let advanced_toggle = row()
-        .key("downloads-advanced-toggle")
-        .role("checkbox")
-        .label("Show detailed torrent info")
-        .a11y_selected(d.show_advanced)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .items_center()
-        .gap(7.0)
-        .px(6.0)
-        .py(6.0)
-        .radius(6.0)
-        .hover(pal.surface)
-        .focus_ring(2.0, 2.0, pal.focus_ring)
-        .on_press(|s: &mut AppState| s.toggle_downloads_advanced())
-        .child(
-            el().size(15.0, 15.0)
-                .radius(4.0)
-                .center()
-                .fill(if d.show_advanced {
-                    pal.primary_fill
-                } else {
-                    pal.card
-                })
-                .border(
-                    1.0,
-                    if d.show_advanced {
-                        pal.primary_fill
-                    } else {
-                        pal.border_input
-                    },
-                )
-                .a11y_hidden()
-                .child(
-                    text(if d.show_advanced { "✓" } else { "" })
-                        .font(t::BADGE)
-                        .color(pal.on_primary),
-                ),
-        )
-        .child(
-            text("Show detailed torrent info")
-                .font(t::SMALL)
-                .color(if d.show_advanced {
-                    pal.green
-                } else {
-                    pal.muted
-                })
-                .a11y_hidden(),
-        );
 
     let mut panel = col()
         .key("settings-panel-downloads")
         .w_full()
+        .padding(18.0)
         .gap(14.0)
-        .child(advanced_toggle);
+        .radius(12.0)
+        .fill(pal.card)
+        .border(1.0, pal.border_card);
 
     if !o.error.is_empty() {
         let mut err_row = row().items_center().gap(8.0).flex_wrap().child(
@@ -2552,12 +3576,12 @@ fn downloads_tab(s: &AppState, narrow: bool, pal: &'static Colors, overlays: &mu
 
     panel = panel
         .child(
-            text("Download limits")
+            text("Transfer limits & sharing")
                 .font(t::SETTINGS_H3)
                 .color(pal.green),
         )
         .child(
-            text("Control transfer speeds and how many downloads run at once.")
+            text("Control transfer speeds, simultaneous downloads, and seeding behavior.")
                 .font(t::BODY)
                 .color(pal.muted)
                 .wrap(),
@@ -2624,20 +3648,6 @@ fn downloads_tab(s: &AppState, narrow: bool, pal: &'static Colors, overlays: &mu
         pal,
     ));
 
-    panel = panel
-        .child(
-            text("Sharing")
-                .font(t::SETTINGS_H3)
-                .color(pal.green)
-                .pt(6.0),
-        )
-        .child(
-            text("Choose how long to share files after downloading.")
-                .font(t::BODY)
-                .color(pal.muted)
-                .wrap(),
-        );
-
     let seeding_options: &[(&str, &str)] = &[
         ("ratio", "Share until target ratio"),
         ("unlimited", "Keep sharing"),
@@ -2683,33 +3693,24 @@ fn downloads_tab(s: &AppState, narrow: bool, pal: &'static Colors, overlays: &mu
         ));
     }
 
-    panel
+    panel.child(options_save_bar(s, "Save limits", pal))
 }
 
-fn options_save_bar(s: &AppState, pal: &'static Colors) -> El {
+fn options_save_bar(s: &AppState, label: &'static str, pal: &'static Colors) -> El {
     let o = &s.options;
     let mut bar = col()
         .key("settings-save")
         .w_full()
-        .pt(18.0)
+        .pt(14.0)
         .gap(8.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], pal.border_card)
+        .border_sides([1.0, 0.0, 0.0, 0.0], pal.border)
         .child(row().child(primary_button(
             "save-settings",
-            if o.saving {
-                "Saving…"
-            } else {
-                "Save settings"
-            },
+            if o.saving { "Saving…" } else { label },
             o.locked(),
             pal,
             |s, _| s.save_options(),
-        )))
-        .child(
-            text("Saves folder and download preferences across both tabs.")
-                .font(t::SMALL)
-                .color(pal.muted),
-        );
+        )));
 
     if !o.message.is_empty() {
         bar = bar.child(
@@ -2728,7 +3729,11 @@ fn credits_tab(pal: &'static Colors) -> El {
     col()
         .key("settings-panel-credits")
         .w_full()
+        .padding(18.0)
         .gap(12.0)
+        .radius(12.0)
+        .fill(pal.card)
+        .border(1.0, pal.border_card)
         .child(text("Credits").font(t::SETTINGS_H3).color(pal.green))
         .child(
             row()
@@ -2876,82 +3881,6 @@ fn folder_picker_row(
                     move |s, tx| s.browse_folder(field, tx),
                 )),
         )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn secret_credential_group(
-    s: &AppState,
-    group_key: &'static str,
-    label: &str,
-    dropdown_id: DropdownId,
-    select_key: &'static str,
-    input_key: &'static str,
-    input_label: &'static str,
-    action: SecretAction,
-    secret: &rune::SecretInput,
-    disabled: bool,
-    pal: &'static Colors,
-    on_action: impl Fn(&mut AppState, SecretAction) + Copy + 'static,
-    access: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::SecretInput + 'static,
-    overlays: &mut Vec<El>,
-) -> El {
-    let options: &[(&str, &str)] = &[
-        ("keep", "Keep current"),
-        ("replace", "Replace"),
-        ("clear", "Clear"),
-    ];
-    let mut g = col()
-        .key(group_key)
-        .w_full()
-        .gap(8.0)
-        .child(text(label.to_string()).font(t::LABEL).color(pal.green))
-        .child(select_dropdown(
-            s,
-            dropdown_id,
-            select_key,
-            label,
-            action.as_str(),
-            options,
-            disabled,
-            pal,
-            move |s, val| {
-                let next = match val {
-                    "replace" => SecretAction::Replace,
-                    "clear" => SecretAction::Clear,
-                    _ => SecretAction::Keep,
-                };
-                on_action(s, next);
-            },
-            overlays,
-        ));
-
-    if action == SecretAction::Replace {
-        let mut field = secret_input(secret, t::INPUT)
-            .key(input_key)
-            .label(input_label)
-            .w_full()
-            .h(40.0)
-            .px(11.0)
-            .align_y(Align::Center)
-            .color(pal.green)
-            .caret(pal.green, pal.selection.alpha(0.2))
-            .placeholder("Paste credential", pal.muted.alpha(0.6))
-            .radius(6.0)
-            .fill(if disabled {
-                pal.input_disabled
-            } else {
-                pal.card
-            })
-            .border(1.0, pal.border_input)
-            .disabled(disabled)
-            .focus_ring(1.5, 1.0, pal.green);
-        if !disabled {
-            field = field.on_secret_edit(access);
-        }
-        g = g.child(field);
-    }
-
-    g
 }
 
 fn styled_text_input(

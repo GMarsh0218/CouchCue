@@ -10,7 +10,8 @@ use rune::{Env, Runtime};
 use crate::api::{self, SecretAction, ServerStatusData, TorrentItem};
 use crate::backend::BackendProcess;
 use crate::state::{
-    validate_open_directory, AppState, ConfirmDownloadAction, DropdownId, SettingsTab, ViewTab,
+    validate_open_directory, AppState, ConfirmDownloadAction, DropdownId, SettingsTab,
+    ThemePreference, ViewTab,
 };
 use crate::view::{view, TITLEBAR_HEIGHT, TITLEBAR_HEIGHT_COMPACT};
 
@@ -74,7 +75,7 @@ fn connect_and_settings_navigation_and_dropdowns_work_headlessly() {
     let mut rt = Runtime::new(
         AppState::default_scene(),
         view,
-        (660.0, 780.0),
+        (660.0, 1200.0),
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
@@ -83,26 +84,49 @@ fn connect_and_settings_navigation_and_dropdowns_work_headlessly() {
     tap(&mut rt, "phone-link", 0.1);
     assert_eq!(rt.state.toast, "Link copied.");
 
-    // Switch to Settings -> Connections tab.
+    // Switch to Settings -> Root grouped list + overview strip.
     tap(&mut rt, "nav-settings", 0.2);
     assert_eq!(rt.state.view, ViewTab::Settings);
-    assert_eq!(rt.state.settings_tab, SettingsTab::Connections);
+    assert_eq!(rt.state.settings_tab, SettingsTab::Root);
+    assert!(rt.find("settings-overview").is_some());
     assert!(rt.find("integration-provider").is_some());
 
-    // Open Release source dropdown and pick Prowlarr.
+    // Open Release source dropdown on Root and pick Prowlarr.
     tap(&mut rt, "integration-provider", 0.3);
     assert_eq!(rt.state.open_dropdown, Some(DropdownId::ReleaseProvider));
     tap(&mut rt, "integration-provider-opt-prowlarr", 0.4);
     assert_eq!(rt.state.connections.release_provider, "prowlarr");
     assert_eq!(rt.state.open_dropdown, None);
 
-    // Choose Replace on Prowlarr API key -> secret input mounts.
-    tap(&mut rt, "integration-prowlarrApiKey-action", 0.5);
-    tap(
-        &mut rt,
-        "integration-prowlarrApiKey-action-opt-replace",
-        0.6,
+    // Theme 3-way button switches Light, Dark, and back to System.
+    assert_eq!(rt.state.theme_preference, ThemePreference::System);
+    tap(&mut rt, "theme-opt-dark", 0.42);
+    assert_eq!(rt.state.theme_preference, ThemePreference::Dark);
+    assert!(rt.state.effective_dark(false));
+    tap(&mut rt, "theme-opt-light", 0.44);
+    assert_eq!(rt.state.theme_preference, ThemePreference::Light);
+    assert!(!rt.state.effective_dark(true));
+    tap(&mut rt, "theme-opt-system", 0.46);
+    assert_eq!(rt.state.theme_preference, ThemePreference::System);
+
+    // Drill into Prowlarr via list row; test masked Replace/Clear/Undo flow when a key is saved.
+    rt.update(|s, _| {
+        if let Some(snap) = s.connections.snapshot.as_mut() {
+            snap.prowlarr_api_key_set = true;
+        }
+    });
+    rt.frame(0.48);
+    tap(&mut rt, "settings-row-prowlarr", 0.5);
+    assert_eq!(rt.state.settings_tab, SettingsTab::Prowlarr);
+    assert!(rt.find("settings-overview").is_some());
+    tap(&mut rt, "prowlarr-key-clear", 0.52);
+    assert_eq!(
+        rt.state.connections.prowlarr_key_action,
+        SecretAction::Clear
     );
+    tap(&mut rt, "prowlarr-key-undo", 0.54);
+    assert_eq!(rt.state.connections.prowlarr_key_action, SecretAction::Keep);
+    tap(&mut rt, "prowlarr-key-replace", 0.55);
     assert_eq!(
         rt.state.connections.prowlarr_key_action,
         SecretAction::Replace
@@ -119,18 +143,22 @@ fn connect_and_settings_navigation_and_dropdowns_work_headlessly() {
     assert!(rt.state.connections.prowlarr_key_secret.is_empty());
     assert!(rt.find("integration-prowlarrApiKey-input").is_none());
 
-    // Switch through Folders, Downloads, and Credits tabs.
-    tap(&mut rt, "settings-tab-folders", 0.8);
+    // Switch directly via persistent overview tiles to Folders & Access, and via root to Downloads & Credits.
+    tap(&mut rt, "overview-tile-folders", 0.8);
     assert_eq!(rt.state.settings_tab, SettingsTab::Folders);
     assert!(rt.find("downloadFolder").is_some());
     assert!(rt.find("browse-download").is_some());
 
-    tap(&mut rt, "settings-tab-downloads", 0.9);
+    tap(&mut rt, "settings-back", 0.85);
+    assert_eq!(rt.state.settings_tab, SettingsTab::Root);
+
+    tap(&mut rt, "settings-row-downloads", 0.9);
     assert_eq!(rt.state.settings_tab, SettingsTab::Downloads);
     assert!(rt.find("maxDownloads").is_some());
     assert!(rt.find("seedingMode").is_some());
 
-    tap(&mut rt, "settings-tab-credits", 1.0);
+    tap(&mut rt, "settings-back", 0.95);
+    tap(&mut rt, "settings-row-credits", 1.0);
     assert_eq!(rt.state.settings_tab, SettingsTab::Credits);
     assert!(rt.find("link-tmdb").is_some());
     assert!(rt.find("link-tvmaze").is_some());
@@ -266,7 +294,6 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     assert!(rt.find(&format!("torrent-raw-{id_a}")).is_none());
     assert!(rt.find(&format!("torrent-staging-{id_a}")).is_none());
     tap(&mut rt, "nav-settings", 0.13);
-    tap(&mut rt, "settings-tab-downloads", 0.14);
     tap(&mut rt, "downloads-advanced-toggle", 0.15);
     tap(&mut rt, "nav-downloads", 0.155);
     assert!(rt.state.downloads.show_advanced);
@@ -276,7 +303,6 @@ fn downloads_tab_renders_filters_actions_move_and_confirm_headlessly() {
     assert!(rt.find(&format!("torrent-details-{id_a}")).is_none());
     tap(&mut rt, &format!("torrent-more-{id_a}"), 0.159);
     tap(&mut rt, "nav-settings", 0.16);
-    tap(&mut rt, "settings-tab-downloads", 0.17);
     tap(&mut rt, "downloads-advanced-toggle", 0.18);
     tap(&mut rt, "nav-downloads", 0.185);
     assert!(!rt.state.downloads.show_advanced);
@@ -624,11 +650,9 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
         assert_eq!(page, index);
     }
 
-    assert!(
-        api::fetch_devices(&state.desktop_origin, &state.code)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(api::fetch_devices(&state.desktop_origin, &state.code)
+        .unwrap()
+        .is_empty());
 
     ureq::post(format!("{}/api/devices/pair", state.desktop_origin))
         .header("X-Pairing-Code", state.code.as_str())
@@ -638,11 +662,9 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].label, "Test phone");
     api::revoke_device(&state.desktop_origin, &state.code, &devices[0].device_id).unwrap();
-    assert!(
-        api::fetch_devices(&state.desktop_origin, &state.code)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(api::fetch_devices(&state.desktop_origin, &state.code)
+        .unwrap()
+        .is_empty());
 
     // Fetch & save integrations through the real loopback Axum API.
     let loaded = api::fetch_integrations(&state.desktop_origin, &state.code).unwrap();

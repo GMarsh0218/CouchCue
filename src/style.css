@@ -11,6 +11,7 @@
   --bg-translucent: #f6f5eff5;
   --close-bg: #f6f5efe8;
   --surface: #eeefe6;
+  --surface-recessed: #e4e6da;
   --surface-hover: #e1e5d8;
   --card: #ffffff;
   --input-disabled: #f2f1ea;
@@ -74,6 +75,7 @@
   --bg-translucent: #181d1af2;
   --close-bg: #181d1ae8;
   --surface: #232a25;
+  --surface-recessed: #131715;
   --surface-hover: #2d3630;
   --card: #1f2621;
   --input-disabled: #1b211d;
@@ -134,6 +136,7 @@
     --bg-translucent: #181d1af2;
     --close-bg: #181d1ae8;
     --surface: #232a25;
+    --surface-recessed: #131715;
     --surface-hover: #2d3630;
     --card: #1f2621;
     --input-disabled: #1b211d;

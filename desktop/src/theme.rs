@@ -3,11 +3,12 @@
 
 use std::sync::LazyLock;
 
-use rune::{Color, Family, TextStyle, hex};
+use rune::{hex, Color, Family, TextStyle};
 
 pub struct Colors {
     pub bg: Color,
     pub surface: Color,
+    pub surface_recessed: Color,
     pub surface_hover: Color,
     pub card: Color,
     pub qr_card: Color,
@@ -27,6 +28,9 @@ pub struct Colors {
     pub error_bg: Color,
     pub error_border: Color,
     pub danger_hover: Color,
+    pub notice_bg: Color,
+    pub notice_border: Color,
+    pub notice_text: Color,
     pub progress_track: Color,
     pub progress_fill: Color,
     pub badge_bg: Color,
@@ -49,6 +53,7 @@ fn c(s: &str) -> Color {
 static LIGHT: LazyLock<Colors> = LazyLock::new(|| Colors {
     bg: c("#f6f5ef"),
     surface: c("#eeefe6"),
+    surface_recessed: c("#e4e6da"),
     surface_hover: c("#e1e5d8"),
     card: c("#ffffff"),
     qr_card: c("#ffffff"),
@@ -68,6 +73,9 @@ static LIGHT: LazyLock<Colors> = LazyLock::new(|| Colors {
     error_bg: c("#f8e9e1"),
     error_border: c("#dfb4a3"),
     danger_hover: c("#f2dad0"),
+    notice_bg: c("#f6eedf"),
+    notice_border: c("#e0d6bf"),
+    notice_text: c("#6e603e"),
     progress_track: c("#e5e8dd"),
     progress_fill: c("#678054"),
     badge_bg: c("#e7ecde"),
@@ -86,6 +94,7 @@ static LIGHT: LazyLock<Colors> = LazyLock::new(|| Colors {
 static DARK: LazyLock<Colors> = LazyLock::new(|| Colors {
     bg: c("#181d1a"),
     surface: c("#232a25"),
+    surface_recessed: c("#131715"),
     surface_hover: c("#2d3630"),
     card: c("#1f2621"),
     qr_card: c("#ffffff"),
@@ -105,6 +114,9 @@ static DARK: LazyLock<Colors> = LazyLock::new(|| Colors {
     error_bg: c("#341f1a"),
     error_border: c("#6e392c"),
     danger_hover: c("#472922"),
+    notice_bg: c("#2c271c"),
+    notice_border: c("#574b31"),
+    notice_text: c("#e2d1a6"),
     progress_track: c("#2d3630"),
     progress_fill: c("#7ca66c"),
     badge_bg: c("#29372c"),
@@ -121,7 +133,11 @@ static DARK: LazyLock<Colors> = LazyLock::new(|| Colors {
 });
 
 pub fn palette(dark: bool) -> &'static Colors {
-    if dark { &DARK } else { &LIGHT }
+    if dark {
+        &DARK
+    } else {
+        &LIGHT
+    }
 }
 
 pub const SANS: Family = Family::Named("Segoe UI");

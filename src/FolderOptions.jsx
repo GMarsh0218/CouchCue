@@ -1,30 +1,28 @@
-import React, { useEffect, useState } from 'react';
-import { IntegrationSettings } from './IntegrationSettings';
+import React, { useCallback, useEffect, useState } from 'react';
+import { BrandIcon, ProwlarrSettingsPanel, TmdbSettingsPanel } from './IntegrationSettings';
 import GuestInvites from './GuestInvites';
 import { PairedDevices } from './PairedDevices';
 import './settings.css';
 
 function TMDBLogo() {
   const [failed, setFailed] = useState(false);
-  return failed ? 'TMDB' : <img src="https://www.themoviedb.org/assets/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg" alt="TMDB" width="68" style={{verticalAlign: 'middle'}} onError={() => setFailed(true)}/>;
+  return failed ? 'TMDB' : <img src="/tmdb.svg" alt="TMDB" width="32" style={{ verticalAlign: 'middle', borderRadius: 4, background: '#0d253f', padding: 3 }} onError={() => setFailed(true)}/>;
 }
 
-const settingsTabs = [['connections', 'Connections'], ['folders', 'Folders'], ['downloads', 'Downloads'], ['credits', 'Credits']];
-
+const emptySecret = () => ({ action: 'keep', value: '' });
 const defaults = { tvFolder: '', moviesFolder: '', downloadFolder: '', downloadLimitKiB: 0, uploadLimitKiB: 0, maxDownloads: 3, seedingMode: 'ratio', seedRatio: 1 };
-export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolders = false, onIntegrationsChanged, deviceStatus, onForget, onDisconnect, onOpenInbox }) {
-  const [tab, setTab] = useState('connections');
-  function tabKeyDown(event, index) {
-    let next;
-    if (event.key === 'ArrowRight') next = (index + 1) % settingsTabs.length;
-    else if (event.key === 'ArrowLeft') next = (index + settingsTabs.length - 1) % settingsTabs.length;
-    else if (event.key === 'Home') next = 0;
-    else if (event.key === 'End') next = settingsTabs.length - 1;
-    else return;
-    event.preventDefault();
-    setTab(settingsTabs[next][0]);
-    event.currentTarget.parentElement.children[next].focus();
-  }
+
+function SvgIco({ d }) {
+  return <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d}/></svg>;
+}
+
+export function OptionsPage({
+  initialScreen = 'root', showAdvanced, toggleAdvanced, api, canManageFolders = false, onIntegrationsChanged,
+  deviceStatus, computer, themeMode = 'system', onThemeModeChange, onForget, onDisconnect, onOpenInbox,
+}) {
+  const [screen, setScreen] = useState(initialScreen);
+
+  // Options state (/options)
   const [folders, setFolders] = useState(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -32,76 +30,594 @@ export function OptionsPage({ showAdvanced, toggleAdvanced, api, canManageFolder
   const [retry, setRetry] = useState(0);
   const [libraries, setLibraries] = useState(null);
   const [finding, setFinding] = useState(false);
+
+  // Integrations state (/integrations)
+  const [snapshot, setSnapshot] = useState(null);
+  const [provider, setProvider] = useState('auto');
+  const [url, setUrl] = useState('');
+  const [ids, setIds] = useState('');
+  const [hosts, setHosts] = useState('');
+  const [prowlarrKey, setProwlarrKey] = useState(emptySecret);
+  const [tmdbToken, setTmdbToken] = useState(emptySecret);
+  const [intBusy, setIntBusy] = useState(false);
+  const [intError, setIntError] = useState('');
+  const [intMessage, setIntMessage] = useState('');
+  const [indexers, setIndexers] = useState([]);
+  const [intRetry, setIntRetry] = useState(0);
+
+  // Overview counts for Paired devices & Suggestion links
+  const [deviceCount, setDeviceCount] = useState(null);
+  const [guestCount, setGuestCount] = useState(null);
+  const [rootToast, setRootToast] = useState('');
+
+  const showAccess = Boolean(deviceStatus?.devicePairingAvailable || deviceStatus?.guestInvitesAvailable === true);
+
+  const applyIntegration = useCallback(data => {
+    setSnapshot(data);
+    setProvider(data.releaseProvider || 'auto');
+    setUrl(data.prowlarrUrl || '');
+    setIds((data.prowlarrIndexerIds || []).join(', '));
+    setHosts((data.prowlarrRedirectHosts || []).join(', '));
+    setProwlarrKey(emptySecret());
+    setTmdbToken(emptySecret());
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setError('');
+    api('/options', { signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setFolders({ ...defaults, ...data }); })
+      .catch(err => { if (!controller.signal.aborted) setError(err.message); });
+    return () => controller.abort();
+  }, [api, retry]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setIntError('');
+    api('/integrations', { signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) applyIntegration(data); })
+      .catch(err => { if (!controller.signal.aborted) setIntError(err.message); });
+    return () => controller.abort();
+  }, [api, intRetry, applyIntegration]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    if (canManageFolders && deviceStatus?.devicePairingAvailable) {
+      api('/devices', { signal: controller.signal })
+        .then(data => { if (!controller.signal.aborted) setDeviceCount(data.items?.length || 0); })
+        .catch(() => {});
+    }
+    if (deviceStatus?.guestInvitesAvailable === true) {
+      api('/invites', { signal: controller.signal })
+        .then(data => { if (!controller.signal.aborted) setGuestCount(data.items?.length || 0); })
+        .catch(() => {});
+    }
+    return () => controller.abort();
+  }, [api, canManageFolders, deviceStatus?.devicePairingAvailable, deviceStatus?.guestInvitesAvailable]);
+
+  const controlled = field => (snapshot?.environmentControlled || []).includes(field);
+
+  function buildIntegrationPayload(overrideProvider) {
+    const parts = ids.trim() ? ids.split(',').map(x => x.trim()) : [];
+    if (parts.some(x => !/^[1-9]\d*$/.test(x) || !Number.isSafeInteger(Number(x))) || parts.length > 100) {
+      throw new Error('Enter valid positive indexer IDs separated by commas.');
+    }
+    const values = {
+      prowlarrIndexerIds: parts.map(Number),
+      prowlarrRedirectHosts: hosts.trim() ? hosts.split(',').map(x => x.trim()) : [],
+      releaseProvider: overrideProvider ?? provider,
+    };
+    if (!controlled('prowlarrUrl')) values.prowlarrUrl = url.trim();
+    if (!controlled('prowlarrApiKey')) values.prowlarrApiKey = prowlarrKey.action === 'replace' ? { action: 'replace', value: prowlarrKey.value } : { action: prowlarrKey.action };
+    if (!controlled('tmdbReadAccessToken')) values.tmdbReadAccessToken = tmdbToken.action === 'replace' ? { action: 'replace', value: tmdbToken.value } : { action: tmdbToken.action };
+    return values;
+  }
+
+  async function saveOrTestIntegration(testProvider, overrideProvider) {
+    setIntBusy(true);
+    setIntError('');
+    setIntMessage('');
+    setRootToast('');
+    try {
+      const values = buildIntegrationPayload(overrideProvider);
+      const result = await api('/integrations', { method: 'POST', body: JSON.stringify(values) });
+      applyIntegration(result);
+      onIntegrationsChanged?.();
+      if (!testProvider) {
+        const msg = 'Connection settings saved.';
+        setIntMessage(msg);
+        if (overrideProvider !== undefined) setRootToast(msg);
+        return;
+      }
+      const tested = await api('/integrations/test', { method: 'POST', body: JSON.stringify({ provider: testProvider }) });
+      if (testProvider === 'prowlarr') {
+        setIndexers(tested.indexers || []);
+        setIntMessage(`Prowlarr connection succeeded${tested.version ? ` (version ${tested.version})` : ''}. ${(tested.warnings || []).join(' ')}`.trim());
+      } else {
+        setIntMessage('TMDB connection succeeded.');
+      }
+    } catch (err) {
+      setIntError(err.message);
+    } finally {
+      setIntBusy(false);
+    }
+  }
+
   async function findLibraries() {
     setFinding(true); setError(''); setLibraries(null);
     try { setLibraries(await api('/media-libraries')); }
     catch (err) { setError(err.message); }
     finally { setFinding(false); }
   }
-  useEffect(() => {
-    const controller = new AbortController();
+
+  function edit(key, value) {
+    setFolders(current => ({ ...current, [key]: value }));
+    setMessage('');
+  }
+
+  async function saveOptions(e, scope) {
+    e.preventDefault();
     setError('');
-    api('/options', { signal: controller.signal }).then(data => setFolders({ ...defaults, ...data })).catch(err => { if (!controller.signal.aborted) setError(err.message); });
-    return () => controller.abort();
-  }, [retry]);
-  function edit(key, value) { setFolders(current => ({ ...current, [key]: value })); setMessage(''); }
-  async function save(e) {
-    e.preventDefault(); setError(''); setMessage('');
+    setMessage('');
     const values = { ...folders };
     if (!canManageFolders) for (const key of ['tvFolder', 'moviesFolder', 'downloadFolder']) delete values[key];
     for (const key of ['downloadLimitKiB', 'uploadLimitKiB', 'maxDownloads']) {
       values[key] = Number(folders[key]);
       if (String(folders[key]).trim() === '' || !Number.isSafeInteger(values[key]) || values[key] < (key === 'maxDownloads' ? 1 : 0) || values[key] > (key === 'maxDownloads' ? 100 : 2097151)) {
-        setTab('downloads'); setError('Enter whole numbers: speed limits must be between 0 and 2,097,151 KiB/s, and simultaneous downloads between 1 and 100.'); return;
+        setScreen('limits');
+        setError('Enter whole numbers: speed limits must be between 0 and 2,097,151 KiB/s, and simultaneous downloads between 1 and 100.');
+        return;
       }
     }
     values.seedRatio = Number(folders.seedRatio);
-    if (!Number.isFinite(values.seedRatio) || values.seedRatio <= 0 || values.seedRatio > 1000) { setTab('downloads'); setError('The share ratio must be greater than zero and no more than 1,000.'); return; }
-    if (canManageFolders && !values.downloadFolder.trim()) { setTab('folders'); setError('Choose a download folder.'); return; }
+    if (!Number.isFinite(values.seedRatio) || values.seedRatio <= 0 || values.seedRatio > 1000) {
+      setScreen('limits');
+      setError('The share ratio must be greater than zero and no more than 1,000.');
+      return;
+    }
+    if (canManageFolders && !values.downloadFolder.trim()) {
+      setScreen('folders');
+      setError('Choose a download folder.');
+      return;
+    }
     setSaving(true);
-    try { setFolders({ ...defaults, ...await api('/options', { method: 'POST', body: JSON.stringify(values) }) }); setMessage('Settings saved on your computer. Available to every paired device.'); }
-    catch (err) { setError(err.message); }
-    finally { setSaving(false); }
+    try {
+      setFolders({ ...defaults, ...await api('/options', { method: 'POST', body: JSON.stringify(values) }) });
+      setMessage(scope === 'folders' ? 'Folder locations saved on your computer.' : 'Settings saved on your computer. Available to every paired device.');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSaving(false);
+    }
   }
+
+  function openScreen(next) {
+    setIntMessage('');
+    setIntError('');
+    setMessage('');
+    setError('');
+    setScreen(next);
+  }
+
+  function toggleTile(target) {
+    openScreen(screen === target ? 'root' : target);
+  }
+
   const locked = saving || finding;
-  return <section className="options-page"><h2>Settings</h2>
-    <div className="settings-tabs" role="tablist" aria-label="Settings categories">{settingsTabs.map(([id, label], index) => <button key={id} type="button" role="tab" id={`settings-tab-${id}`} aria-controls={`settings-panel-${id}`} aria-selected={tab === id} tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)} onKeyDown={event => tabKeyDown(event, index)}>{label}</button>)}</div>
-    <div role="tabpanel" id="settings-panel-connections" aria-labelledby="settings-tab-connections" hidden={tab !== 'connections'} tabIndex={0}>
-      <IntegrationSettings api={api} canManageIntegrations={canManageFolders} onSaved={onIntegrationsChanged}/>
-      {deviceStatus?.devicePairingAvailable && <PairedDevices api={api} status={deviceStatus} onForget={onForget} onDisconnect={onDisconnect}/>}
-      {tab === 'connections' && deviceStatus?.guestInvitesAvailable === true && <GuestInvites api={api} onOpenInbox={onOpenInbox}/>}
+  const inSub = screen !== 'root';
+
+  // Overview computed labels
+  const effectiveSource = snapshot?.effectiveReleaseProvider === 'prowlarr' ? 'Prowlarr' : 'YTS';
+  const sourceSub = !snapshot ? 'Loading…'
+    : provider === 'auto' ? `Auto${indexers.length ? ` · ${indexers.length} indexers` : ''}`
+      : provider === 'prowlarr' ? `Manual${indexers.length ? ` · ${indexers.length} indexers` : ''}`
+        : 'Movies only';
+
+  const tmdbReady = Boolean(snapshot?.tmdbConfigured);
+  const prowlarrReady = Boolean(snapshot?.prowlarrConfigured);
+
+  const folderCount = folders ? [folders.downloadFolder, folders.moviesFolder, folders.tvFolder].filter(v => String(v || '').trim()).length : 0;
+  const folderTileVal = folders ? `${folderCount} configured` : 'Loading…';
+  const folderTileSub = !folders ? 'Checking paths'
+    : folders.moviesFolder && folders.tvFolder ? 'Movies & TV set'
+      : folders.moviesFolder ? 'Movies set'
+        : folders.tvFolder ? 'TV set'
+          : 'Staging folder only';
+
+  const accessParts = [];
+  if (deviceStatus?.devicePairingAvailable) {
+    if (canManageFolders && deviceCount !== null) accessParts.push(`${deviceCount} ${deviceCount === 1 ? 'device' : 'devices'}`);
+    else if (!canManageFolders) accessParts.push(deviceStatus.authMode === 'device' ? 'This device' : 'Session');
+  }
+  if (deviceStatus?.guestInvitesAvailable === true && guestCount !== null) {
+    accessParts.push(`${guestCount} ${guestCount === 1 ? 'guest' : 'guests'}`);
+  }
+  const accessTileVal = accessParts.length ? accessParts.join(' · ') : 'Manage access';
+
+  const limitsSub = !folders ? 'Loading…' : [
+    folders.downloadLimitKiB > 0 ? `${Number(folders.downloadLimitKiB).toLocaleString()} KiB/s down` : 'Unlimited down',
+    folders.uploadLimitKiB > 0 ? `${Number(folders.uploadLimitKiB).toLocaleString()} KiB/s up` : 'Unlimited up',
+    folders.seedingMode === 'ratio' ? `Ratio ${folders.seedRatio}` : folders.seedingMode === 'unlimited' ? 'Keep sharing' : 'Stop sharing',
+    `Max ${folders.maxDownloads}`,
+  ].join(' · ');
+
+  const foldersRowSub = !folders ? 'Loading…'
+    : [folders.moviesFolder, folders.tvFolder].filter(Boolean).join(' · ') || folders.downloadFolder || 'Set download and library paths';
+
+  return <section className="settings-page">
+    <div className="settings-head">
+      <div>
+        <h1>Settings</h1>
+        <p>{computer ? `Saved on ${computer} and shared across paired devices.` : 'Saved on your computer and shared across paired devices.'}</p>
+      </div>
+      <span className="settings-host-pill">
+        <span className={`settings-dot ${canManageFolders ? '' : 'is-warn'}`}/>
+        {canManageFolders ? <>Editing on <strong>host PC</strong></> : <>Viewing from <strong>paired device</strong></>}
+      </span>
     </div>
-    <div className="settings-credits" role="tabpanel" id="settings-panel-credits" aria-labelledby="settings-tab-credits" hidden={tab !== 'credits'} tabIndex={0}>
-      <h3>Credits</h3>
+
+    {rootToast && screen === 'root' && <p className="settings-toast" role="status">{rootToast}</p>}
+
+    {/* Persistent Overview Strip */}
+    <section className={`settings-overview ${showAccess ? '' : 'has-3'} ${inSub ? 'is-recessed' : ''}`} aria-label="Settings overview">
+      <button type="button" className={`settings-tile ${screen === 'prowlarr' ? 'is-current' : ''}`} aria-current={screen === 'prowlarr' ? 'page' : undefined} onClick={() => toggleTile('prowlarr')}>
+        <span className="settings-tile-label">Release source</span>
+        <strong className="settings-tile-value"><span className={`settings-dot ${prowlarrReady || effectiveSource === 'YTS' ? '' : 'is-warn'}`}/>{snapshot ? effectiveSource : '…'}</strong>
+        <span className="settings-tile-sub">{sourceSub}</span>
+      </button>
+
+      <button type="button" className={`settings-tile ${screen === 'tmdb' ? 'is-current' : ''}`} aria-current={screen === 'tmdb' ? 'page' : undefined} onClick={() => toggleTile('tmdb')}>
+        <span className="settings-tile-label">Movie catalog</span>
+        <strong className="settings-tile-value"><span className={`settings-dot ${tmdbReady ? '' : 'is-warn'}`}/>{snapshot ? (tmdbReady ? 'TMDB' : 'YTS only') : '…'}</strong>
+        <span className="settings-tile-sub">{snapshot ? (tmdbReady ? 'Connected' : 'Add TMDB for filters') : 'Loading…'}</span>
+      </button>
+
+      <button type="button" className={`settings-tile ${screen === 'folders' ? 'is-current' : ''}`} aria-current={screen === 'folders' ? 'page' : undefined} onClick={() => toggleTile('folders')}>
+        <span className="settings-tile-label">Library folders</span>
+        <strong className="settings-tile-value">{folderTileVal}</strong>
+        <span className="settings-tile-sub">{folderTileSub}</span>
+      </button>
+
+      {showAccess && <button type="button" className={`settings-tile ${screen === 'access' ? 'is-current' : ''}`} aria-current={screen === 'access' ? 'page' : undefined} onClick={() => toggleTile('access')}>
+        <span className="settings-tile-label">Household access</span>
+        <strong className="settings-tile-value">{accessTileVal}</strong>
+        <span className="settings-tile-sub">{canManageFolders ? 'Devices & guest links' : 'This browser'}</span>
+      </button>}
+    </section>
+
+    {/* ROOT LIST */}
+    {screen === 'root' && <>
+      {intError && <p className="error-text" role="alert">{intError}{!snapshot && <button type="button" className="text-button" onClick={() => setIntRetry(n => n + 1)}>Retry</button>}</p>}
+      {error && <p className="error-text" role="alert">{error}{!folders && <button type="button" className="text-button" onClick={() => setRetry(n => n + 1)}>Reload</button>}</p>}
+
+      <div className="settings-group-label">Media sources</div>
+      <div className="settings-group">
+        <div className="settings-row">
+          <div className="settings-row-left">
+            <span className="settings-row-ico" aria-hidden="true"><SvgIco d="M16 3l4 4-4 4M20 7H4M8 21l-4-4 4-4M4 17h16"/></span>
+            <div className="settings-row-text">
+              <label className="settings-row-title" htmlFor="integration-provider">Release source</label>
+              <span className="settings-row-sub">Automatic uses Prowlarr when reachable, otherwise YTS.</span>
+            </div>
+          </div>
+          <select
+            id="integration-provider"
+            className="settings-inline-select"
+            value={provider}
+            disabled={intBusy || !snapshot || !canManageFolders}
+            onChange={e => {
+              const next = e.target.value;
+              setProvider(next);
+              if (canManageFolders) saveOrTestIntegration(null, next);
+            }}
+          >
+            <option value="auto">Automatic</option>
+            <option value="prowlarr">Prowlarr</option>
+            <option value="yts">YTS</option>
+          </select>
+        </div>
+
+        <button type="button" className="settings-row" onClick={() => openScreen('prowlarr')}>
+          <div className="settings-row-left">
+            <BrandIcon src="/prowlarr.svg" fallback="P" className="is-brand"/>
+            <div className="settings-row-text">
+              <span className="settings-row-title">Prowlarr</span>
+              <span className="settings-row-sub">{url || 'Search torrent indexers for movies and TV'}</span>
+            </div>
+          </div>
+          <span className="settings-row-right">
+            <span className={`settings-pill ${prowlarrReady ? '' : 'is-warn'}`}>
+              <span className={`settings-dot ${prowlarrReady ? '' : 'is-warn'}`}/>
+              {prowlarrReady ? 'Connected' : 'Setup needed'}
+            </span>
+            <span className="settings-chev" aria-hidden="true">›</span>
+          </span>
+        </button>
+
+        <button type="button" className="settings-row" onClick={() => openScreen('tmdb')}>
+          <div className="settings-row-left">
+            <BrandIcon src="/tmdb.svg" fallback="T" className="is-brand is-tmdb"/>
+            <div className="settings-row-text">
+              <span className="settings-row-title">TMDB catalog</span>
+              <span className="settings-row-sub">Movie browsing, ratings, and genre filters</span>
+            </div>
+          </div>
+          <span className="settings-row-right">
+            <span className={`settings-pill ${tmdbReady ? '' : 'is-warn'}`}>
+              <span className={`settings-dot ${tmdbReady ? '' : 'is-warn'}`}/>
+              {tmdbReady ? 'Connected' : 'Setup needed'}
+            </span>
+            <span className="settings-chev" aria-hidden="true">›</span>
+          </span>
+        </button>
+      </div>
+
+      <div className="settings-group-label">Storage &amp; downloads</div>
+      <div className="settings-group">
+        <button type="button" className="settings-row" onClick={() => openScreen('folders')}>
+          <div className="settings-row-left">
+            <span className="settings-row-ico" aria-hidden="true"><SvgIco d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></span>
+            <div className="settings-row-text">
+              <span className="settings-row-title">Folder locations</span>
+              <span className="settings-row-sub">{foldersRowSub}</span>
+            </div>
+          </div>
+          <span className="settings-row-right"><span className="settings-chev" aria-hidden="true">›</span></span>
+        </button>
+
+        <button type="button" className="settings-row" onClick={() => openScreen('limits')}>
+          <div className="settings-row-left">
+            <span className="settings-row-ico" aria-hidden="true"><SvgIco d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></span>
+            <div className="settings-row-text">
+              <span className="settings-row-title">Transfer limits &amp; sharing</span>
+              <span className="settings-row-sub">{limitsSub}</span>
+            </div>
+          </div>
+          <span className="settings-row-right"><span className="settings-chev" aria-hidden="true">›</span></span>
+        </button>
+
+        <div className="settings-row">
+          <div className="settings-row-left">
+            <span className="settings-row-ico" aria-hidden="true"><SvgIco d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5m0-9v.2"/></span>
+            <div className="settings-row-text">
+              <span className="settings-row-title">Show detailed torrent info</span>
+              <span className="settings-row-sub">Raw release names, staging paths, and indexer tags</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            className="settings-switch"
+            aria-checked={showAdvanced}
+            aria-label="Show detailed torrent info"
+            onClick={() => toggleAdvanced(!showAdvanced)}
+          />
+        </div>
+      </div>
+
+      <div className="settings-group-label">Appearance, household &amp; about</div>
+      <div className="settings-group">
+        {showAccess && <button type="button" className="settings-row" onClick={() => openScreen('access')}>
+          <div className="settings-row-left">
+            <span className="settings-row-ico" aria-hidden="true"><SvgIco d="M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm5 16h.01"/></span>
+            <div className="settings-row-text">
+              <span className="settings-row-title">Paired devices &amp; guest links</span>
+              <span className="settings-row-sub">{canManageFolders ? 'Manage signed-in devices and Wi-Fi suggestion links' : 'Manage this browser’s pairing and active guest links'}</span>
+            </div>
+          </div>
+          <span className="settings-row-right"><span className="settings-chev" aria-hidden="true">›</span></span>
+        </button>}
+
+        <div className="settings-row">
+          <div className="settings-row-left">
+            <span className="settings-row-ico" aria-hidden="true"><SvgIco d="M12 3v2m0 14v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M3 12h2m14 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0"/></span>
+            <div className="settings-row-text">
+              <span className="settings-row-title">Theme</span>
+              <span className="settings-row-sub">Choose light, dark, or match your device</span>
+            </div>
+          </div>
+          <div className="settings-segmented" role="group" aria-label="Theme">
+            {[['light', 'Light'], ['dark', 'Dark'], ['system', 'System']].map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={themeMode === mode}
+                onClick={() => onThemeModeChange?.(mode)}
+              >{label}</button>
+            ))}
+          </div>
+        </div>
+
+        <button type="button" className="settings-row" onClick={() => openScreen('credits')}>
+          <div className="settings-row-left">
+            <span className="settings-row-ico" aria-hidden="true">✦</span>
+            <div className="settings-row-text">
+              <span className="settings-row-title">Credits</span>
+              <span className="settings-row-sub">TMDB &amp; TVmaze catalog attribution</span>
+            </div>
+          </div>
+          <span className="settings-row-right"><span className="settings-chev" aria-hidden="true">›</span></span>
+        </button>
+      </div>
+    </>}
+
+    {/* SUB-SCREEN BACK BAR */}
+    {inSub && <div className="settings-sub-bar">
+      <button type="button" className="settings-back" onClick={() => openScreen('root')}>← All settings</button>
+    </div>}
+
+    {/* PROWLARR SUB-SCREEN */}
+    {screen === 'prowlarr' && <ProwlarrSettingsPanel
+      snapshot={snapshot}
+      canManage={canManageFolders}
+      busy={intBusy}
+      error={intError}
+      message={intMessage}
+      onRetry={() => { setIntError(''); setIntRetry(n => n + 1); }}
+      url={url}
+      setUrl={setUrl}
+      apiKey={prowlarrKey}
+      setApiKey={setProwlarrKey}
+      ids={ids}
+      setIds={setIds}
+      hosts={hosts}
+      setHosts={setHosts}
+      indexers={indexers}
+      onSave={() => saveOrTestIntegration(null)}
+      onTest={() => saveOrTestIntegration('prowlarr')}
+    />}
+
+    {/* TMDB SUB-SCREEN */}
+    {screen === 'tmdb' && <TmdbSettingsPanel
+      snapshot={snapshot}
+      canManage={canManageFolders}
+      busy={intBusy}
+      error={intError}
+      message={intMessage}
+      onRetry={() => { setIntError(''); setIntRetry(n => n + 1); }}
+      token={tmdbToken}
+      setToken={setTmdbToken}
+      onSave={() => saveOrTestIntegration(null)}
+      onTest={() => saveOrTestIntegration('tmdb')}
+    />}
+
+    {/* FOLDERS SUB-SCREEN */}
+    {screen === 'folders' && <section className="settings-card" aria-label="Folder locations">
+      <div className="settings-card-head">
+        <div>
+          <h2>Folder locations</h2>
+          <p>Downloads start in the download folder. Completed movies and TV shows move to their selected folders, if set.</p>
+        </div>
+      </div>
+
+      {error && <p className="error-text" role="alert">{error}{!folders && <button type="button" className="text-button" onClick={() => setRetry(r => r + 1)}>Reload</button>}</p>}
+      {!folders ? <p className="settings-status is-muted" role="status">{error ? 'Could not load options.' : 'Loading options…'}</p> : <form onSubmit={e => saveOptions(e, 'folders')} noValidate style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+        {!canManageFolders && <p className="notice">Folder locations are read-only here. Change them in Settings on the computer running Couch Cue.</p>}
+
+        {canManageFolders && <>
+          <div className="settings-lib-banner">
+            <div>
+              <strong>Import from Jellyfin or Plex</strong>
+              <span>Detect local movie and TV library folders automatically.</span>
+            </div>
+            <button type="button" className="secondary" disabled={locked} onClick={findLibraries}>{finding ? 'Finding libraries…' : 'Find Jellyfin / Plex folders'}</button>
+          </div>
+
+          {libraries && <section className="settings-lib-list" aria-label="Import media library folders">
+            <p className="settings-status is-muted" role="status">{libraries.items.length ? 'Choose a folder below, then Save folders to keep it.' : libraries.servers.length ? 'Local server data found, but no accessible TV or movie folders were found.' : 'No local Jellyfin or Plex library data found in the supported locations.'}</p>
+            {libraries.items.map((item, index) => <div className="settings-lib-item" key={index}>
+              <div>
+                <strong>{item.source} · {item.name} · {item.kind === 'tvFolder' ? 'TV' : 'Movies'}</strong>
+                <p>{item.path}</p>
+              </div>
+              <button type="button" className="secondary" disabled={locked} onClick={() => { edit(item.kind, item.path); setMessage('Folder selected. Save folders to keep it.'); }}>Use for {item.kind === 'tvFolder' ? 'TV' : 'Movies'}</button>
+            </div>)}
+            {libraries.warnings.map((warning, index) => <p key={index} className="error-text">{warning}</p>)}
+          </section>}
+        </>}
+
+        <div className="settings-field">
+          <div className="settings-field-head">
+            <label htmlFor="downloadFolder">Download folder</label>
+            <span className="settings-field-hint">Required</span>
+          </div>
+          <input id="downloadFolder" required value={folders.downloadFolder} readOnly={!canManageFolders} disabled={locked} onChange={e => edit('downloadFolder', e.target.value)} placeholder="Absolute PC folder path"/>
+        </div>
+
+        <div className="settings-grid-2">
+          <div className="settings-field">
+            <label htmlFor="moviesFolder">Movies folder</label>
+            <input id="moviesFolder" value={folders.moviesFolder} readOnly={!canManageFolders} disabled={locked} onChange={e => edit('moviesFolder', e.target.value)} placeholder="Absolute PC folder path"/>
+          </div>
+          <div className="settings-field">
+            <label htmlFor="tvFolder">TV Show folder</label>
+            <input id="tvFolder" value={folders.tvFolder} readOnly={!canManageFolders} disabled={locked} onChange={e => edit('tvFolder', e.target.value)} placeholder="Absolute PC folder path"/>
+          </div>
+        </div>
+
+        <small style={{ color: 'var(--muted)', fontSize: 12 }}>Folder changes apply to new downloads only; existing downloads keep their destination.</small>
+
+        {canManageFolders && <div className="settings-actions">
+          <button className="primary" disabled={locked}>{saving ? 'Saving…' : 'Save folders'}</button>
+        </div>}
+      </form>}
+      {message && <p className="settings-status" role="status">{message}</p>}
+    </section>}
+
+    {/* LIMITS & SHARING SUB-SCREEN */}
+    {screen === 'limits' && <section className="settings-card" aria-label="Transfer limits and sharing">
+      <div className="settings-card-head">
+        <div>
+          <h2>Transfer limits &amp; sharing</h2>
+          <p>Control transfer speeds, simultaneous downloads, and seeding behavior.</p>
+        </div>
+      </div>
+
+      {error && <p className="error-text" role="alert">{error}{!folders && <button type="button" className="text-button" onClick={() => setRetry(r => r + 1)}>Reload</button>}</p>}
+      {!folders ? <p className="settings-status is-muted" role="status">{error ? 'Could not load options.' : 'Loading options…'}</p> : <form onSubmit={e => saveOptions(e, 'limits')} noValidate style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+        <div className="settings-grid-2">
+          <div className="settings-field">
+            <label htmlFor="downloadLimitKiB">Download speed limit (KiB/s)</label>
+            <input id="downloadLimitKiB" type="number" required min={0} max={2097151} step="1" value={folders.downloadLimitKiB} disabled={locked} onChange={e => edit('downloadLimitKiB', e.target.value)}/>
+            <small>0 means unlimited. 1 KiB/s = 1,024 bytes per second.</small>
+          </div>
+          <div className="settings-field">
+            <label htmlFor="uploadLimitKiB">Upload speed limit (KiB/s)</label>
+            <input id="uploadLimitKiB" type="number" required min={0} max={2097151} step="1" value={folders.uploadLimitKiB} disabled={locked} onChange={e => edit('uploadLimitKiB', e.target.value)}/>
+            <small>0 means unlimited. 1 KiB/s = 1,024 bytes per second.</small>
+          </div>
+        </div>
+
+        <div className="settings-field">
+          <div className="settings-field-head">
+            <label htmlFor="maxDownloads">Simultaneous downloads</label>
+            <span className="settings-field-hint">1–100</span>
+          </div>
+          <input id="maxDownloads" type="number" required min={1} max={100} step="1" value={folders.maxDownloads} disabled={locked} onChange={e => edit('maxDownloads', e.target.value)} style={{ maxWidth: 160 }}/>
+        </div>
+
+        <div className="settings-grid-2">
+          <div className="settings-field">
+            <label htmlFor="seedingMode">After downloading</label>
+            <select id="seedingMode" value={folders.seedingMode} disabled={locked} onChange={e => edit('seedingMode', e.target.value)}>
+              <option value="ratio">Share until target ratio</option>
+              <option value="unlimited">Keep sharing</option>
+              <option value="stop">Stop sharing</option>
+            </select>
+            <small>Sharing uploads downloaded files to other people.</small>
+          </div>
+          {folders.seedingMode === 'ratio' && <div className="settings-field">
+            <label htmlFor="seedRatio">Target share ratio</label>
+            <input id="seedRatio" type="number" required min="0" max="1000" step="any" value={folders.seedRatio} disabled={locked} onChange={e => edit('seedRatio', e.target.value)}/>
+            <small>A ratio of 1 means you have uploaded as much as you downloaded. Downloads pause at the target.</small>
+          </div>}
+        </div>
+
+        <div className="settings-actions">
+          <button className="primary" disabled={locked}>{saving ? 'Saving…' : 'Save limits'}</button>
+        </div>
+      </form>}
+      {message && <p className="settings-status" role="status">{message}</p>}
+    </section>}
+
+    {/* ACCESS SUB-SCREEN */}
+    {screen === 'access' && <>
+      {deviceStatus?.devicePairingAvailable && <PairedDevices api={api} status={deviceStatus} onForget={onForget} onDisconnect={onDisconnect} onCountChange={setDeviceCount}/>}
+      {deviceStatus?.guestInvitesAvailable === true && <GuestInvites api={api} onOpenInbox={onOpenInbox} onCountChange={setGuestCount}/>}
+    </>}
+
+    {/* CREDITS SUB-SCREEN */}
+    {screen === 'credits' && <section className="settings-card settings-credits" aria-label="Credits">
+      <div className="settings-card-head">
+        <div>
+          <h2>Credits</h2>
+          <p>Catalog data providers powering Discover and Inbox.</p>
+        </div>
+      </div>
       <p>Movie data from <a href="https://www.themoviedb.org" target="_blank" rel="noreferrer"><TMDBLogo/></a>.</p>
       <p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
       <p>TV data from <a href="https://www.tvmaze.com" target="_blank" rel="noreferrer">TVmaze</a>, licensed under <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noreferrer">CC BY-SA 4.0</a>.</p>
-    </div>
-    {error && <p className="error-text" role="alert">{error}{!folders && <button className="text-button" onClick={() => setRetry(r => r + 1)}>Reload</button>}</p>}
-    {!folders ? <p role="status">{error ? 'Could not load options.' : 'Loading options…'}</p> : <form onSubmit={save} noValidate>
-      <div role="tabpanel" id="settings-panel-folders" aria-labelledby="settings-tab-folders" hidden={tab !== 'folders'} tabIndex={0}>
-      <h3>Folder locations</h3>
-      <p>Downloads start in the download folder. Completed movies and TV shows move to their selected folders, if set. Folder changes apply to new downloads only; existing downloads keep their destination, including any folder chosen with Move download.</p>
-      {!canManageFolders && <p className="notice">Folder locations are read-only here. Change them in Settings on the computer running Couch Cue.</p>}
-      {[['downloadFolder', 'Download folder'], ['moviesFolder', 'Movies folder'], ['tvFolder', 'TV Show folder']].map(([key, label]) => <div className="folder-setting" key={key}><label htmlFor={key}>{label}</label><div className="folder-path"><input id={key} required={key === 'downloadFolder'} value={folders[key]} readOnly={!canManageFolders} disabled={locked} onChange={e => edit(key, e.target.value)} placeholder="Absolute PC folder path"/></div></div>)}
-      {canManageFolders && <section aria-label="Import media library folders">
-        <button type="button" className="secondary" disabled={locked} onClick={findLibraries}>{finding ? 'Finding libraries...' : 'Find Jellyfin / Plex folders'}</button>
-        {libraries && <><p role="status">{libraries.items.length ? 'Choose a folder below, then Save settings to keep it.' : libraries.servers.length ? 'Local server data found, but no accessible TV or movie folders were found.' : 'No local Jellyfin or Plex library data found in the supported locations.'}</p>
-          {libraries.items.map((item, index) => <div className="folder-setting" key={index}><span>{item.source} · {item.name} · {item.kind === 'tvFolder' ? 'TV' : 'Movies'}</span><p className="folder-current">{item.path}</p><button type="button" className="secondary" disabled={locked} onClick={() => { edit(item.kind, item.path); setMessage('Folder selected. Save settings to keep it.'); }}>Use for {item.kind === 'tvFolder' ? 'TV' : 'Movies'}</button></div>)}
-          {libraries.warnings.map((warning, index) => <p key={index} className="error-text">{warning}</p>)}
-        </>}
-      </section>}
-      </div>
-      <div role="tabpanel" id="settings-panel-downloads" aria-labelledby="settings-tab-downloads" hidden={tab !== 'downloads'} tabIndex={0}>
-      <label className="torrent-advanced-toggle"><input type="checkbox" checked={showAdvanced} onChange={e => toggleAdvanced(e.target.checked)}/><span>Show detailed torrent info</span></label>
-      <h3>Download limits</h3><p>Control transfer speeds and how many downloads run at once.</p>
-      <div className="download-settings">{[['downloadLimitKiB', 'Download speed limit (KiB/s)', 0], ['uploadLimitKiB', 'Upload speed limit (KiB/s)', 0], ['maxDownloads', 'Simultaneous downloads', 1]].map(([key, label, min]) => <div className="folder-setting" key={key}><label htmlFor={key}>{label}</label><input id={key} type="number" required min={min} max={key === 'maxDownloads' ? 100 : 2097151} step="1" value={folders[key]} disabled={locked} onChange={e => edit(key, e.target.value)}/>{min === 0 && <small>0 means unlimited. 1 KiB/s = 1,024 bytes per second.</small>}</div>)}</div>
-      <h3>Sharing</h3><p>Choose how long to share files after downloading.</p>
-      <div className="folder-setting"><label htmlFor="seedingMode">After downloading</label><select id="seedingMode" value={folders.seedingMode} disabled={locked} onChange={e => edit('seedingMode', e.target.value)}><option value="ratio">Share until target ratio</option><option value="unlimited">Keep sharing</option><option value="stop">Stop sharing</option></select><small>Sharing uploads downloaded files to other people.</small></div>
-      {folders.seedingMode === 'ratio' && <div className="folder-setting"><label htmlFor="seedRatio">Target share ratio</label><input id="seedRatio" type="number" required min="0" max="1000" step="any" value={folders.seedRatio} disabled={locked} onChange={e => edit('seedRatio', e.target.value)}/><small>A ratio of 1 means you have uploaded as much as you downloaded. Downloads pause at the target. Choose Resume to keep sharing beyond it.</small></div>}
-      </div>
-      <div className="settings-save" hidden={tab !== 'folders' && tab !== 'downloads'}><button className="primary" disabled={locked}>{saving ? 'Saving…' : 'Save settings'}</button><small>Saves folder and download preferences across both tabs.</small></div></form>}
-    {message && <p role="status">{message}</p>}
+    </section>}
   </section>;
 }
 

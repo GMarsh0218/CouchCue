@@ -196,7 +196,7 @@ export function CreateSuggestionLink({ api, Dialog, onManageLinks }) {
   </>;
 }
 
-export default function GuestInvites({ api, onOpenInbox }) {
+export default function GuestInvites({ api, onOpenInbox, onCountChange }) {
   const [links, setLinks] = useState(null);
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -209,14 +209,17 @@ export default function GuestInvites({ api, onOpenInbox }) {
     setBusy(true);
     setError('');
     api('/invites', { signal }).then(data => {
-      if (!signal.aborted) setLinks(data);
+      if (!signal.aborted) {
+        setLinks(data);
+        onCountChange?.(data.items?.length || 0);
+      }
     }).catch(err => {
       if (!signal.aborted) setError(err.message);
     }).finally(() => {
       if (!signal.aborted) setBusy(false);
     });
     return () => controller.abort();
-  }, [api, refresh]);
+  }, [api, refresh, onCountChange]);
 
   async function revoke(invite) {
     if (busy) return;
@@ -226,28 +229,39 @@ export default function GuestInvites({ api, onOpenInbox }) {
     setMessage('');
     try {
       await api('/invites/revoke', { method: 'POST', body: JSON.stringify({ inviteId: invite.inviteId }) });
-      setLinks(current => current ? { ...current, items: current.items.filter(item => item.inviteId !== invite.inviteId) } : current);
+      setLinks(current => {
+        if (!current) return current;
+        const nextItems = current.items.filter(item => item.inviteId !== invite.inviteId);
+        onCountChange?.(nextItems.length);
+        return { ...current, items: nextItems };
+      });
       setMessage('Link revoked.');
     } catch (err) { setError(err.message); }
     finally { setBusy(false); }
   }
 
-  return <section className="paired-devices guest-invites">
-    <div className="device-row">
-      <h3>Suggestion links</h3>
-      <button type="button" className="secondary" disabled={busy} onClick={() => setRefresh(n => n + 1)}>Refresh</button>
-    </div>
-    <p>Active links let people on your home Wi-Fi suggest titles without starting downloads. Create new links in Inbox.</p>
-    {onOpenInbox && <div className="guest-invites-actions"><button type="button" className="secondary" onClick={onOpenInbox}>Create link in Inbox</button></div>}
-    {error && <p className="error-text" role="alert">{error}</p>}
-    <p role="status">{busy ? 'Updating links…' : message}</p>
-    {!busy && !error && links && !links.items.length && <p>No active suggestion links.</p>}
-    {links?.items.map(invite => <div className="device-row" key={invite.inviteId}>
-      <div><strong>{invite.label}</strong>
-        <p>Created {new Date(invite.createdAt).toLocaleString()}</p>
-        <p>Last used {invite.lastSeenAt ? new Date(invite.lastSeenAt).toLocaleString() : 'Never'}</p>
+  return <section className="settings-card paired-devices guest-invites">
+    <div className="settings-card-head">
+      <div>
+        <h3>Suggestion links</h3>
+        <p>Active links let people on your home Wi-Fi suggest titles without starting downloads. Create new links in Inbox.</p>
       </div>
-      <button type="button" className="secondary" disabled={busy} aria-label={`Revoke suggestion link for ${invite.label}`} onClick={() => revoke(invite)}>Revoke link</button>
-    </div>)}
+      <div className="settings-actions">
+        {onOpenInbox && <button type="button" className="secondary" onClick={onOpenInbox}>Create link in Inbox</button>}
+        <button type="button" className="secondary" disabled={busy} onClick={() => setRefresh(n => n + 1)}>Refresh</button>
+      </div>
+    </div>
+    {error && <p className="error-text" role="alert">{error}</p>}
+    {(busy || message) && <p className="settings-status is-muted" role="status">{busy ? 'Updating links…' : message}</p>}
+    {!busy && !error && links && !links.items.length && <p className="settings-status is-muted">No active suggestion links.</p>}
+    {links?.items.length > 0 && <div>
+      {links.items.map(invite => <div className="device-row" key={invite.inviteId}>
+        <div><strong>{invite.label}</strong>
+          <p>Created {new Date(invite.createdAt).toLocaleString()}</p>
+          <p>Last used {invite.lastSeenAt ? new Date(invite.lastSeenAt).toLocaleString() : 'Never'}</p>
+        </div>
+        <button type="button" className="secondary danger" disabled={busy} aria-label={`Revoke suggestion link for ${invite.label}`} onClick={() => revoke(invite)}>Revoke link</button>
+      </div>)}
+    </div>}
   </section>;
 }

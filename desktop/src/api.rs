@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -256,10 +256,7 @@ pub fn validate_desktop_origin(raw: &str) -> Option<String> {
 }
 
 fn is_valid_torrent_id(id: &str) -> bool {
-    (id.len() == 40 || id.len() == 64)
-        && id
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    (id.len() == 40 || id.len() == 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Checks whether `(method, path)` is permitted by the desktop API allowlist.
@@ -341,8 +338,8 @@ pub fn request_json(
         .into_body()
         .read_to_string()
         .map_err(|e| format!("Could not read response: {e}"))?;
-    let data: Value = serde_json::from_str(&text)
-        .map_err(|_| format!("Invalid server response ({status})."))?;
+    let data: Value =
+        serde_json::from_str(&text).map_err(|_| format!("Invalid server response ({status})."))?;
     if !(200..300).contains(&status) {
         let msg = data
             .get("error")
@@ -408,7 +405,11 @@ pub fn fetch_options(origin: &str, code: &str) -> Result<OptionsData, String> {
     serde_json::from_value(val).map_err(|e| format!("Invalid options payload: {e}"))
 }
 
-pub fn save_options(origin: &str, code: &str, payload: &OptionsData) -> Result<OptionsData, String> {
+pub fn save_options(
+    origin: &str,
+    code: &str,
+    payload: &OptionsData,
+) -> Result<OptionsData, String> {
     let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
     let val = request_json(origin, code, "POST", "/options", Some(&body))?;
     serde_json::from_value(val).map_err(|e| format!("Invalid options payload: {e}"))
@@ -417,6 +418,19 @@ pub fn save_options(origin: &str, code: &str, payload: &OptionsData) -> Result<O
 pub fn fetch_media_libraries(origin: &str, code: &str) -> Result<MediaLibrariesData, String> {
     let val = request_json(origin, code, "GET", "/media-libraries", None)?;
     serde_json::from_value(val).map_err(|e| format!("Invalid media libraries payload: {e}"))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteItem {
+    #[serde(default)]
+    pub invite_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub last_seen_at: Option<String>,
 }
 
 pub fn fetch_devices(
@@ -431,6 +445,18 @@ pub fn fetch_devices(
 pub fn revoke_device(origin: &str, code: &str, id: &str) -> Result<(), String> {
     let body = json!({"deviceId":id}).to_string();
     request_json(origin, code, "POST", "/devices/revoke", Some(&body))?;
+    Ok(())
+}
+
+pub fn fetch_invites(origin: &str, code: &str) -> Result<Vec<InviteItem>, String> {
+    let mut data = request_json(origin, code, "GET", "/invites", None)?;
+    serde_json::from_value(data["items"].take())
+        .map_err(|_| "Could not read suggestion links.".into())
+}
+
+pub fn revoke_invite(origin: &str, code: &str, id: &str) -> Result<(), String> {
+    let body = json!({"inviteId":id}).to_string();
+    request_json(origin, code, "POST", "/invites/revoke", Some(&body))?;
     Ok(())
 }
 
@@ -454,7 +480,8 @@ pub fn test_integration(
     code: &str,
     provider: &str,
 ) -> Result<IntegrationTestResult, String> {
-    let body = serde_json::to_string(&json!({ "provider": provider })).map_err(|e| e.to_string())?;
+    let body =
+        serde_json::to_string(&json!({ "provider": provider })).map_err(|e| e.to_string())?;
     let val = request_json(origin, code, "POST", "/integrations/test", Some(&body))?;
     serde_json::from_value(val).map_err(|e| format!("Invalid test payload: {e}"))
 }
@@ -576,7 +603,13 @@ pub fn recover_storage(
         "choice": choice,
     }))
     .map_err(|e| e.to_string())?;
-    let val = request_json(origin, code, "POST", "/downloads/recover-storage", Some(&body))?;
+    let val = request_json(
+        origin,
+        code,
+        "POST",
+        "/downloads/recover-storage",
+        Some(&body),
+    )?;
     serde_json::from_value(val).map_err(|e| format!("Invalid recovery response: {e}"))
 }
 
@@ -649,10 +682,7 @@ pub fn build_integrations_payload(
     if !trimmed_ids.is_empty() {
         for part in trimmed_ids.split(',') {
             let p = part.trim();
-            if p.is_empty()
-                || p.starts_with('0')
-                || !p.bytes().all(|b| b.is_ascii_digit())
-            {
+            if p.is_empty() || p.starts_with('0') || !p.bytes().all(|b| b.is_ascii_digit()) {
                 return Err("Enter valid positive indexer IDs separated by commas.".to_string());
             }
             let id: i64 = p
@@ -1019,9 +1049,7 @@ pub fn parse_release_name(raw_name: &str, kind: &str) -> ParsedRelease {
 
     let prefix = tokens[..cut]
         .join(" ")
-        .trim_end_matches(|c: char| {
-            c.is_whitespace() || matches!(c, '-' | '–' | ':' | '(' | '[')
-        })
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '–' | ':' | '(' | '['))
         .trim()
         .to_string();
 
@@ -1084,13 +1112,12 @@ pub fn transfer_destination(t: &TorrentItem) -> TransferDestination {
     }
     let has_move_target = t.move_completed && !t.move_completed_path.is_empty();
     if !t.is_finished && has_move_target {
-        let staging = if !t.download_location.is_empty()
-            && t.download_location != t.move_completed_path
-        {
-            t.download_location.clone()
-        } else {
-            String::new()
-        };
+        let staging =
+            if !t.download_location.is_empty() && t.download_location != t.move_completed_path {
+                t.download_location.clone()
+            } else {
+                String::new()
+            };
         return TransferDestination {
             primary: format!("Transfers to {}", t.move_completed_path),
             staging,
@@ -1274,52 +1301,30 @@ mod tests {
         );
         assert_eq!(val["tmdbReadAccessToken"], json!({ "action": "keep" }));
 
-        assert!(
-            build_integrations_payload(
-                &[],
-                "auto",
-                "",
-                "0, 5",
-                "",
-                SecretAction::Keep,
-                "",
-                SecretAction::Keep,
-                "",
-            )
-            .is_err()
-        );
+        assert!(build_integrations_payload(
+            &[],
+            "auto",
+            "",
+            "0, 5",
+            "",
+            SecretAction::Keep,
+            "",
+            SecretAction::Keep,
+            "",
+        )
+        .is_err());
     }
 
     #[test]
     fn validates_options_form_ranges_and_required_folder() {
         assert!(
-            validate_options_form(
-                "C:\\Downloads",
-                "",
-                "",
-                "0",
-                "0",
-                "7",
-                "ratio",
-                "1.5",
-            )
-            .is_ok()
+            validate_options_form("C:\\Downloads", "", "", "0", "0", "7", "ratio", "1.5",).is_ok()
         );
-        let (tab, _) =
-            validate_options_form("", "", "", "0", "0", "3", "ratio", "1").unwrap_err();
+        let (tab, _) = validate_options_form("", "", "", "0", "0", "3", "ratio", "1").unwrap_err();
         assert_eq!(tab, OptionsErrorTab::Folders);
 
-        let (tab, _) = validate_options_form(
-            "C:\\Downloads",
-            "",
-            "",
-            "0",
-            "0",
-            "0",
-            "ratio",
-            "1",
-        )
-        .unwrap_err();
+        let (tab, _) = validate_options_form("C:\\Downloads", "", "", "0", "0", "0", "ratio", "1")
+            .unwrap_err();
         assert_eq!(tab, OptionsErrorTab::Downloads);
     }
 

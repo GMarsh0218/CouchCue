@@ -24,7 +24,7 @@ use rune::{
     TrayItem, TraySpec, Tx, WindowBackdrop, WindowHandle, WindowOptions,
 };
 
-use backend::{BackendProcess, resolve_app_root};
+use backend::{resolve_app_root, BackendProcess};
 use qr::{install_app_icon, load_tray_icon};
 use state::{AppState, FrameMetricsSlot, SettingsTab, TraySlot, ViewTab};
 
@@ -58,11 +58,19 @@ fn main() {
                 s.view = ViewTab::Connect;
             }),
             ("downloads", |s: &mut AppState| s.scene_downloads(false)),
-            ("downloads-empty", |s: &mut AppState| s.scene_downloads(true)),
+            ("downloads-empty", |s: &mut AppState| {
+                s.scene_downloads(true)
+            }),
             ("starting", |s: &mut AppState| s.scene_starting()),
             ("error", |s: &mut AppState| s.scene_error()),
+            ("settings", |s: &mut AppState| {
+                s.scene_settings(SettingsTab::Root);
+            }),
             ("settings-connections", |s: &mut AppState| {
-                s.scene_settings(SettingsTab::Connections);
+                s.scene_settings(SettingsTab::Prowlarr);
+            }),
+            ("settings-tmdb", |s: &mut AppState| {
+                s.scene_settings(SettingsTab::Tmdb);
             }),
             ("settings-folders", |s: &mut AppState| {
                 s.scene_settings(SettingsTab::Folders);
@@ -70,11 +78,19 @@ fn main() {
             ("settings-downloads", |s: &mut AppState| {
                 s.scene_settings(SettingsTab::Downloads);
             }),
+            ("settings-access", |s: &mut AppState| {
+                s.scene_settings(SettingsTab::Access);
+            }),
             ("settings-credits", |s: &mut AppState| {
                 s.scene_settings(SettingsTab::Credits);
             }),
         ],
-        ..AppSpec::new("Couch Cue", WINDOW_SIZE, AppState::default_scene, view::view)
+        ..AppSpec::new(
+            "Couch Cue",
+            WINDOW_SIZE,
+            AppState::default_scene,
+            view::view,
+        )
     };
 
     let window_options = WindowOptions::default()
@@ -314,11 +330,9 @@ fn position_near_tray(
     let saved = frame_slot.lock().ok().and_then(|guard| *guard);
     let metrics = match saved {
         Some(prev) => prev.scaled_to(mon.scale),
-        None => win32::WindowFrameMetrics::from_logical_client(
-            WINDOW_SIZE.0,
-            WINDOW_SIZE.1,
-            mon.scale,
-        ),
+        None => {
+            win32::WindowFrameMetrics::from_logical_client(WINDOW_SIZE.0, WINDOW_SIZE.1, mon.scale)
+        }
     };
     let margin = (TRAY_MARGIN_PX as f32 * mon.scale).round() as i32;
     let pos = win32::anchor_bottom_right_with_insets(mon.area, metrics, margin);
