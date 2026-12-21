@@ -33,7 +33,7 @@ export function qualityBucket(release) {
   return QUALITY_ORDER.includes(q) ? q : 'other';
 }
 
-export default function ReleasePicker({ api, code = '', releasesCache, item, seasonId, seasons, seasonsLoading, engineReady, engineError, downloadSending, setDownloadSending, openSettings, showAdvanced = false }) {
+export default function ReleasePicker({ api, code = '', releasesCache, item, seasonId, seasons, seasonsLoading, engineReady, engineError, downloadSending, setDownloadSending, openSettings, onDownloaded, onSuggestionConflict, suggestionId = '', disabled = false, showAdvanced = false }) {
   const [mode, setMode] = useState('releases');
   const [releases, setReleases] = useState([]);
   const [qualityFilter, setQualityFilter] = useState('all');
@@ -50,6 +50,7 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
   const controller = useRef(null);
   const generation = useRef(0);
   const mounted = useRef(true);
+  const busy = disabled || downloadSending;
   const legacy = item.kind === 'movie' && Boolean(item.receiptId) && (item.source === 'yts' || !item.source);
   const season = seasons.find(s => String(s.id) === seasonId);
   const numberedSeason = season && Number.isInteger(season.number) && season.number >= 0;
@@ -112,7 +113,7 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
   }
 
   async function search(refresh = false) {
-    if (!canSearch || loading || downloadSending) return;
+    if (!canSearch || loading || busy) return;
     controller.current?.abort();
     const params = baseParams();
     const cacheKey = cacheKeyOf(params);
@@ -146,15 +147,17 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
   }
 
   async function download() {
-    if (downloadSending || !engineReady || sent) return;
+    if (busy || !engineReady || sent) return;
     if (mode === 'releases' && (!selectedRelease || loading)) return;
     if (mode === 'manual' && (!magnet.trim() || seasonsLoading || (seasonId && !season))) return;
     const payload = mode === 'manual' ? { source: 'tvmaze', kind: 'tv', id: item.id, magnetUri: magnet.trim(), ...(seasonId ? { seasonId } : {}) }
       : legacy ? { receiptId: item.receiptId, releaseId: choice }
       : { source: item.source, kind: item.kind, id: item.id, ...(item.kind === 'tv' ? { seasonId } : {}), releaseId: choice };
+    if (suggestionId && !legacy) payload.suggestionId = suggestionId;
     setDownloadSending(true); setError(''); setErrorCode('');
     try {
       const result = await api('/downloads', { method: 'POST', body: JSON.stringify(payload) });
+      onDownloaded?.(result);
       if (mounted.current) {
         const status = result.duplicate ? 'Already in downloads.' : 'Added to downloads.';
         if (mode === 'manual') setManualStatus(status);
@@ -163,6 +166,10 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
     } catch (err) {
       if (err.code === 'expired_release' || err.status === 409) {
         releasesCache?.current?.delete(cacheKeyOf(baseParams()));
+      }
+      if (payload.suggestionId && onSuggestionConflict && err.code === 'suggestion_already_decided') {
+        onSuggestionConflict(err.message);
+        return;
       }
       if (mounted.current) { setError(err.message); setErrorCode(err.code || ''); if (mode === 'releases') setChoice(''); }
     } finally { setDownloadSending(false); }
@@ -181,17 +188,17 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
       <h3>Download</h3>
       {mode === 'releases' && searched && <div className="download-box-actions">
         {!loading && releases.length > 0 && <span className="release-count">{filteredReleases.length} {filteredReleases.length === 1 ? 'release' : 'releases'}</span>}
-        <button type="button" className="secondary release-refresh" aria-label="Refresh releases" title="Refresh releases" disabled={!canSearch || loading || downloadSending} onClick={() => search(true)}>
+        <button type="button" className="secondary release-refresh" aria-label="Refresh releases" title="Refresh releases" disabled={!canSearch || loading || busy} onClick={() => search(true)}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6.1 6.1a8 8 0 0 1 13.2 3M4.7 14.9a8 8 0 0 0 13.2 3"/></svg>
         </button>
       </div>}
     </div>
-    {item.kind === 'tv' && <div className="season-picker"><label htmlFor="download-mode">Download method</label><select id="download-mode" value={mode} disabled={downloadSending} onChange={e => resetMode(e.target.value)}><option value="releases">Find releases</option><option value="manual">Manual magnet link</option></select></div>}
+    {item.kind === 'tv' && <div className="season-picker"><label htmlFor="download-mode">Download method</label><select id="download-mode" value={mode} disabled={busy} onChange={e => resetMode(e.target.value)}><option value="releases">Find releases</option><option value="manual">Manual magnet link</option></select></div>}
     {mode === 'releases' ? <div className="release-section">
       {item.kind === 'tv' && !canSearch && <small>Choose a numbered season to find releases. You can still save all seasons or use a manual magnet.</small>}
       {!loading && qualityOptions.length > 0 && <div className="release-filters" role="group" aria-label="Filter by resolution">
-        <button type="button" className={`release-pill${qualityFilter === 'all' ? ' active' : ''}`} aria-pressed={qualityFilter === 'all'} disabled={downloadSending} onClick={() => changeFilter('all')}>All</button>
-        {qualityOptions.map(q => <button key={q} type="button" className={`release-pill${qualityFilter === q ? ' active' : ''}`} aria-pressed={qualityFilter === q} disabled={downloadSending} onClick={() => changeFilter(q)}>{q === 'other' ? 'Other' : q}</button>)}
+        <button type="button" className={`release-pill${qualityFilter === 'all' ? ' active' : ''}`} aria-pressed={qualityFilter === 'all'} disabled={busy} onClick={() => changeFilter('all')}>All</button>
+        {qualityOptions.map(q => <button key={q} type="button" className={`release-pill${qualityFilter === q ? ' active' : ''}`} aria-pressed={qualityFilter === q} disabled={busy} onClick={() => changeFilter(q)}>{q === 'other' ? 'Other' : q}</button>)}
       </div>}
       {loading && <small className="release-status" role="status">Searching releases…</small>}
       {warnings.length > 0 && <p className="release-warning" role="status">{warnings.join(' ')}</p>}
@@ -208,7 +215,7 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
             role="radio"
             aria-checked={isSelected}
             className={`release-row${isSelected ? ' is-selected' : ''}`}
-            disabled={downloadSending}
+            disabled={busy}
             onClick={() => { setChoice(r.releaseId); setError(''); }}
           >
             <span className="release-row-main">
@@ -238,8 +245,8 @@ export default function ReleasePicker({ api, code = '', releasesCache, item, sea
         })}
       </div>}
       {searched && !loading && !error && !releases.length && <small className="release-status">No releases found. Try refreshing or check your indexers.</small>}
-    </div> : <div className="season-picker"><label htmlFor="tv-magnet">TV magnet link</label><input id="tv-magnet" type="text" value={magnet} maxLength={3500} placeholder="magnet:?xt=urn:btih:…" autoComplete="off" spellCheck="false" disabled={downloadSending} onChange={e => { setMagnet(e.target.value); setManualStatus(''); setError(''); }}/><small>Downloads all files included in this link.</small></div>}
-    <button className="primary full" disabled={!engineReady || downloadSending || Boolean(sent) || (mode === 'releases' ? !selectedRelease || loading || !canSearch : !magnet.trim() || seasonsLoading || Boolean(seasonId && !season))} onClick={download}>{downloadLabel}</button>
+    </div> : <div className="season-picker"><label htmlFor="tv-magnet">TV magnet link</label><input id="tv-magnet" type="text" value={magnet} maxLength={3500} placeholder="magnet:?xt=urn:btih:…" autoComplete="off" spellCheck="false" disabled={busy} onChange={e => { setMagnet(e.target.value); setManualStatus(''); setError(''); }}/><small>Downloads all files included in this link.</small></div>}
+    <button className="primary full" disabled={!engineReady || busy || Boolean(sent) || (mode === 'releases' ? !selectedRelease || loading || !canSearch : !magnet.trim() || seasonsLoading || Boolean(seasonId && !season))} onClick={download}>{downloadLabel}</button>
     {!engineReady && <small>{engineError}</small>}
     {sent && <p className="download-status" role="status">{sent}</p>}{error && <p className="error-text" role="alert">{error} {['setup_required', 'invalid_credentials'].includes(errorCode) && <button type="button" className="text-button" onClick={openSettings}>Open settings</button>}</p>}
   </section>;

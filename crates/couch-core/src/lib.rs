@@ -8,6 +8,7 @@ pub mod embedded_dist;
 pub mod env_config;
 pub mod paths;
 pub mod errors;
+pub mod guest_invites;
 pub mod integration_settings;
 pub mod magnets;
 pub mod library_index;

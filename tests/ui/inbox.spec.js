@@ -26,40 +26,40 @@ async function openInbox(page, removeResponse = { removed: true }) {
   });
   await page.goto('/');
   await page.getByRole('navigation').getByRole('button', { name: 'Inbox', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Inbox: your saved list' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
   return removals;
 }
 
-test('inbox explains saving and its limit and removes an entry without opening details', async ({ page }) => {
+test('inbox shows saved summary and removes an entry without opening details', async ({ page }) => {
   const removals = await openInbox(page);
-  await expect(page.getByText('Save titles and seasons here for later. Saving does not start a download.')).toBeVisible();
-  await expect(page.getByText('1 of up to 50 entries shown.', { exact: false })).toBeVisible();
-  await expect(page.locator('.card small').first()).toHaveText(/^Saved /);
-  await page.getByRole('button', { name: 'Remove Saved movie from saved list', exact: true }).click();
+  await expect(page.locator('.inbox-summary')).toHaveText('1 saved');
+  await expect(page.locator('.inbox-card-date')).toHaveText(/^Saved /);
+  await page.getByRole('button', { name: 'Remove Saved movie from Inbox', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Saved movie', exact: true })).toHaveCount(0);
-  await expect(page.getByRole('status').filter({ hasText: 'Saved movie removed from saved list.' })).toBeVisible();
+  await expect(page.getByRole('status').filter({ hasText: 'Saved movie removed from Inbox.' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Inbox is empty.' })).toBeVisible();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   expect(removals).toEqual([{ receiptId: 'saved-1' }]);
 });
 
 test('failed inbox removal keeps the entry and permits retry', async ({ page }) => {
   await openInbox(page, { error: 'Could not remove entry. Try again.' });
-  await page.getByRole('button', { name: 'Remove Saved movie from saved list' }).click();
+  await page.getByRole('button', { name: 'Remove Saved movie from Inbox' }).click();
   await expect(page.getByRole('alert')).toHaveText('Could not remove entry. Try again.');
   await expect(page.getByRole('heading', { name: 'Saved movie', exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Remove Saved movie from saved list' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Remove Saved movie from Inbox' })).toBeEnabled();
 });
 
 test('concurrent save refreshes the entry and explains why removal did not happen', async ({ page }) => {
   await openInbox(page, { removed: false, stale: true });
-  await page.getByRole('button', { name: 'Remove Saved movie from saved list' }).click();
+  await page.getByRole('button', { name: 'Remove Saved movie from Inbox' }).click();
   await expect(page.getByRole('status').filter({ hasText: 'This entry was saved again on another device.' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Saved movie', exact: true })).toBeVisible();
-  await expect(page.getByText('Saved movie removed from saved list.', { exact: false })).toHaveCount(0);
+  await expect(page.getByText('Saved movie removed from Inbox.', { exact: false })).toHaveCount(0);
 });
 
-test('detail save guidance also explains the limit and that saving does not download', async ({ page }) => {
+test('detail save guidance explains the limit and that saving does not download', async ({ page }) => {
   await openInbox(page);
   await page.getByRole('heading', { name: 'Saved movie', exact: true }).click();
-  await expect(page.getByRole('dialog').getByText('Saves this selection in your inbox for later. Saving does not start a download. The inbox shows the newest 50 unique titles and seasons.')).toBeVisible();
+  await expect(page.getByRole('dialog').getByText('Saves to Inbox for later without downloading. Keeps the newest 50.')).toBeVisible();
 });
