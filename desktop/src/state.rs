@@ -593,6 +593,9 @@ pub struct AppState {
     pub invites: Vec<api::InviteItem>,
     pub invites_busy: bool,
     pub invites_error: String,
+    pub invites_message: String,
+    /// Suggestion link waiting for the user to confirm its removal.
+    pub confirm_invite: Option<String>,
     pub connections: ConnectionsForm,
     pub options: OptionsForm,
     /// Last persisted options snapshot returned by the server (kept separate from the editable
@@ -634,6 +637,8 @@ impl AppState {
             invites: Vec::new(),
             invites_busy: false,
             invites_error: String::new(),
+            invites_message: String::new(),
+            confirm_invite: None,
             connections: ConnectionsForm::default(),
             options: OptionsForm::default(),
             saved_options: None,
@@ -726,6 +731,7 @@ impl AppState {
             self.previous_view = view;
         }
         self.view = view;
+        self.clear_invite_prompts();
         self.toast.clear();
         self.open_dropdown = None;
         if self.ready {
@@ -767,6 +773,17 @@ impl AppState {
         }
         self.connections.message.clear();
         self.options.message.clear();
+        self.clear_invite_prompts();
+        if tab == SettingsTab::Access {
+            // Phones can create links and pair while Settings is open.
+            self.update_devices(None);
+            self.update_invites(None);
+        }
+    }
+
+    fn clear_invite_prompts(&mut self) {
+        self.confirm_invite = None;
+        self.invites_message.clear();
     }
 
     pub fn toggle_settings_tile(&mut self, tab: SettingsTab) {
@@ -813,24 +830,41 @@ impl AppState {
         }
     }
 
+    fn apply_revoked_invite(&mut self, id: &str) {
+        self.invites.retain(|invite| invite.invite_id != id);
+        self.invites_message = "Link revoked.".to_string();
+    }
+
     pub fn update_invites(&mut self, revoke: Option<String>) {
-        let Some(handle) = self.app_handle.clone() else {
-            return;
-        };
         if self.invites_busy || !self.ready || self.shutting_down {
             return;
         }
-        self.invites_busy = true;
+        self.clear_invite_prompts();
         self.invites_error.clear();
+        let Some(handle) = self.app_handle.clone() else {
+            // Headless demo mode without a live server.
+            if let Some(id) = revoke {
+                self.apply_revoked_invite(&id);
+            }
+            return;
+        };
+        self.invites_busy = true;
         let origin = self.desktop_origin.clone();
         let code = self.code.clone();
         let _ = rune::task::spawn("update invites", move || {
-            let result = revoke
+            let revoked = revoke
                 .as_deref()
-                .map_or(Ok(()), |id| api::revoke_invite(&origin, &code, id))
-                .and_then(|_| api::fetch_invites(&origin, &code));
+                .map_or(Ok(()), |id| api::revoke_invite(&origin, &code, id));
+            let result = match &revoked {
+                Ok(()) => api::fetch_invites(&origin, &code),
+                Err(err) => Err(err.clone()),
+            };
             handle.update(move |s, _| {
                 s.invites_busy = false;
+                // Drop the link even if refreshing the list afterwards fails.
+                if let (Some(id), Ok(())) = (&revoke, &revoked) {
+                    s.apply_revoked_invite(id);
+                }
                 match result {
                     Ok(items) => s.invites = items,
                     Err(err) => s.invites_error = err,
@@ -2113,6 +2147,20 @@ impl AppState {
         self.populate_sample_ready();
         self.view = ViewTab::Settings;
         self.settings_tab = tab;
+        self.invites = vec![
+            api::InviteItem {
+                invite_id: "sample-family".to_string(),
+                label: "Family".to_string(),
+                created_at: "2026-12-18T19:30:00.000Z".to_string(),
+                last_seen_at: Some("2026-12-20T01:15:00.000Z".to_string()),
+            },
+            api::InviteItem {
+                invite_id: "sample-movie-night".to_string(),
+                label: "Movie night".to_string(),
+                created_at: "2026-12-20T17:05:00.000Z".to_string(),
+                last_seen_at: None,
+            },
+        ];
         if tab == SettingsTab::Folders {
             self.options.libraries = Some(MediaLibrariesData {
                 servers: vec!["Jellyfin".to_string()],

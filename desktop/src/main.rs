@@ -165,6 +165,10 @@ pub(crate) fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.open_dropdown = None;
             true
         }
+        Key::Escape if s.view == ViewTab::Settings && s.confirm_invite.is_some() => {
+            s.confirm_invite = None;
+            true
+        }
         Key::Escape if s.view == ViewTab::Downloads && s.downloads.confirm.is_some() => {
             s.cancel_confirm_action();
             true

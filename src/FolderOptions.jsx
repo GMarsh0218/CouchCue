@@ -324,7 +324,7 @@ export function OptionsPage({
       {showAccess && <button type="button" className={`settings-tile ${screen === 'access' ? 'is-current' : ''}`} aria-current={screen === 'access' ? 'page' : undefined} onClick={() => toggleTile('access')}>
         <span className="settings-tile-label">Household access</span>
         <strong className="settings-tile-value">{accessTileVal}</strong>
-        <span className="settings-tile-sub">{canManageFolders ? 'Devices & guest links' : 'This browser'}</span>
+        <span className="settings-tile-sub">{canManageFolders ? 'Devices & suggestion links' : 'This browser'}</span>
       </button>}
     </section>
 
@@ -434,8 +434,8 @@ export function OptionsPage({
           <div className="settings-row-left">
             <span className="settings-row-ico" aria-hidden="true"><SvgIco d="M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm5 16h.01"/></span>
             <div className="settings-row-text">
-              <span className="settings-row-title">Paired devices &amp; guest links</span>
-              <span className="settings-row-sub">{canManageFolders ? 'Manage signed-in devices and Wi-Fi suggestion links' : 'Manage this browser’s pairing and active guest links'}</span>
+              <span className="settings-row-title">Paired devices &amp; suggestion links</span>
+              <span className="settings-row-sub">{canManageFolders ? 'Manage signed-in devices and Wi-Fi suggestion links' : 'Manage this browser’s pairing and active suggestion links'}</span>
             </div>
           </div>
           <span className="settings-row-right"><span className="settings-chev" aria-hidden="true">›</span></span>

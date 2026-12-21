@@ -446,6 +446,18 @@ pub fn revoke_device(origin: &str, code: &str, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Formats a server timestamp in this computer's time zone, or returns it unchanged if unreadable.
+pub fn format_timestamp(raw: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(raw).map_or_else(
+        |_| raw.to_string(),
+        |at| {
+            at.with_timezone(&chrono::Local)
+                .format("%b %-d, %Y, %-I:%M %p")
+                .to_string()
+        },
+    )
+}
+
 pub fn fetch_invites(origin: &str, code: &str) -> Result<Vec<InviteItem>, String> {
     let mut data = request_json(origin, code, "GET", "/invites", None)?;
     serde_json::from_value(data["items"].take())

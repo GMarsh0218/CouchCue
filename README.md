@@ -123,8 +123,8 @@ the session. On a private phone or computer, select **Remember this device** in
 device token in local storage and discards the code. The server stores token
 hashes, names and pairing and activity times in `devices.sqlite3` in the data directory.
 
-On the server PC, open **Settings → Paired devices & guest links** to revoke
-access. On a phone, choose **Forget this device** there or in the
+On the server PC, open **Settings → Paired devices & suggestion links** to
+revoke a device or a suggestion link. On a phone, choose **Forget this device** there or in the
 connection dialog to sign out and revoke that browser. Restarting with a
 different pairing code (for example, using `--pairing-code`) invalidates all
 remembered devices. HTTP on the home network is unencrypted. Do not forward port 8765 publicly.

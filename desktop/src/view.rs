@@ -2632,7 +2632,7 @@ fn settings_root_list(
                 .center()
                 .a11y_hidden()
                 .child(text("📱").font(t::SMALL).color(pal.green)),
-            "Paired devices & guest links",
+            "Paired devices & suggestion links",
             "Manage signed-in devices and Wi-Fi suggestion links".to_string(),
             None,
             SettingsTab::Access,
@@ -3312,7 +3312,8 @@ fn access_panel(s: &AppState, pal: &'static Colors) -> El {
                         .child(
                             text(format!(
                                 "Paired {} · Last seen {}",
-                                device.created_at, device.last_seen_at
+                                api::format_timestamp(&device.created_at),
+                                api::format_timestamp(&device.last_seen_at)
                             ))
                             .font(t::SMALL)
                             .color(pal.muted)
@@ -3352,7 +3353,7 @@ fn access_panel(s: &AppState, pal: &'static Colors) -> El {
                         .gap(2.0)
                         .child(text("Suggestion links").font(t::SETTINGS_H3).color(pal.green))
                         .child(
-                            text("Active Wi-Fi links that let guests suggest titles without starting downloads.")
+                            text("Links that let guests on your Wi-Fi suggest titles without starting downloads. Create them in Inbox in the browser or on a phone.")
                                 .font(t::SMALL)
                                 .color(pal.muted)
                                 .wrap(),
@@ -3385,9 +3386,67 @@ fn access_panel(s: &AppState, pal: &'static Colors) -> El {
             .color(pal.muted),
         );
     }
+    if !s.invites_message.is_empty() {
+        invites_card = invites_card.child(
+            text(s.invites_message.clone())
+                .key("invites-status")
+                .role("status")
+                .font(t::BODY)
+                .color(pal.green),
+        );
+    }
     for invite in &s.invites {
         let id = invite.invite_id.clone();
-        let last_used = invite.last_seen_at.as_deref().unwrap_or("Never");
+        let label = &invite.label;
+        if s.confirm_invite.as_deref() == Some(id.as_str()) {
+            invites_card = invites_card.child(
+                col()
+                    .key("confirm-invite-banner")
+                    .role("alert")
+                    .w_full()
+                    .padding(12.0)
+                    .gap(8.0)
+                    .radius(8.0)
+                    .fill(pal.error_bg)
+                    .border(1.0, pal.error_border)
+                    .child(
+                        text(format!(
+                            "Revoke suggestion link for {label}? The link will be deleted and anyone using it will lose access immediately."
+                        ))
+                        .font(t::SMALL)
+                        .color(pal.error_text)
+                        .wrap_anywhere(),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .flex_wrap()
+                            .child(compact_button(
+                                "confirm-invite-revoke",
+                                "Revoke link",
+                                format!("Revoke suggestion link for {label}"),
+                                s.invites_busy,
+                                true,
+                                pal,
+                                move |s, _| s.update_invites(Some(id.clone())),
+                            ))
+                            .child(compact_button(
+                                "confirm-invite-cancel",
+                                "Keep link",
+                                format!("Keep suggestion link for {label}"),
+                                s.invites_busy,
+                                false,
+                                pal,
+                                |s, _| s.confirm_invite = None,
+                            )),
+                    ),
+            );
+            continue;
+        }
+        let last_used = invite
+            .last_seen_at
+            .as_deref()
+            .map_or_else(|| "Never".to_string(), api::format_timestamp);
         invites_card = invites_card.child(
             row()
                 .w_full()
@@ -3403,24 +3462,29 @@ fn access_panel(s: &AppState, pal: &'static Colors) -> El {
                             text(invite.label.clone())
                                 .font(t::LABEL)
                                 .color(pal.green)
-                                .wrap(),
+                                .wrap_anywhere(),
                         )
                         .child(
                             text(format!(
                                 "Created {} · Last used {last_used}",
-                                invite.created_at
+                                api::format_timestamp(&invite.created_at)
                             ))
                             .font(t::SMALL)
                             .color(pal.muted)
                             .wrap(),
                         ),
                 )
-                .child(secondary_button(
+                .child(compact_button(
                     format!("revoke-invite-{id}"),
                     "Revoke link",
+                    format!("Revoke suggestion link for {label}"),
                     s.invites_busy,
+                    true,
                     pal,
-                    move |s, _| s.update_invites(Some(id.clone())),
+                    move |s, _| {
+                        s.invites_message.clear();
+                        s.confirm_invite = Some(id.clone());
+                    },
                 )),
         );
     }

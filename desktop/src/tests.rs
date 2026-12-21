@@ -886,3 +886,52 @@ fn prowlarr_advanced_options_collapse_even_with_saved_values() {
     tap(&mut rt, "prowlarr-advanced-toggle", 0.1);
     assert!(rt.find("integration-indexers").is_none());
 }
+
+#[test]
+fn suggestion_links_can_be_listed_kept_and_revoked() {
+    let mut state = AppState::default_scene();
+    state.scene_settings(SettingsTab::Root);
+    let mut rt = Runtime::new(state, view, (660.0, 1200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    tap(&mut rt, "overview-tile-access", 0.1);
+
+    // Asking to revoke only opens a confirmation, which can be declined by button or Escape.
+    tap(&mut rt, "revoke-invite-sample-family", 0.2);
+    assert_eq!(rt.state.invites.len(), 2);
+    tap(&mut rt, "confirm-invite-cancel", 0.3);
+    assert!(rt.find("confirm-invite-banner").is_none());
+    assert_eq!(rt.state.invites.len(), 2);
+    tap(&mut rt, "revoke-invite-sample-family", 0.4);
+    rt.update(|s, tx| {
+        let esc = rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        assert!(crate::on_key(s, &esc, tx));
+    });
+    rt.frame(0.5);
+    assert!(rt.find("confirm-invite-banner").is_none());
+
+    // Confirming removes just that link and says so.
+    tap(&mut rt, "revoke-invite-sample-family", 0.6);
+    tap(&mut rt, "confirm-invite-revoke", 0.7);
+    assert_eq!(rt.state.invites.len(), 1);
+    assert_eq!(rt.state.invites[0].label, "Movie night");
+    assert!(rt.find("invites-status").is_some());
+
+    // Leaving the screen discards the message and any pending confirmation.
+    tap(&mut rt, "revoke-invite-sample-movie-night", 0.8);
+    tap(&mut rt, "settings-back", 0.9);
+    assert!(rt.state.confirm_invite.is_none());
+    assert!(rt.state.invites_message.is_empty());
+}
+
+#[test]
+fn timestamps_are_readable_and_tolerate_bad_values() {
+    let shown = api::format_timestamp("2026-12-15T12:00:00.000Z");
+    assert!(
+        shown.starts_with("Dec 1") && shown.contains("2026"),
+        "{shown}"
+    );
+    assert_eq!(api::format_timestamp("unknown"), "unknown");
+}

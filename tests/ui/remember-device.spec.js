@@ -77,7 +77,7 @@ for (const width of [370, 700]) for (const colorScheme of ['light', 'dark']) {
     const state = await mock(page);
     expect(await pair(page)).toBe(state.device.label);
     await page.locator('.mobile-nav').getByText('Settings').click();
-    await page.getByRole('button', { name: /Paired devices & guest links/ }).click();
+    await page.getByRole('button', { name: /Paired devices & suggestion links/ }).click();
     await expect(page.getByText('Manage other paired devices', { exact: false })).toBeVisible();
     expect(state.requests.some(r => r.path === 'devices')).toBe(false);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
@@ -93,7 +93,7 @@ test('PC lists devices and confirms revocation', async ({ page }) => {
   const state = await mock(page, true);
   state.device.label = 'W'.repeat(60);
   await button(page, 'Settings').click();
-  await page.getByRole('button', { name: /Paired devices & guest links/ }).click();
+  await page.getByRole('button', { name: /Paired devices & suggestion links/ }).click();
   await expect(page.getByText(state.device.label)).toBeVisible();
   await expect(page.getByText(/^Last seen/)).toBeVisible();
   for (const width of [370, 700, 1280]) {
