@@ -21,12 +21,13 @@ function SvgIco({ d }) {
 }
 
 export function OptionsPage({
-  initialScreen = 'root', showAdvanced, toggleAdvanced, api, canManageFolders = false, onIntegrationsChanged,
+  requestedScreen = 'root', onScreenChange, showAdvanced, toggleAdvanced, api, canManageFolders = false, onIntegrationsChanged,
   deviceStatus, computer, themeMode = 'system', onThemeModeChange, onForget, onDisconnect, onOpenInbox,
 }) {
-  const [screen, setScreen] = useState(initialScreen);
+  const showAccess = Boolean(deviceStatus?.devicePairingAvailable || deviceStatus?.guestInvitesAvailable === true);
+  const screen = requestedScreen === 'access' && !showAccess ? 'root' : requestedScreen;
   const pageRef = useRef(null);
-  const previousScreen = useRef(initialScreen);
+  const previousScreen = useRef(screen);
 
   // Options state (/options). `folders` holds the editable draft; the overview shows `savedOptions`.
   const [folders, setFolders] = useState(null);
@@ -57,8 +58,6 @@ export function OptionsPage({
   const [guestCount, setGuestCount] = useState(null);
   const [rootToast, setRootToast] = useState('');
 
-  const showAccess = Boolean(deviceStatus?.devicePairingAvailable || deviceStatus?.guestInvitesAvailable === true);
-
   // Without a scope every field is refreshed. A scoped save leaves drafts on other screens alone.
   const applyIntegration = useCallback((data, scope) => {
     setSnapshot(data);
@@ -76,7 +75,14 @@ export function OptionsPage({
   useEffect(() => {
     const previous = previousScreen.current;
     previousScreen.current = screen;
-    if (previous === screen || (document.activeElement && document.activeElement !== document.body)) return;
+    if (previous === screen) return;
+    setIntMessage('');
+    setMessage('');
+    setRootToast('');
+    // Keep load failures so every screen can still explain them and offer Retry.
+    if (snapshot) setIntError('');
+    if (folders) setError('');
+    if (document.activeElement && document.activeElement !== document.body) return;
     pageRef.current?.querySelector(screen === 'root' ? `[data-screen="${previous}"]` : '.settings-back')?.focus();
   }, [screen]);
 
@@ -230,18 +236,8 @@ export function OptionsPage({
     }
   }
 
-  function openScreen(next) {
-    setIntMessage('');
-    setMessage('');
-    setRootToast('');
-    // Keep load failures so every screen can still explain them and offer Retry.
-    if (snapshot) setIntError('');
-    if (folders) setError('');
-    setScreen(next);
-  }
-
   function toggleTile(target) {
-    openScreen(screen === target ? 'root' : target);
+    onScreenChange(screen === target ? 'root' : target);
   }
 
   const locked = saving || finding;
@@ -356,7 +352,7 @@ export function OptionsPage({
           </select>
         </div>
 
-        <button type="button" className="settings-row" data-screen="prowlarr" onClick={() => openScreen('prowlarr')}>
+        <button type="button" className="settings-row" data-screen="prowlarr" onClick={() => onScreenChange('prowlarr')}>
           <div className="settings-row-left">
             <BrandIcon src="/prowlarr.svg" fallback="P" className="is-brand"/>
             <div className="settings-row-text">
@@ -370,7 +366,7 @@ export function OptionsPage({
           </span>
         </button>
 
-        <button type="button" className="settings-row" data-screen="tmdb" onClick={() => openScreen('tmdb')}>
+        <button type="button" className="settings-row" data-screen="tmdb" onClick={() => onScreenChange('tmdb')}>
           <div className="settings-row-left">
             <BrandIcon src="/tmdb.svg" fallback="T" className="is-brand is-tmdb"/>
             <div className="settings-row-text">
@@ -387,7 +383,7 @@ export function OptionsPage({
 
       <div className="settings-group-label">Storage &amp; downloads</div>
       <div className="settings-group">
-        <button type="button" className="settings-row" data-screen="folders" onClick={() => openScreen('folders')}>
+        <button type="button" className="settings-row" data-screen="folders" onClick={() => onScreenChange('folders')}>
           <div className="settings-row-left">
             <span className="settings-row-ico" aria-hidden="true"><SvgIco d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></span>
             <div className="settings-row-text">
@@ -398,7 +394,7 @@ export function OptionsPage({
           <span className="settings-row-right"><span className="settings-chev" aria-hidden="true">›</span></span>
         </button>
 
-        <button type="button" className="settings-row" data-screen="limits" onClick={() => openScreen('limits')}>
+        <button type="button" className="settings-row" data-screen="limits" onClick={() => onScreenChange('limits')}>
           <div className="settings-row-left">
             <span className="settings-row-ico" aria-hidden="true"><SvgIco d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></span>
             <div className="settings-row-text">
@@ -430,7 +426,7 @@ export function OptionsPage({
 
       <div className="settings-group-label">Appearance, household &amp; about</div>
       <div className="settings-group">
-        {showAccess && <button type="button" className="settings-row" data-screen="access" onClick={() => openScreen('access')}>
+        {showAccess && <button type="button" className="settings-row" data-screen="access" onClick={() => onScreenChange('access')}>
           <div className="settings-row-left">
             <span className="settings-row-ico" aria-hidden="true"><SvgIco d="M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm5 16h.01"/></span>
             <div className="settings-row-text">
@@ -461,7 +457,7 @@ export function OptionsPage({
           </div>
         </div>
 
-        <button type="button" className="settings-row" data-screen="credits" onClick={() => openScreen('credits')}>
+        <button type="button" className="settings-row" data-screen="credits" onClick={() => onScreenChange('credits')}>
           <div className="settings-row-left">
             <span className="settings-row-ico" aria-hidden="true">✦</span>
             <div className="settings-row-text">
@@ -476,7 +472,7 @@ export function OptionsPage({
 
     {/* SUB-SCREEN BACK BAR */}
     {inSub && <div className="settings-sub-bar">
-      <button type="button" className="settings-back" onClick={() => openScreen('root')}>← All settings</button>
+      <button type="button" className="settings-back" onClick={() => onScreenChange('root')}>← All settings</button>
     </div>}
 
     {/* PROWLARR SUB-SCREEN */}

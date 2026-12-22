@@ -985,14 +985,16 @@ async fn embedded_static_cache_gzip_spa_traversal_and_disk_overrides() {
     ] {
         assert_eq!(get(path).status(), 403);
     }
-    let page = get("/assets/missing.js");
-    if let Some(index) = get_embedded_asset("index.html") {
-        assert_eq!(page.status(), 200);
-        assert_eq!(page.headers()["cache-control"], "no-cache");
-        assert_eq!(page.headers()["content-type"], "text/html");
-        assert_eq!(to_bytes(page.into_body(), usize::MAX).await.unwrap(), index);
-    } else {
-        assert_eq!(page.status(), 503);
+    for path in ["/assets/missing.js", "/inbox", "/settings/folders"] {
+        let page = get(path);
+        if let Some(index) = get_embedded_asset("index.html") {
+            assert_eq!(page.status(), 200);
+            assert_eq!(page.headers()["cache-control"], "no-cache");
+            assert_eq!(page.headers()["content-type"], "text/html");
+            assert_eq!(to_bytes(page.into_body(), usize::MAX).await.unwrap(), index);
+        } else {
+            assert_eq!(page.status(), 503);
+        }
     }
 
     if let Some(&(name, raw)) = EMBEDDED_DIST.iter().find(|(name, bytes)| {

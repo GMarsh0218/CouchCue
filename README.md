@@ -215,6 +215,9 @@ restored on the next start, and checkpointed during operation and graceful shutd
 
 ## Development and tests
 
+See the [architecture diagram](docs/architecture.svg) for how the desktop app, web app,
+server and torrent engine fit together.
+
 Run `npm start` and `npm run dev` in separate terminals. Vite runs on port 5173 and
 proxies `/api` to `couch-server` on 8765. Rebuild after frontend changes.
 
