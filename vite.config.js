@@ -6,7 +6,8 @@ const unwatched = ['target', 'desktop-build', 'data']
   .map(name => `${normalizePath(fileURLToPath(new URL(name, import.meta.url)))}/`.toLowerCase());
 
 export default defineConfig({
-  base: './',
+  // Nested routes such as /settings/folders need root-relative assets.
+  base: '/',
   build: {
     rollupOptions: {
       input: { main: 'index.html' },

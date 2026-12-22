@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12 -8 744 644" width="1116" height="966" role="img" aria-labelledby="title desc">
+  <title id="title">Couch Cue architecture</title>
+  <desc id="desc">The desktop and web apps call one Rust HTTP server, which uses access, catalog, release, torrent and library modules. A chosen release goes to the torrent engine, which saves files to the media folders.</desc>
+  <style>
+    svg { --bg: #f6f5ef; --card: #ffffff; --text: #1b3027; --muted: #606b5c; --border: #cbd1c0; --path: #2f7d4f; }
+    @media (prefers-color-scheme: dark) {
+      svg { --bg: #181d1a; --card: #1f2621; --text: #e8efe6; --muted: #a1aba0; --border: #3f4c43; --path: #7cc598; }
+    }
+    text { fill: var(--text); font-family: "DM Sans", system-ui, "Segoe UI", sans-serif; text-anchor: middle; }
+    .t { font-size: 13px; font-weight: 600; }
+    .s { font-size: 11px; fill: var(--muted); }
+    .l { font-size: 11px; text-anchor: start; }
+    .m { text-anchor: middle; }
+    .bg { fill: var(--bg); }
+    .mod { fill: var(--card); stroke: var(--border); }
+    .core { fill: none; stroke: var(--muted); }
+    .ext { fill: none; stroke: var(--muted); stroke-dasharray: 4 3; }
+    .a { fill: none; stroke: var(--muted); stroke-width: 1.3; }
+    .hot { stroke: var(--path); stroke-width: 2.2; }
+    .hd { fill: var(--muted); }
+    .hdh { fill: var(--path); }
+  </style>
+  <rect class="bg" x="-12" y="-8" width="744" height="644"/>
+<defs><marker id="h" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L8 4L0 8z" class="hd"/></marker><marker id="hh" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0L8 4L0 8z" class="hdh"/></marker></defs>
+<rect class="mod" x="16" y="8" width="324" height="76" rx="8"/>
+<text class="t" x="178.0" y="30">Desktop app</text>
+<text class="s" x="178.0" y="48">Window and tray, built in Rust with Rune</text>
+<text class="s" x="178.0" y="64">desktop/src</text>
+<rect class="mod" x="380" y="8" width="324" height="76" rx="8"/>
+<text class="t" x="542.0" y="30">Web app</text>
+<text class="s" x="542.0" y="48">React, in a phone or computer browser</text>
+<text class="s" x="542.0" y="64">src</text>
+<rect class="core" x="4" y="136" width="712" height="276" rx="12"/>
+<text class="t" x="360" y="160">couch-core, inside Couch Cue.exe or couch-server</text>
+<path class="a" d="M178 84V174" marker-end="url(#h)"/>
+<path class="a" d="M542 84V174" marker-end="url(#h)"/>
+<text class="l" x="186" y="114">HTTP, 127.0.0.1 only</text>
+<text class="l" x="550" y="114">HTTP, port 8765</text>
+<rect class="mod" x="16" y="176" width="688" height="60" rx="8"/>
+<text class="t" x="360.0" y="200">HTTP API and inbox</text>
+<text class="s" x="360.0" y="218">server.rs checks access, routes requests, stores the inbox and serves the web app</text>
+<rect class="mod" x="16" y="276" width="120" height="92" rx="8"/>
+<text class="t" x="76.0" y="298">Access, settings</text>
+<text class="s" x="76.0" y="316">device_auth.rs</text>
+<text class="s" x="76.0" y="332">guest_invites.rs</text>
+<text class="s" x="76.0" y="348">integration_settings.rs</text>
+<path class="a" d="M76 236V274" marker-end="url(#h)"/>
+<rect class="mod" x="148" y="276" width="120" height="92" rx="8"/>
+<text class="t" x="208.0" y="298">Catalog</text>
+<text class="s" x="208.0" y="316">tmdb.rs</text>
+<text class="s" x="208.0" y="332">yts.rs</text>
+<text class="s" x="208.0" y="348">TVmaze in server.rs</text>
+<path class="a" d="M208 236V274" marker-end="url(#h)"/>
+<rect class="mod" x="280" y="276" width="120" height="92" rx="8"/>
+<text class="t" x="340.0" y="298">Releases</text>
+<text class="s" x="340.0" y="316">releases.rs</text>
+<text class="s" x="340.0" y="332">prowlarr.rs</text>
+<text class="s" x="340.0" y="348">yts.rs</text>
+<path class="a hot" d="M340 236V274" marker-end="url(#hh)"/>
+<rect class="mod" x="452" y="276" width="120" height="92" rx="8"/>
+<text class="t" x="512.0" y="298">Torrent engine</text>
+<text class="s" x="512.0" y="316">torrent_engine.rs</text>
+<text class="s" x="512.0" y="332">torrent_parse.rs</text>
+<text class="s" x="512.0" y="348">librqbit library</text>
+<path class="a" d="M512 236V274" marker-end="url(#h)"/>
+<rect class="mod" x="584" y="276" width="120" height="92" rx="8"/>
+<text class="t" x="644.0" y="298">Library index</text>
+<text class="s" x="644.0" y="316">library_index.rs</text>
+<text class="s" x="644.0" y="332">media_libraries.rs</text>
+<path class="a" d="M644 236V274" marker-end="url(#h)"/>
+<path class="a hot" d="M400 322H450" marker-end="url(#hh)"/>
+<text class="l m" x="425" y="314">torrent</text>
+<path class="a" d="M76 412V482" marker-end="url(#h)"/>
+<text class="l" x="84" y="444">saves state</text>
+<path class="a" d="M208 368V482" marker-end="url(#h)"/>
+<text class="l" x="216" y="444">titles,</text>
+<text class="l" x="216" y="458">posters</text>
+<path class="a" d="M340 368V482" marker-end="url(#h)"/>
+<text class="l" x="348" y="444">searches</text>
+<path class="a" d="M478 368V482" marker-end="url(#h)"/>
+<text class="l" x="486" y="444">downloads,</text>
+<text class="l" x="486" y="458">seeds</text>
+<path class="a hot" d="M552 368V482" marker-end="url(#hh)"/>
+<text class="l" x="560" y="444">saves files</text>
+<path class="a" d="M644 368V482" marker-end="url(#h)"/>
+<text class="l" x="652" y="444">scans,</text>
+<text class="l" x="652" y="458">read-only</text>
+<rect class="ext" x="16" y="484" width="120" height="92" rx="8"/>
+<text class="t" x="76.0" y="506">Data folder</text>
+<text class="s" x="76.0" y="524">SQLite: inbox,</text>
+<text class="s" x="76.0" y="540">torrents, devices,</text>
+<text class="s" x="76.0" y="556">integrations</text>
+<rect class="ext" x="148" y="484" width="120" height="92" rx="8"/>
+<text class="t" x="208.0" y="506">Catalog sites</text>
+<text class="s" x="208.0" y="524">TMDB</text>
+<text class="s" x="208.0" y="540">YTS</text>
+<text class="s" x="208.0" y="556">TVmaze</text>
+<rect class="ext" x="280" y="484" width="120" height="92" rx="8"/>
+<text class="t" x="340.0" y="506">Release sources</text>
+<text class="s" x="340.0" y="524">Prowlarr</text>
+<text class="s" x="340.0" y="540">YTS</text>
+<rect class="ext" x="412" y="484" width="100" height="92" rx="8"/>
+<text class="t" x="462.0" y="506">Peers</text>
+<text class="s" x="462.0" y="524">BitTorrent</text>
+<text class="s" x="462.0" y="540">swarm</text>
+<rect class="ext" x="524" y="484" width="180" height="92" rx="8"/>
+<text class="t" x="614.0" y="506">Media folders</text>
+<text class="s" x="614.0" y="524">Staging, then Movies or TV</text>
+<text class="s" x="614.0" y="540">Plex and Jellyfin folders</text>
+<text class="s" x="360" y="602">Thick green arrows follow a download from the chosen release to the media folders.</text>
+<text class="s" x="360" y="618">Dashed boxes are storage or services outside the code.</text>
+</svg>

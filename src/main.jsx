@@ -6,6 +6,9 @@ import { OptionsPage, MoveTorrent } from './FolderOptions';
 import { CreateSuggestionLink } from './GuestInvites';
 import RescueReleaseDialog from './RescueReleaseDialog';
 import ReleasePicker from './ReleasePicker';
+import { noFilters, parseTitleRef, titleRef } from './catalog';
+import CatalogFilters from './CatalogFilters';
+import { leaveTitle, linkedTitle, useRoute, useTitleHistory } from './router';
 
 const paths = {
   search: 'm21 21-4.5-4.5M19 10.5a8.5 8.5 0 1 1-17 0 8.5 8.5 0 0 1 17 0',
@@ -672,7 +675,7 @@ function GuestName({ computer, name, onSave }) {
 function parseGuestHash() {
   if (!window.location.hash.startsWith('#suggest=')) return false;
   const params = new URLSearchParams(window.location.hash.slice(1));
-  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  window.history.replaceState(null, '', '/');
   clearGuest();
   sessionStorage.setItem('couch-guest-token', params.get('suggest'));
   sessionStorage.setItem('couch-guest-name-prefill', (params.get('name') || '').trim().slice(0, 40));
@@ -732,16 +735,12 @@ function Session() {
   const [reconnecting, setReconnecting] = useState(false);
   const currentAuth = useRef(auth);
   useEffect(() => () => { currentAuth.current = null; }, []);
-  const [ownerView, setView] = useState('discover');
-  const view = isGuest ? 'discover' : ownerView;
-  const [query, setQuery] = useState('');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [kind, setKind] = useState('movie');
-  const [sort, setSort] = useState('popular');
-  const [filters, setFilters] = useState({ genre: '', yearFrom: '', yearTo: '', minRating: '' });
-  const [filtersOpen, setFiltersOpen] = useState(false);
+  const { view: routeView, screen: settingsScreen, title: routeTitle, catalog, catalogKey, navigate, changeCatalog } = useRoute();
+  const { searchQuery, kind, sort, filters } = catalog;
+  const view = isGuest ? 'discover' : routeView;
+  const [shown, setShown] = useState({ view, catalogKey, searchQuery });
+  const [query, setQuery] = useState(searchQuery);
   const filtersActive = Object.values(filters).some(Boolean);
-  const updateFilter = (name, value) => { setFilters(current => ({ ...current, [name]: value })); setPage(1); };
   const [items, setItems] = useState([]);
   const [page, setPage] = useState(1);
   const [more, setMore] = useState(false);
@@ -750,6 +749,8 @@ function Session() {
   const [error, setError] = useState('');
   const [warnings, setWarnings] = useState([]);
   const [selected, setSelected] = useState(null);
+  const [titleError, setTitleError] = useState('');
+  const [titleRetry, setTitleRetry] = useState(0);
   const [seasons, setSeasons] = useState([]);
   const [seasonId, setSeasonId] = useState('');
   const [seasonsLoading, setSeasonsLoading] = useState(false);
@@ -791,7 +792,7 @@ function Session() {
   }, []);
 
   useEffect(() => {
-    if (!connected) { setSelected(null); setView('discover'); }
+    if (!connected) setSelected(null);
   }, [connected]);
 
   const closePairDialog = useCallback(() => {
@@ -801,6 +802,15 @@ function Session() {
     setPairError('');
   }, []);
 
+  // Back and Forward change these too, so reset here instead of in each handler.
+  if (shown.view !== view || shown.catalogKey !== catalogKey) {
+    setShown({ view, catalogKey, searchQuery });
+    if (shown.searchQuery !== searchQuery) setQuery(searchQuery);
+    setPage(1);
+    setError('');
+    closePairDialog();
+  }
+
   const disconnect = useCallback((message = '') => {
     if (!currentAuth.current) return;
     currentAuth.current = {};
@@ -809,7 +819,9 @@ function Session() {
     clearCaches();
     setAuth(currentAuth.current); setComputer(''); setDeviceStatus(null); setLibraryAvailable(false); setReconnecting(false);
     setItems([]); setInbox([]); setSuggestions([]); setCodeInput(''); setRemember(false); setPairError(message); setPairOpen(Boolean(message));
-  }, [clearCaches]);
+    // An expired sign-in keeps the page so connecting again returns to it.
+    if (!message) navigate('discover');
+  }, [clearCaches, navigate]);
 
   const api = useCallback(async (path, options = {}, credentials = currentAuth.current) => {
     const startedWith = currentAuth.current;
@@ -1041,7 +1053,7 @@ function Session() {
     } catch (err) { setInboxError(err.message); }
     finally { setRemovingReceipt(''); }
   }, [api]);
-  function changeView(value) { if (!connected) return; setView(value); setPage(1); setError(''); }
+  function changeView(value) { if (!connected) return; navigate(value); setPage(1); setError(''); }
   function finishReview(item, message, downloaded = false) {
     setSuggestions(entries => entries.filter(entry => entry.suggestionId !== item.suggestionId));
     setDeviceStatus(status => ({ ...status, pendingSuggestionsCount: Math.max(0, (status?.pendingSuggestionsCount || 0) - 1) }));
@@ -1065,6 +1077,34 @@ function Session() {
     setSelected(null);
     setApproval('');
   }
+
+  function closeTitle() {
+    if (sending || downloadSending) return false;
+    if (approval === 'approved') closeReview();
+    else {
+      if (approval === 'retry') setInboxRefresh(r => r + 1);
+      setSelected(null);
+      setApproval('');
+    }
+    return true;
+  }
+  const selectedRef = selected && view === 'discover' ? titleRef(selected) : '';
+  useTitleHistory(Boolean(connected && selected), selectedRef, closeTitle);
+
+  // Open the title named in the URL. Titles picked in the app are already selected.
+  useEffect(() => {
+    setTitleError('');
+    const wanted = linkedTitle();
+    if (!wanted || wanted === selectedRef || !connected || !canBrowse) return;
+    const reference = parseTitleRef(wanted);
+    const controller = new AbortController();
+    api(`/details?${new URLSearchParams(reference)}`, { signal: controller.signal }).then(item => {
+      if (controller.signal.aborted) return;
+      if (reference.source === 'tmdb') lruSet(detailsCache.current, `${code}|tmdb|movie|${reference.id}`, item, META_CACHE_MAX);
+      openItem({ ...item, ...reference });
+    }).catch(err => { if (!controller.signal.aborted) setTitleError(err.message); });
+    return () => controller.abort();
+  }, [api, code, connected, canBrowse, routeTitle, selectedRef, titleRetry, openItem]);
 
   function alreadyReviewed(item) {
     finishReview(item, 'This suggestion was already reviewed. The inbox has been refreshed.');
@@ -1102,11 +1142,10 @@ function Session() {
     } finally { setSending(false); }
   }
 
-  const [settingsScreen, setSettingsScreen] = useState('root');
   const openSettings = useCallback((initialScreen = 'root') => {
     if (isGuest) return;
-    setSelected(null); setSettingsScreen(typeof initialScreen === 'string' ? initialScreen : 'root'); setView('options'); setPage(1); setError('');
-  }, [isGuest]);
+    setSelected(null); navigate('options', typeof initialScreen === 'string' ? initialScreen : 'root');
+  }, [isGuest, navigate]);
   const list = view === 'inbox' ? inbox : items;
   const isInbox = view === 'inbox';
   const libraryCode = connected && libraryAvailable ? code : '';
@@ -1117,6 +1156,11 @@ function Session() {
   const detailMatches = useLibraryMatches(api, detailList, libraryCode);
   const detailMatch = selected && detailMatches[keyOf(selected)];
   const chosenSeason = seasons.find(s => s.id === seasonId) || (seasonId && selected?.season);
+
+  useEffect(() => {
+    const name = selected?.title || { inbox: 'Inbox', torrents: 'Downloads', options: 'Settings' }[view];
+    document.title = name ? `${name} · Couch Cue` : 'Couch Cue · Find it. Send it. Settle in.';
+  }, [view, selected?.title]);
 
   const pending = deviceStatus?.pendingSuggestionsCount || 0;
   const badge = pending > 0 && <span className="nav-badge">{pending}</span>;
@@ -1132,28 +1176,22 @@ function Session() {
   </main>;
 
   return <>
-    <header className="header"><a href={connected ? "/" : undefined} className="brand" aria-label="Couch Cue home"><img className="brand-icon" src="/couch-cue.svg" width="37" height="37" alt=""/>Couch<span className="brand-light">Cue</span><span className="brand-dot">®</span></a><nav aria-label="Main navigation"><button disabled={!connected} className={view === 'discover' ? 'nav-active' : ''} onClick={() => changeView('discover')}>Discover</button>{!isGuest && <><button disabled={!connected} className={view === 'inbox' ? 'nav-active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox" size={17}/>Inbox{badge}</button><button disabled={!connected} className={view === 'torrents' ? 'nav-active' : ''} onClick={() => changeView('torrents')}><Icon name="download" size={17}/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'nav-active' : ''} onClick={() => changeView('options')}>Settings</button></>}</nav>
+    <header className="header"><a href={connected ? "/" : undefined} className="brand" aria-label="Couch Cue home"><img className="brand-icon" src="/couch-cue.svg" width="37" height="37" alt=""/>Couch<span className="brand-light">Cue</span><span className="brand-dot">®</span></a><nav aria-label="Main navigation"><button disabled={!connected} aria-current={view === 'discover' ? 'page' : undefined} className={view === 'discover' ? 'nav-active' : ''} onClick={() => changeView('discover')}>Discover</button>{!isGuest && <><button disabled={!connected} aria-current={view === 'inbox' ? 'page' : undefined} className={view === 'inbox' ? 'nav-active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox" size={17}/>Inbox{badge}</button><button disabled={!connected} aria-current={view === 'torrents' ? 'page' : undefined} className={view === 'torrents' ? 'nav-active' : ''} onClick={() => changeView('torrents')}><Icon name="download" size={17}/>Downloads</button><button disabled={!connected} aria-current={view === 'options' ? 'page' : undefined} className={view === 'options' ? 'nav-active' : ''} onClick={() => changeView('options')}>Settings</button></>}</nav>
       <div className="header-actions">
         {isGuest ? <button className="connection connected guest-badge" onClick={() => setEditingName(true)}>
           <span className="status-dot"/><span>Suggesting as {guestName}</span>
         </button> : <button className={`connection ${computer && !reconnecting ? 'connected' : ''}`} onClick={() => { setPairError(''); setPairOpen(true); }}><span className="status-dot"/><span>{reconnecting ? 'Reconnecting…' : computer ? 'Computer connected' : 'Connect computer'}</span><Icon name="computer" size={17}/></button>}<button type="button" className="theme-toggle" aria-label="Dark mode" aria-pressed={isDark} title={isDark ? 'Switch to light mode' : 'Switch to dark mode'} onClick={toggleTheme}><Icon name={isDark ? 'sun' : 'moon'} size={17}/></button></div></header>
     <main>
       {reconnecting && !selected && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}
-      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage initialScreen={settingsScreen} showAdvanced={showAdvanced} toggleAdvanced={toggleAdvanced} api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches} deviceStatus={deviceStatus} computer={computer} themeMode={themeMode} onThemeModeChange={setThemeMode} onForget={forget} onDisconnect={disconnect} onOpenInbox={() => changeView('inbox')}/> : view === 'torrents' ? <DownloadsPage showAdvanced={showAdvanced} api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
+      {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage requestedScreen={settingsScreen} onScreenChange={screen => navigate('options', screen)} showAdvanced={showAdvanced} toggleAdvanced={toggleAdvanced} api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches} deviceStatus={deviceStatus} computer={computer} themeMode={themeMode} onThemeModeChange={setThemeMode} onForget={forget} onDisconnect={disconnect} onOpenInbox={() => changeView('inbox')}/> : view === 'torrents' ? <DownloadsPage showAdvanced={showAdvanced} api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
       {view === 'discover' ? <>
-        <form className="search" onSubmit={e => { e.preventDefault(); searchRef.current?.blur(); setSearchQuery(query.trim()); setPage(1); setCatalogRefresh(r => r + 1); }}><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="Search movies and TV shows…" aria-label="Search movies and TV shows" enterKeyHint="search" maxLength={200}/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); setSearchQuery(''); setPage(1); }}><Icon name="close" size={17}/></button>}<button className="search-submit" aria-label="Search">Search<Icon name="arrow" size={18}/></button></form>
-        <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => { setKind(value); setFilters(current => ({ ...current, genre: '' })); setPage(1); }}>{label}</button>)}</div><label className="sort"><span>Sort by</span><select aria-label="Sort results" aria-describedby={sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) ? 'catalog-sort-scope' : undefined} value={sort} onChange={e => { setSort(e.target.value); setPage(1); }}><option value="popular">Catalog order</option><option value="rating">{kind === 'movie' && !searchQuery ? 'Top rated' : 'Rating (loaded)'}</option><option value="newest">{kind === 'movie' && !searchQuery ? 'Newest release' : 'Year (loaded)'}</option></select></label></div>
-        <div className="catalog-filters">
-          <button type="button" className="secondary" aria-expanded={filtersOpen} aria-controls="catalog-filter-fields" onClick={() => setFiltersOpen(open => !open)}>Filters{filtersActive ? ' · Active' : ''}</button>
-          {filtersActive && <button type="button" className="text-button" onClick={() => { setFilters({ genre: '', yearFrom: '', yearTo: '', minRating: '' }); setPage(1); setCatalogRefresh(r => r + 1); }}>Clear filters</button>}
-          {filtersOpen && <div id="catalog-filter-fields" className="catalog-filter-fields">
-            <label>Genre<select value={filters.genre} onChange={e => updateFilter('genre', e.target.value)}><option value="">All genres</option>{(kind === 'movie' ? ['Action', 'Adventure', 'Animation', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family', 'Fantasy', 'History', 'Horror', 'Music', 'Mystery', 'Romance', 'Science Fiction', 'TV Movie', 'Thriller', 'War', 'Western'] : ['Action', 'Adventure', 'Anime', 'Children', 'Comedy', 'Crime', 'DIY', 'Drama', 'Espionage', 'Family', 'Fantasy', 'Food', 'History', 'Horror', 'Legal', 'Medical', 'Music', 'Mystery', 'Nature', 'Romance', 'Science-Fiction', 'Sports', 'Supernatural', 'Thriller', 'Travel', 'War', 'Western']).map(genre => <option key={genre}>{genre}</option>)}</select></label>
-            <label>From year<select value={filters.yearFrom} onChange={e => updateFilter('yearFrom', e.target.value)}><option value="">Any year</option>{Array.from({ length: 131 }, (_, i) => 2100 - i).filter(year => !filters.yearTo || year <= Number(filters.yearTo)).map(year => <option key={year} value={year}>{year}</option>)}</select></label>
-            <label>To year<select value={filters.yearTo} onChange={e => updateFilter('yearTo', e.target.value)}><option value="">Any year</option>{Array.from({ length: 131 }, (_, i) => 2100 - i).filter(year => !filters.yearFrom || year >= Number(filters.yearFrom)).map(year => <option key={year} value={year}>{year}</option>)}</select></label>
-            <label>Minimum rating<select value={filters.minRating} onChange={e => updateFilter('minRating', e.target.value)}><option value="">Any rating</option>{[5, 6, 7, 8, 9].map(rating => <option key={rating} value={rating}>{rating}+</option>)}</select></label>
-          </div>}
-          {filtersActive && <p className="catalog-filter-note">{kind === 'movie' && !searchQuery ? 'Filters apply across TMDB discovery when available; other catalogs filter loaded pages.' : 'Filters apply to returned results. Explore more pages when available to find more matches.'} Titles missing a selected value are excluded.</p>}
-        </div>
+        <form className="search" onSubmit={e => { e.preventDefault(); searchRef.current?.blur(); changeCatalog({ searchQuery: query.trim() }); setPage(1); setCatalogRefresh(r => r + 1); }}><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="Search movies and TV shows…" aria-label="Search movies and TV shows" enterKeyHint="search" maxLength={200}/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); changeCatalog({ searchQuery: '' }); }}><Icon name="close" size={17}/></button>}<button className="search-submit" aria-label="Search">Search<Icon name="arrow" size={18}/></button></form>
+        <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => changeCatalog({ kind: value, filters: { ...filters, genre: '' } })}>{label}</button>)}</div>
+          <CatalogFilters kind={kind} filters={filters}
+            onChange={changes => changeCatalog({ filters: { ...filters, ...changes } }, { replace: true })}
+            onClear={() => { changeCatalog({ filters: noFilters }, { replace: true }); setPage(1); setCatalogRefresh(r => r + 1); }}/>
+          <label className="sort"><span>Sort by</span><select aria-label="Sort results" aria-describedby={sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) ? 'catalog-sort-scope' : undefined} value={sort} onChange={e => changeCatalog({ sort: e.target.value }, { replace: true })}><option value="popular">{kind === 'movie' && !searchQuery ? 'Popular' : 'Catalog order'}</option><option value="rating">{kind === 'movie' && !searchQuery ? 'Top rated' : 'Rating (loaded)'}</option><option value="newest">{kind === 'movie' && !searchQuery ? 'Newest release' : 'Year (loaded)'}</option></select></label></div>
+        {filtersActive && more && (kind === 'tv' || searchQuery || items.some(item => item.source !== 'tmdb')) && <p className="catalog-filter-note">Filters only check the titles loaded so far. Explore more to find other matches.</p>}
         {searchQuery && <div className="section-heading"><h2>Results for “{searchQuery}”</h2></div>}
         {sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) && <p id="catalog-sort-scope" className="catalog-sort-note" style={{ fontSize: 12, lineHeight: 1.6, margin: '-8px 0 22px' }}>{kind === 'movie' ? 'Movie search results are sorted within the results loaded so far. Load more to compare more titles.' : 'TV titles are sorted within the results loaded so far. Load more to compare more titles.'}</p>}
       </> : <section className="inbox-header">
@@ -1175,6 +1213,7 @@ function Session() {
       </section>}
       <>
         {warnings.length > 0 && <div className="notice" role="status">{warnings.join(' ')} {view === 'discover' && !pageComplete && 'Retry this page to load the missing titles before exploring more.'} <button disabled={loading} onClick={() => setCatalogRefresh(r => r + 1)}>Retry</button> {!isGuest && <button onClick={openSettings}>Open settings</button>}</div>}
+        {titleError && <div className="notice error" role="alert">Couldn’t open the linked title. {titleError} <button onClick={() => setTitleRetry(r => r + 1)}>Try again</button> <button onClick={leaveTitle}>Dismiss</button></div>}
         {error && <div className="notice error" role="alert">{error} <button onClick={() => view === 'inbox' ? setInboxRefresh(r => r + 1) : setCatalogRefresh(r => r + 1)}>Try again</button></div>}
         {isInbox && suggestions.length > 0 && <section className="suggestions-section" aria-label="Pending suggestions">
           <div className="inbox-section-head"><h2>Suggestions <span className="inbox-count is-accent">{suggestions.length}</span></h2></div>
@@ -1217,7 +1256,7 @@ function Session() {
       </>}
     </main>
     <footer><span className="footer-brand">CouchCue</span><a className="footer-github" href="https://github.com/GMarsh0218/CouchCue" target="_blank" rel="noreferrer" aria-label="CouchCue on GitHub" title="CouchCue on GitHub"><Icon name="github" size={22}/></a></footer>
-    {!isGuest && <div className="mobile-nav"><button disabled={!connected} className={view === 'discover' ? 'active' : ''} onClick={() => { changeView('discover'); window.scrollTo({top: 0, behavior: 'smooth'}); }}><Icon name="search"/>Discover</button><button disabled={!connected} className={view === 'inbox' ? 'active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox"/>Inbox{badge}</button><button disabled={!connected} className={view === 'torrents' ? 'active' : ''} onClick={() => changeView('torrents')}><Icon name="download"/>Downloads</button><button disabled={!connected} className={view === 'options' ? 'active' : ''} onClick={() => changeView('options')}><Icon name="computer"/>Settings</button></div>}
+    {!isGuest && <div className="mobile-nav"><button disabled={!connected} aria-current={view === 'discover' ? 'page' : undefined} className={view === 'discover' ? 'active' : ''} onClick={() => { changeView('discover'); window.scrollTo({top: 0, behavior: 'smooth'}); }}><Icon name="search"/>Discover</button><button disabled={!connected} aria-current={view === 'inbox' ? 'page' : undefined} className={view === 'inbox' ? 'active' : ''} onClick={() => changeView('inbox')}><Icon name="inbox"/>Inbox{badge}</button><button disabled={!connected} aria-current={view === 'torrents' ? 'page' : undefined} className={view === 'torrents' ? 'active' : ''} onClick={() => changeView('torrents')}><Icon name="download"/>Downloads</button><button disabled={!connected} aria-current={view === 'options' ? 'page' : undefined} className={view === 'options' ? 'active' : ''} onClick={() => changeView('options')}><Icon name="computer"/>Settings</button></div>}
     {editingName && <Dialog label="Guest name" onClose={() => setEditingName(false)}>
       <GuestName computer={computer} name={guestName} onSave={saveName}/>
     </Dialog>}
@@ -1240,15 +1279,7 @@ function Session() {
         {auth.token ? 'Forget this device' : 'Disconnect this browser'}
       </button>}
     </Dialog>}
-    {connected && selected && <Dialog wide label={selected.title} onClose={() => {
-      if (sending || downloadSending) return;
-      if (approval === 'approved') closeReview();
-      else {
-        if (approval === 'retry') setInboxRefresh(r => r + 1);
-        setSelected(null);
-        setApproval('');
-      }
-    }}><div className="detail-poster"><Poster item={selected} variant="detail" priority/></div><div className="detail-content">
+    {connected && selected && <Dialog wide label={selected.title} onClose={closeTitle}><div className="detail-poster"><Poster item={selected} variant="detail" priority/></div><div className="detail-content">
       {selected.suggestionId && <p className="suggestion-banner">Suggested by {selected.suggestedBy}{selected.kind === 'tv' && ` · ${selected.season ? seasonLabel(selected.season) : 'All seasons'}`}</p>}
       {reconnecting && <div className="notice" role="status">Reconnecting… Your place is saved. Retrying automatically.</div>}<div className="eyebrow">{selected.kind === 'tv' ? 'TV SHOW' : 'FILM'}</div><h2>{selected.title}</h2><LibraryBadge match={detailMatch} detail/><div className="detail-meta">{selected.year || 'Year unknown'}{selected.runtime > 0 && <> · {selected.runtime} min{selected.kind === 'tv' ? ' / episode' : ''}</>}{selected.rating > 0 && <span className="detail-rating">★ {Number(selected.rating).toFixed(1)}</span>}</div><div className="genre-list">{selected.genres?.map(g => <span key={g}>{g}</span>)}</div><p className="synopsis">{selected.summary || 'The catalog hasn’t added a synopsis for this title yet.'}</p>{selected.imdbId && <a className="imdb-link" href={`https://www.imdb.com/title/${selected.imdbId}/`} target="_blank" rel="noreferrer">View on IMDb ↗</a>}{selected.kind === 'tv' && <div className="season-picker">
   <label htmlFor="season-select">Choose a season</label>
