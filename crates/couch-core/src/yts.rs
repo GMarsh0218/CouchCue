@@ -251,7 +251,11 @@ impl YTSClient {
         let guard_key = key.clone();
         let guard = crate::ScopeGuard::new(move || {
             let mut cache = yts_cache().lock();
-            if cache.inflight.get(&guard_key).is_some_and(|(id, _)| *id == token) {
+            if cache
+                .inflight
+                .get(&guard_key)
+                .is_some_and(|(id, _)| *id == token)
+            {
                 cache.inflight.remove(&guard_key);
             }
         });
@@ -293,7 +297,9 @@ impl YTSClient {
                     }
                 }
                 cache.order.push(key.clone());
-                cache.entries.insert(key, (Instant::now() + ttl, data.clone()));
+                cache
+                    .entries
+                    .insert(key, (Instant::now() + ttl, data.clone()));
             }
         }
         guard.disarm();
@@ -302,9 +308,8 @@ impl YTSClient {
     }
 
     pub fn normalize(movie: &Value) -> Result<Value, IntegrationError> {
-        let invalid = || {
-            IntegrationError::new("YTS returned an invalid movie.", "invalid_response", 502)
-        };
+        let invalid =
+            || IntegrationError::new("YTS returned an invalid movie.", "invalid_response", 502);
         let obj = movie.as_object().ok_or_else(invalid)?;
         let id_str = match obj.get("id") {
             Some(Value::Number(n)) => n.to_string(),
@@ -531,12 +536,15 @@ impl YTSClient {
                 }
                 let magnet_uri = format!("magnet:?{}", ser.finish());
 
-                let release_source = kind_type.as_deref().and_then(|t| match t.to_ascii_lowercase().as_str() {
-                    "bluray" => Some("BluRay".to_string()),
-                    "web" => Some("WEB".to_string()),
-                    "" => None,
-                    _ => Some(t.to_string()),
-                });
+                let release_source =
+                    kind_type
+                        .as_deref()
+                        .and_then(|t| match t.to_ascii_lowercase().as_str() {
+                            "bluray" => Some("BluRay".to_string()),
+                            "web" => Some("WEB".to_string()),
+                            "" => None,
+                            _ => Some(t.to_string()),
+                        });
 
                 releases.push(InternalRelease {
                     public: PublicRelease {

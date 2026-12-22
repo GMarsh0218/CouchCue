@@ -30,7 +30,9 @@ pub fn user_home_dir() -> PathBuf {
         if let Some(p) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
             return PathBuf::from(p);
         }
-        if let (Some(drive), Some(path)) = (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH")) {
+        if let (Some(drive), Some(path)) =
+            (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
+        {
             let mut combined = drive;
             combined.push(path);
             if !combined.is_empty() {
@@ -157,7 +159,11 @@ pub fn data_directories() -> (Vec<PathBuf>, Vec<PathBuf>) {
         std::env::var("PROGRAMDATA").ok(),
         "Jellyfin/Server",
     );
-    add(&mut jellyfin, std::env::var("LOCALAPPDATA").ok(), "Jellyfin");
+    add(
+        &mut jellyfin,
+        std::env::var("LOCALAPPDATA").ok(),
+        "Jellyfin",
+    );
     add(&mut jellyfin, std::env::var("APPDATA").ok(), "jellyfin");
 
     add(
@@ -192,7 +198,10 @@ pub fn data_directories() -> (Vec<PathBuf>, Vec<PathBuf>) {
         );
         add(
             &mut plex,
-            Some("/var/lib/plexmediaserver/Library/Application Support/Plex Media Server".to_string()),
+            Some(
+                "/var/lib/plexmediaserver/Library/Application Support/Plex Media Server"
+                    .to_string(),
+            ),
             "",
         );
     }
@@ -240,7 +249,10 @@ fn append_library(
 }
 
 /// Discovers Jellyfin and Plex movie/TV library folders from explicit root directories.
-pub fn discover_libraries_in(jellyfin_roots: &[PathBuf], plex_roots: &[PathBuf]) -> MediaLibrariesResult {
+pub fn discover_libraries_in(
+    jellyfin_roots: &[PathBuf],
+    plex_roots: &[PathBuf],
+) -> MediaLibrariesResult {
     let mut result = MediaLibrariesResult::default();
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
 
@@ -301,20 +313,22 @@ pub fn discover_libraries_in(jellyfin_roots: &[PathBuf], plex_roots: &[PathBuf])
                         .and_then(|n| n.to_str())
                         .unwrap_or("")
                         .to_string();
-                    for path_infos in root_node
-                        .children()
-                        .filter(|n| n.has_tag_name("PathInfos"))
-                    {
+                    for path_infos in root_node.children().filter(|n| n.has_tag_name("PathInfos")) {
                         for media_path in path_infos
                             .children()
                             .filter(|n| n.has_tag_name("MediaPathInfo"))
                         {
-                            for path_el in media_path
-                                .children()
-                                .filter(|n| n.has_tag_name("Path"))
+                            for path_el in media_path.children().filter(|n| n.has_tag_name("Path"))
                             {
                                 if let Some(text) = path_el.text().filter(|t| !t.is_empty()) {
-                                    append_library(&mut result, &mut seen, "Jellyfin", &lib_name, kind, text);
+                                    append_library(
+                                        &mut result,
+                                        &mut seen,
+                                        "Jellyfin",
+                                        &lib_name,
+                                        kind,
+                                        text,
+                                    );
                                 }
                             }
                         }

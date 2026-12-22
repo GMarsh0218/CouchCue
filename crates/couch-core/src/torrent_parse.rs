@@ -149,7 +149,10 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn dict_get<'a, 'b>(entries: &'b [(&'a [u8], BVal<'a>, usize, usize)], key: &[u8]) -> Option<(&'b BVal<'a>, usize, usize)> {
+fn dict_get<'a, 'b>(
+    entries: &'b [(&'a [u8], BVal<'a>, usize, usize)],
+    key: &[u8],
+) -> Option<(&'b BVal<'a>, usize, usize)> {
     entries
         .iter()
         .find(|(k, _, _, _)| *k == key)
@@ -173,8 +176,8 @@ fn collect_v2_files(
                 }
             }
         } else {
-            let seg = std::str::from_utf8(k)
-                .map_err(|_| TorrentError::new("Invalid torrent source."))?;
+            let seg =
+                std::str::from_utf8(k).map_err(|_| TorrentError::new("Invalid torrent source."))?;
             if !is_safe_single_component(seg) {
                 return Err(TorrentError::new("Invalid torrent source."));
             }

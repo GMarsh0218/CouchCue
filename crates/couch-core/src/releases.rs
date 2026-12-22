@@ -57,7 +57,8 @@ pub type SearchProviderFn = Arc<
             IntegrationConfig,
             Value,
             Option<Value>,
-        ) -> Pin<Box<dyn Future<Output = Result<ReleaseSearchOutput, IntegrationError>> + Send>>
+        )
+            -> Pin<Box<dyn Future<Output = Result<ReleaseSearchOutput, IntegrationError>> + Send>>
         + Send
         + Sync,
 >;
@@ -66,7 +67,8 @@ pub type ResolveProviderFn = Arc<
     dyn Fn(
             IntegrationConfig,
             InternalRelease,
-        ) -> Pin<Box<dyn Future<Output = Result<ResolvedTorrentSource, IntegrationError>> + Send>>
+        )
+            -> Pin<Box<dyn Future<Output = Result<ResolvedTorrentSource, IntegrationError>> + Send>>
         + Send
         + Sync,
 >;

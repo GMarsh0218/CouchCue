@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+pub(crate) const POSTER_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 
 use rune::{AppHandle, FileDialogOptions, Pixels, SecretInput, TextEdit, Tray, Tx};
 
@@ -338,7 +340,7 @@ pub struct MoveDownloadForm {
 pub enum PosterLoadState {
     Loading,
     Ready(Pixels),
-    Failed,
+    Failed(Instant),
 }
 
 pub struct DownloadsState {
@@ -422,6 +424,7 @@ impl DownloadsState {
     }
 
     pub fn poster_pixels(&self, url: &str) -> Option<&Pixels> {
+        let url = url.trim();
         if url.is_empty() {
             return None;
         }
@@ -429,6 +432,31 @@ impl DownloadsState {
             Some(PosterLoadState::Ready(px)) => Some(px),
             _ => None,
         }
+    }
+
+    pub(crate) fn should_request_poster(&self, url: &str, now: Instant) -> bool {
+        match self.posters.get(url) {
+            None => true,
+            Some(PosterLoadState::Failed(failed_at)) => {
+                now.saturating_duration_since(*failed_at) >= POSTER_RETRY_COOLDOWN
+            }
+            Some(PosterLoadState::Loading | PosterLoadState::Ready(_)) => false,
+        }
+    }
+
+    pub(crate) fn pending_poster_urls(&self, now: Instant) -> Vec<(String, String)> {
+        let mut seen = HashSet::new();
+        self.items
+            .iter()
+            .filter_map(|t| {
+                let url = t.poster.trim();
+                if url.is_empty() || !seen.insert(url) || !self.should_request_poster(url, now) {
+                    None
+                } else {
+                    Some((t.torrent_id.clone(), url.to_string()))
+                }
+            })
+            .collect()
     }
 
     pub fn any_action_busy(&self) -> bool {
@@ -594,6 +622,8 @@ pub struct AppState {
     pub invites_busy: bool,
     pub invites_error: String,
     pub invites_message: String,
+    /// Paired device waiting for the user to confirm revoking access.
+    pub confirm_device: Option<String>,
     /// Suggestion link waiting for the user to confirm its removal.
     pub confirm_invite: Option<String>,
     pub connections: ConnectionsForm,
@@ -638,6 +668,7 @@ impl AppState {
             invites_busy: false,
             invites_error: String::new(),
             invites_message: String::new(),
+            confirm_device: None,
             confirm_invite: None,
             connections: ConnectionsForm::default(),
             options: OptionsForm::default(),
@@ -678,15 +709,13 @@ impl AppState {
             BackendEvent::DesktopOrigin(origin) => {
                 self.desktop_origin = origin;
             }
-            BackendEvent::PhoneLink(link) => {
+            BackendEvent::Phone { link, qr, error } => {
+                if qr != self.qr_bits {
+                    self.qr_pixels = render_qr_pixels(&qr);
+                    self.qr_bits = qr;
+                }
                 self.phone_link = link;
-            }
-            BackendEvent::PhoneQr(bits) => {
-                self.qr_pixels = render_qr_pixels(&bits);
-                self.qr_bits = bits;
-            }
-            BackendEvent::PhoneError(err) => {
-                self.phone_error = err;
+                self.phone_error = error;
             }
             BackendEvent::PairingCode(code) => {
                 self.code = code;
@@ -731,9 +760,12 @@ impl AppState {
             self.previous_view = view;
         }
         self.view = view;
-        self.clear_invite_prompts();
+        self.clear_access_prompts();
         self.toast.clear();
         self.open_dropdown = None;
+        if view == ViewTab::Connect {
+            self.backend.refresh_phone();
+        }
         if self.ready {
             match view {
                 ViewTab::Settings => self.ensure_settings_loaded(),
@@ -773,7 +805,7 @@ impl AppState {
         }
         self.connections.message.clear();
         self.options.message.clear();
-        self.clear_invite_prompts();
+        self.clear_access_prompts();
         if tab == SettingsTab::Access {
             // Phones can create links and pair while Settings is open.
             self.update_devices(None);
@@ -781,7 +813,8 @@ impl AppState {
         }
     }
 
-    fn clear_invite_prompts(&mut self) {
+    fn clear_access_prompts(&mut self) {
+        self.confirm_device = None;
         self.confirm_invite = None;
         self.invites_message.clear();
     }
@@ -839,7 +872,8 @@ impl AppState {
         if self.invites_busy || !self.ready || self.shutting_down {
             return;
         }
-        self.clear_invite_prompts();
+        self.confirm_invite = None;
+        self.invites_message.clear();
         self.invites_error.clear();
         let Some(handle) = self.app_handle.clone() else {
             // Headless demo mode without a live server.
@@ -873,15 +907,31 @@ impl AppState {
         });
     }
 
+    pub fn apply_devices(&mut self, items: Vec<couch_core::device_auth::DeviceRecord>) {
+        if let Some(pending) = &self.confirm_device
+            && !items.iter().any(|device| device.device_id == *pending)
+        {
+            self.confirm_device = None;
+        }
+        self.devices = items;
+    }
+
     pub fn update_devices(&mut self, revoke: Option<String>) {
-        let Some(handle) = self.app_handle.clone() else {
-            return;
-        };
         if self.devices_busy || !self.ready || self.shutting_down {
             return;
         }
-        self.devices_busy = true;
+        if revoke.is_some() {
+            self.confirm_device = None;
+        }
         self.devices_error.clear();
+        let Some(handle) = self.app_handle.clone() else {
+            // Headless demo mode without a live server.
+            if let Some(id) = revoke {
+                self.devices.retain(|device| device.device_id != id);
+            }
+            return;
+        };
+        self.devices_busy = true;
         let origin = self.desktop_origin.clone();
         let code = self.code.clone();
         let _ = rune::task::spawn("update devices", move || {
@@ -892,7 +942,7 @@ impl AppState {
             handle.update(move |s, _| {
                 s.devices_busy = false;
                 match result {
-                    Ok(items) => s.devices = items,
+                    Ok(items) => s.apply_devices(items),
                     Err(err) => s.devices_error = err,
                 }
             });
@@ -1338,13 +1388,17 @@ impl AppState {
     }
 
     pub fn ensure_download_posters(&mut self) {
+        self.ensure_download_posters_at(Instant::now());
+    }
+
+    pub(crate) fn ensure_download_posters_at(&mut self, now: Instant) {
         const MAX_POSTER_CACHE: usize = 64;
         if self.downloads.posters.len() > MAX_POSTER_CACHE {
             let active: HashSet<&str> = self
                 .downloads
                 .items
                 .iter()
-                .map(|t| t.poster.as_str())
+                .map(|t| t.poster.trim())
                 .filter(|u| !u.is_empty())
                 .collect();
             self.downloads
@@ -1359,20 +1413,7 @@ impl AppState {
             return;
         }
 
-        let to_load: Vec<(String, String)> = self
-            .downloads
-            .items
-            .iter()
-            .filter_map(|t| {
-                let url = t.poster.trim();
-                if url.is_empty() || self.downloads.posters.contains_key(url) {
-                    None
-                } else {
-                    Some((t.torrent_id.clone(), url.to_string()))
-                }
-            })
-            .collect();
-
+        let to_load = self.downloads.pending_poster_urls(now);
         if to_load.is_empty() {
             return;
         }
@@ -1380,7 +1421,7 @@ impl AppState {
         let origin = self.desktop_origin.clone();
         let code = self.code.clone();
         for (torrent_id, url) in to_load {
-            if self.downloads.posters.contains_key(&url) {
+            if !self.downloads.should_request_poster(&url, now) {
                 continue;
             }
             self.downloads
@@ -1395,7 +1436,7 @@ impl AppState {
                     .and_then(|bytes| crate::qr::decode_poster_pixels(&bytes))
                 {
                     Some(px) => PosterLoadState::Ready(px),
-                    None => PosterLoadState::Failed,
+                    None => PosterLoadState::Failed(Instant::now()),
                 };
                 handle.update(move |s, _| {
                     s.downloads.posters.insert(url, state);

@@ -116,7 +116,11 @@ fn payload_stamp(path: &str, meta: &ParsedTorrentMeta) -> Option<Vec<(u64, Durat
         .iter()
         .map(|rel| {
             let file = std::fs::metadata(Path::new(path).join(rel)).ok()?;
-            let modified = file.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            let modified = file
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?;
             file.is_file().then_some((file.len(), modified))
         })
         .collect()
@@ -409,6 +413,9 @@ pub struct TorrentEngine {
     cancel: CancellationToken,
     policy_notify: tokio::sync::Notify,
     bg_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Runs once on the blocking thread before the next move's disk checks.
+    #[cfg(test)]
+    move_check_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 fn rate_limit_bps(kib: i64) -> Option<NonZeroU32> {
@@ -447,9 +454,8 @@ impl TorrentEngine {
         settings: DownloadOptions,
         config: EngineConfig,
     ) -> Result<Arc<Self>, TorrentError> {
-        std::fs::create_dir_all(data_dir).map_err(|_| {
-            TorrentError::new("Could not create Couch Cue torrent data directory.")
-        })?;
+        std::fs::create_dir_all(data_dir)
+            .map_err(|_| TorrentError::new("Could not create Couch Cue torrent data directory."))?;
         let data_dir = resolve_clean_path(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
 
         // Acquire exclusive advisory lock on `torrents.lock` (matching torrent_engine.py).
@@ -567,6 +573,8 @@ impl TorrentEngine {
             cancel,
             policy_notify: tokio::sync::Notify::new(),
             bg_handle: Mutex::new(None),
+            #[cfg(test)]
+            move_check_hook: Mutex::new(None),
         });
 
         // Serialize attachment with magnet callbacks (JSON IDs use max + 1).
@@ -581,8 +589,17 @@ impl TorrentEngine {
                 row.deletion_pending = false;
                 row.deletion_failed = true;
                 row.pause_reason = "manual".to_string();
-                row.error = "Deletion was interrupted. Files may remain; review them and retry removal."
-                    .to_string();
+                row.error =
+                    "Deletion was interrupted. Files may remain; review them and retry removal."
+                        .to_string();
+            }
+            // Restarting retries everything else, so a past failure such as a missing
+            // drive must not outlive it. Restoring sets a new error if it fails again.
+            if !row.deletion_failed
+                && row.storage_error.is_empty()
+                && row.pause_reason != "storage_error"
+            {
+                row.error.clear();
             }
             let needs_migration = source_opt.is_none();
             let effective_source = source_opt.or_else(|| {
@@ -686,6 +703,11 @@ impl TorrentEngine {
     #[cfg(test)]
     pub(crate) fn session_dir(&self) -> &Path {
         self.session_dir.path()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_next_move_check(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.move_check_hook.lock() = Some(Box::new(hook));
     }
 
     fn ensure_running(&self) -> Result<(), TorrentError> {
@@ -1176,9 +1198,7 @@ impl TorrentEngine {
             (meta.hashes.clone(), Some(meta), None, Some(bytes))
         } else {
             let magnet = torrent.magnet_uri.unwrap();
-            if magnet.is_empty()
-                || magnet.len() > 16384
-                || magnet.chars().any(|c| (c as u32) < 32)
+            if magnet.is_empty() || magnet.len() > 16384 || magnet.chars().any(|c| (c as u32) < 32)
             {
                 return Err(TorrentError::new("Invalid magnet link."));
             }
@@ -1331,8 +1351,7 @@ impl TorrentEngine {
         };
         let root = resolve_clean_path(&root_raw).unwrap_or(root_raw);
         let staging = root.join(".couchcue-staging").join(&tid);
-        std::fs::create_dir_all(&staging)
-            .map_err(|_| TorrentError::new(generic_engine_error()))?;
+        std::fs::create_dir_all(&staging).map_err(|_| TorrentError::new(generic_engine_error()))?;
         let staging_str = resolve_clean_path(&staging)
             .unwrap_or(staging)
             .to_string_lossy()
@@ -1356,7 +1375,12 @@ impl TorrentEngine {
         let name = torrent
             .title
             .filter(|t| !t.is_empty())
-            .or_else(|| parsed_meta.as_ref().map(|m| m.name.clone()).filter(|n| !n.is_empty()))
+            .or_else(|| {
+                parsed_meta
+                    .as_ref()
+                    .map(|m| m.name.clone())
+                    .filter(|n| !n.is_empty())
+            })
             .unwrap_or_else(|| tid.clone());
         let total_wanted = parsed_meta.as_ref().map(|m| m.total_size).unwrap_or(0);
 
@@ -1972,7 +1996,11 @@ impl TorrentEngine {
         })
     }
 
-    async fn start_move(self: &Arc<Self>, tid: &str, destination: &str) -> Result<(), TorrentError> {
+    async fn start_move(
+        self: &Arc<Self>,
+        tid: &str,
+        destination: &str,
+    ) -> Result<(), TorrentError> {
         let same_path = {
             let mut st = self.state.lock();
             if st.moving_tasks.contains(tid) {
@@ -2000,8 +2028,8 @@ impl TorrentEngine {
             }
             return Ok(());
         }
-        let (old_path, meta, prev_dest, prev_moving_to, prev_error) = {
-            let mut st = self.state.lock();
+        let (checked_path, meta) = {
+            let st = self.state.lock();
             let row = st
                 .rows
                 .get(tid)
@@ -2009,18 +2037,42 @@ impl TorrentEngine {
             let Some(meta) = st.parsed_meta.get(tid).cloned() else {
                 return Err(TorrentError::new("Torrent metadata is not available yet."));
             };
-            for rel in &meta.relative_files {
-                let target = Path::new(destination).join(rel);
-                if target.exists() {
-                    return Err(TorrentError::new(
-                        "Destination already contains torrent files. Choose another folder.",
-                    ));
-                }
+            (row.path.clone(), meta)
+        };
+
+        // A sleeping or network drive can take seconds to answer. Check it with
+        // no state lock held so Downloads stays responsive.
+        let target_root = PathBuf::from(destination);
+        let files = meta.relative_files.clone();
+        #[cfg(test)]
+        let hook = self.move_check_hook.lock().take();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook();
             }
-            if !Path::new(destination).is_dir() {
+            check_move_destination(&target_root, &files)
+        })
+        .await
+        .map_err(|_| TorrentError::new(generic_engine_error()))??;
+
+        let (old_path, prev_dest, prev_moving_to, prev_error) = {
+            let mut st = self.state.lock();
+            let row = st
+                .rows
+                .get(tid)
+                .ok_or_else(|| TorrentError::new("This torrent is no longer tracked."))?;
+            let checked_files = st.parsed_meta.get(tid).map(|m| &m.relative_files);
+            if row.path != checked_path || checked_files != Some(&meta.relative_files) {
                 return Err(TorrentError::new(
-                    "Destination folder is unavailable. Reconnect its drive or choose another folder.",
+                    "Download changed. Refresh Downloads and try again.",
                 ));
+            }
+            if st.moving_tasks.contains(tid) || !row.moving_to.is_empty() {
+                return Err(TorrentError::new("A move is already in progress."));
+            }
+            if row.deletion_pending {
+                return Err(TorrentError::new("Deletion is still pending."));
             }
             let old_path = row.path.clone();
             let prev_dest = row.destination.clone();
@@ -2032,7 +2084,7 @@ impl TorrentEngine {
                 r.error.clear();
             }
             st.moving_tasks.insert(tid.to_string());
-            (old_path, meta, prev_dest, prev_moving_to, prev_error)
+            (old_path, prev_dest, prev_moving_to, prev_error)
         };
         if let Err(err) = self.save_row(tid).await {
             let mut st = self.state.lock();
@@ -2064,9 +2116,10 @@ impl TorrentEngine {
             let src_dir = PathBuf::from(&old_path);
             let dst_dir = PathBuf::from(&dest_owned);
             let files = meta.relative_files.clone();
-            let move_res = tokio::task::spawn_blocking(move || move_files_safely(&src_dir, &dst_dir, &files))
-                .await
-                .unwrap_or_else(|_| Err("Move worker panicked".to_string()));
+            let move_res =
+                tokio::task::spawn_blocking(move || move_files_safely(&src_dir, &dst_dir, &files))
+                    .await
+                    .unwrap_or_else(|_| Err("Move worker panicked".to_string()));
 
             // Don't let removal race the gap between clearing moving_to and
             // attaching the handle at its new location.
@@ -2476,7 +2529,11 @@ impl TorrentEngine {
         active
     }
 
-    pub fn list_torrents(&self, limit: usize, offset: usize) -> Result<TorrentListResponse, TorrentError> {
+    pub fn list_torrents(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<TorrentListResponse, TorrentError> {
         self.ensure_running()?;
         let limit = limit.clamp(1, 500);
         let mut st = self.state.lock();
@@ -2560,7 +2617,12 @@ impl TorrentEngine {
             let (num_peers, num_seeds) = stats
                 .as_ref()
                 .and_then(|s| s.live.as_ref())
-                .map(|l| (l.snapshot.peer_stats.live, l.snapshot.peer_stats.live_seeders))
+                .map(|l| {
+                    (
+                        l.snapshot.peer_stats.live,
+                        l.snapshot.peer_stats.live_seeders,
+                    )
+                })
                 .unwrap_or((0, 0));
 
             let progress = if wanted > 0 {
@@ -2659,7 +2721,10 @@ impl TorrentEngine {
             let mut st = self.state.lock();
             Self::sync_counters_locked(&mut st);
             let EngineState {
-                handles, parsed_meta, rows, ..
+                handles,
+                parsed_meta,
+                rows,
+                ..
             } = &mut *st;
             for (tid, entry) in handles {
                 if let (Some(row), Some(meta)) = (rows.get_mut(tid), parsed_meta.get(tid))
@@ -2798,6 +2863,27 @@ fn init_torrents_db(path: &Path) -> Result<(Connection, Vec<LoadedTorrentRow>), 
     Ok((conn, rows))
 }
 
+/// Rejects a destination that already holds torrent files or cannot be reached.
+fn check_move_destination(
+    destination: &Path,
+    relative_files: &[PathBuf],
+) -> Result<(), TorrentError> {
+    if relative_files
+        .iter()
+        .any(|rel| destination.join(rel).exists())
+    {
+        return Err(TorrentError::new(
+            "Destination already contains torrent files. Choose another folder.",
+        ));
+    }
+    if !destination.is_dir() {
+        return Err(TorrentError::new(
+            "Destination folder is unavailable. Reconnect its drive or choose another folder.",
+        ));
+    }
+    Ok(())
+}
+
 fn move_files_safely(
     src_root: &Path,
     dst_root: &Path,
@@ -2823,9 +2909,7 @@ fn move_files_safely(
             renamed_all = false;
             let tmp_name = format!(
                 ".{}.couchcue-moving",
-                dst.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("part")
+                dst.file_name().and_then(|n| n.to_str()).unwrap_or("part")
             );
             let tmp = dst.with_file_name(tmp_name);
             std::fs::copy(&src, &tmp).map_err(|e| e.to_string())?;
@@ -2959,4 +3043,77 @@ fn stalled_requires_continuous_inactivity() {
     state.since = Some(Instant::now() - grace);
     assert!(!state.sample(false, 1, 0, grace).0);
     assert!(!state.sample(true, 1, 0, grace).0);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn move_is_refused_when_the_download_changes_during_disk_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = DownloadOptions {
+        download_folder: tmp.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let engine = TorrentEngine::start_with_config(tmp.path(), settings, EngineConfig::isolated())
+        .await
+        .unwrap();
+    // Keep the background policy loop away from the made-up row.
+    let _op = engine.op_lock.lock().await;
+    let id = "changing";
+    let destination = tmp.path().to_string_lossy().into_owned();
+    let changed = "Download changed. Refresh Downloads and try again.";
+    let changes: [(fn(&mut EngineState), &str); 5] = [
+        (|st| st.rows.clear(), "This torrent is no longer tracked."),
+        (
+            |st| st.rows.get_mut("changing").unwrap().path = "elsewhere".into(),
+            changed,
+        ),
+        (|st| st.parsed_meta.clear(), changed),
+        (
+            |st| st.rows.get_mut("changing").unwrap().moving_to = "elsewhere".into(),
+            "A move is already in progress.",
+        ),
+        (
+            |st| st.rows.get_mut("changing").unwrap().deletion_pending = true,
+            "Deletion is still pending.",
+        ),
+    ];
+    for (change, expected) in changes {
+        {
+            let mut st = engine.state.lock();
+            st.rows.insert(id.into(), TorrentRow::default());
+            st.parsed_meta.insert(
+                id.into(),
+                ParsedTorrentMeta {
+                    hashes: HashMap::new(),
+                    name: String::new(),
+                    is_multi_file: false,
+                    private: false,
+                    total_size: 4,
+                    relative_files: vec!["absent.bin".into()],
+                    trackers: Vec::new(),
+                    web_seeds: Vec::new(),
+                },
+            );
+        }
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        engine.on_next_move_check(move || {
+            let _ = entered_tx.send(());
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        });
+        let task = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let destination = destination.clone();
+            async move { engine.start_move(id, &destination).await }
+        });
+        entered.await.unwrap();
+        change(&mut engine.state.lock());
+        release.send(()).unwrap();
+        assert_eq!(task.await.unwrap().unwrap_err().0, expected);
+        let st = engine.state.lock();
+        assert!(st.moving_tasks.is_empty());
+        assert!(st.rows.get(id).is_none_or(|r| r.destination.is_empty()));
+    }
+    drop(_op);
+    engine.close().await;
 }

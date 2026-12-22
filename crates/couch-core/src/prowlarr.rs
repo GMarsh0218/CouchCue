@@ -18,7 +18,11 @@ use url::Url;
 use crate::errors::IntegrationError;
 use crate::magnets::is_valid_prowlarr_magnet;
 
+/// Limit for each status, indexer and torrent download request.
 pub const PROWLARR_TIMEOUT: Duration = Duration::from_secs(15);
+/// Budget shared by all the queries of one release search. Prowlarr answers only
+/// after it has queried every indexer, so searching needs longer than the rest.
+pub const PROWLARR_SEARCH_TIMEOUT: Duration = Duration::from_secs(45);
 pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TORRENT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_RESULTS: usize = 200;
@@ -249,6 +253,16 @@ fn is_global_v4(v4: Ipv4Addr) -> bool {
     true
 }
 
+fn unreachable_error() -> IntegrationError {
+    IntegrationError::upstream("Could not reach Prowlarr or its indexer.")
+}
+
+fn search_timeout_error() -> IntegrationError {
+    IntegrationError::upstream(
+        "Prowlarr took too long to search. Try again, or check for slow indexers in Prowlarr.",
+    )
+}
+
 fn map_status_error(status: u16) -> IntegrationError {
     if status == 401 || status == 403 {
         return IntegrationError::new("Prowlarr rejected its API key.", "invalid_credentials", 502);
@@ -280,7 +294,9 @@ pub fn shared_http_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(PROWLARR_TIMEOUT)
+            // Backstop only. `ProwlarrClient` applies the shorter limit for
+            // each kind of request, so this must outlast the search budget.
+            .timeout(PROWLARR_SEARCH_TIMEOUT + Duration::from_secs(5))
             .pool_max_idle_per_host(6)
             .build()
             .expect("reqwest client build")
@@ -597,6 +613,8 @@ pub struct ProwlarrClient {
     allowed_redirect_hosts: HashSet<String>,
     custom_transport: bool,
     transport: Arc<dyn ProwlarrTransport>,
+    request_timeout: Duration,
+    search_timeout: Duration,
 }
 
 impl ProwlarrClient {
@@ -606,13 +624,7 @@ impl ProwlarrClient {
         indexer_ids: &[i64],
         allowed_redirect_hosts: &[String],
     ) -> Result<Self, IntegrationError> {
-        Self::with_transport(
-            url,
-            api_key,
-            indexer_ids,
-            allowed_redirect_hosts,
-            None,
-        )
+        Self::with_transport(url, api_key, indexer_ids, allowed_redirect_hosts, None)
     }
 
     pub fn with_transport(
@@ -629,8 +641,8 @@ impl ProwlarrClient {
                 503,
             ));
         }
-        let normalized = normalize_url(url)
-            .map_err(|msg| IntegrationError::new(msg, "invalid_config", 400))?;
+        let normalized =
+            normalize_url(url).map_err(|msg| IntegrationError::new(msg, "invalid_config", 400))?;
         if api_key.len() > 1024
             || api_key
                 .chars()
@@ -661,7 +673,17 @@ impl ProwlarrClient {
                 .collect(),
             custom_transport,
             transport,
+            request_timeout: PROWLARR_TIMEOUT,
+            search_timeout: PROWLARR_SEARCH_TIMEOUT,
         })
+    }
+
+    /// Shortens the limits so tests can reach them quickly.
+    #[cfg(test)]
+    pub(crate) fn with_timeouts(mut self, request: Duration, search: Duration) -> Self {
+        self.request_timeout = request;
+        self.search_timeout = search;
+        self
     }
 
     fn cache_key(&self) -> ConnCacheKey {
@@ -683,14 +705,17 @@ impl ProwlarrClient {
         }
         let resp = self
             .transport
-            .request(url, headers, max_bytes, external, &self.allowed_redirect_hosts)
+            .request(
+                url,
+                headers,
+                max_bytes,
+                external,
+                &self.allowed_redirect_hosts,
+            )
             .await?;
         if resp.body.len() > max_bytes
             || resp.headers.len() > 100
-            || resp
-                .headers
-                .iter()
-                .any(|(k, v)| k.len() + v.len() > 16384)
+            || resp.headers.iter().any(|(k, v)| k.len() + v.len() > 16384)
         {
             return Err(IntegrationError::new(
                 "Prowlarr returned an invalid response.",
@@ -701,7 +726,23 @@ impl ProwlarrClient {
         Ok(resp)
     }
 
-    async fn get_json(&self, path: &str, params: &[(String, String)]) -> Result<Value, IntegrationError> {
+    /// Fetches JSON within the ordinary request limit.
+    async fn get_json(
+        &self,
+        path: &str,
+        params: &[(String, String)],
+    ) -> Result<Value, IntegrationError> {
+        tokio::time::timeout(self.request_timeout, self.fetch_json(path, params))
+            .await
+            .map_err(|_| unreachable_error())?
+    }
+
+    /// Sets no time limit of its own: every caller must apply one.
+    async fn fetch_json(
+        &self,
+        path: &str,
+        params: &[(String, String)],
+    ) -> Result<Value, IntegrationError> {
         let mut url = format!("{}{path}", self.url);
         if !params.is_empty() {
             let query = {
@@ -755,14 +796,12 @@ impl ProwlarrClient {
         for row in health_arr.iter().take(1000) {
             if let Some(obj) = row.as_object() {
                 if let Some(id) = obj.get("indexerId").and_then(Value::as_i64) {
-                    let has_disabled = obj
-                        .get("disabledTill")
-                        .is_some_and(|v| match v {
-                            Value::Null => false,
-                            Value::String(s) => !s.is_empty(),
-                            Value::Bool(b) => *b,
-                            _ => true,
-                        });
+                    let has_disabled = obj.get("disabledTill").is_some_and(|v| match v {
+                        Value::Null => false,
+                        Value::String(s) => !s.is_empty(),
+                        Value::Bool(b) => *b,
+                        _ => true,
+                    });
                     if has_disabled {
                         disabled_ids.insert(id);
                     }
@@ -806,8 +845,9 @@ impl ProwlarrClient {
             warnings.push("One or more indexers may be temporarily unavailable.".to_string());
         }
         if indexers.is_empty() {
-            warnings
-                .push("No enabled torrent indexers are available for interactive search.".to_string());
+            warnings.push(
+                "No enabled torrent indexers are available for interactive search.".to_string(),
+            );
         }
 
         let version = status_obj
@@ -885,7 +925,11 @@ impl ProwlarrClient {
         let guard_key = key.clone();
         let guard = crate::ScopeGuard::new(move || {
             let mut cache = conn_cache().lock();
-            if cache.inflight.get(&guard_key).is_some_and(|(id, _)| *id == token) {
+            if cache
+                .inflight
+                .get(&guard_key)
+                .is_some_and(|(id, _)| *id == token)
+            {
                 cache.inflight.remove(&guard_key);
             }
         });
@@ -1044,10 +1088,16 @@ impl ProwlarrClient {
         let mut results = Vec::new();
         let mut seen: HashSet<(i64, String)> = HashSet::new();
 
+        // One deadline for both queries. The connection check above stays outside
+        // it: it has its own limit and is usually cached, and a slow check should
+        // neither shorten the search nor be reported as slow indexers.
+        let deadline = tokio::time::Instant::now() + self.search_timeout;
         for q in queries {
             let mut params = base_params.clone();
             params.push(("query".to_string(), q));
-            let raw = self.get_json("/api/v1/search", &params).await?;
+            let raw = tokio::time::timeout_at(deadline, self.fetch_json("/api/v1/search", &params))
+                .await
+                .map_err(|_| search_timeout_error())??;
             let Some(rows) = raw.as_array() else {
                 return Err(IntegrationError::new(
                     "Prowlarr returned an invalid search response.",
@@ -1146,14 +1196,8 @@ impl ProwlarrClient {
                     (Some(s), Some(l)) => Some(s.saturating_add(l)),
                     _ => None,
                 };
-                let size_bytes = obj
-                    .get("size")
-                    .and_then(Value::as_u64)
-                    .filter(|&v| v > 0);
-                let files = obj
-                    .get("files")
-                    .and_then(Value::as_u64)
-                    .filter(|&v| v > 0);
+                let size_bytes = obj.get("size").and_then(Value::as_u64).filter(|&v| v > 0);
+                let files = obj.get("files").and_then(Value::as_u64).filter(|&v| v > 0);
                 let indexer_flags = obj
                     .get("indexerFlags")
                     .and_then(Value::as_array)
@@ -1222,7 +1266,10 @@ impl ProwlarrClient {
         })
     }
 
-    pub async fn resolve(&self, release: &InternalRelease) -> Result<ResolvedTorrentSource, IntegrationError> {
+    pub async fn resolve(
+        &self,
+        release: &InternalRelease,
+    ) -> Result<ResolvedTorrentSource, IntegrationError> {
         if !self.proxy_valid(&release.source_url, release.indexer_id) {
             return Err(IntegrationError::new(
                 "Invalid release selection.",
@@ -1280,9 +1327,12 @@ impl ProwlarrClient {
             }
             left_prowlarr = left_prowlarr || external;
 
-            let resp = self
-                .request_raw(&current_url, external, MAX_TORRENT_BYTES)
-                .await?;
+            let resp = tokio::time::timeout(
+                self.request_timeout,
+                self.request_raw(&current_url, external, MAX_TORRENT_BYTES),
+            )
+            .await
+            .map_err(|_| unreachable_error())??;
             if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 let location = resp.headers.get("location");
                 let Some(loc) = location else {

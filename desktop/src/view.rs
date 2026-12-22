@@ -3292,6 +3292,52 @@ fn access_panel(s: &AppState, pal: &'static Colors) -> El {
     }
     for device in &s.devices {
         let id = device.device_id.clone();
+        let label = &device.label;
+        if s.confirm_device.as_deref() == Some(id.as_str()) {
+            devices_card = devices_card.child(
+                col()
+                    .key("confirm-device-banner")
+                    .role("alert")
+                    .w_full()
+                    .padding(12.0)
+                    .gap(8.0)
+                    .radius(8.0)
+                    .fill(pal.error_bg)
+                    .border(1.0, pal.error_border)
+                    .child(
+                        text(format!(
+                            "Revoke access for {label}? That device will be signed out immediately and will need the connection code to reconnect."
+                        ))
+                        .font(t::SMALL)
+                        .color(pal.error_text)
+                        .wrap_anywhere(),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .flex_wrap()
+                            .child(compact_button(
+                                "confirm-device-revoke",
+                                "Revoke access",
+                                format!("Revoke access for {label}"),
+                                s.devices_busy,
+                                true,
+                                pal,
+                                move |s, _| s.update_devices(Some(id.clone())),
+                            ))
+                            .child(compact_button(
+                                "confirm-device-cancel",
+                                "Keep device",
+                                format!("Keep access for {label}"),
+                                s.devices_busy,
+                                false,
+                                pal,
+                                |s, _| s.confirm_device = None,
+                            )),
+                    ),
+            );
+            continue;
+        }
         devices_card = devices_card.child(
             row()
                 .w_full()
@@ -3307,7 +3353,7 @@ fn access_panel(s: &AppState, pal: &'static Colors) -> El {
                             text(device.label.clone())
                                 .font(t::LABEL)
                                 .color(pal.green)
-                                .wrap(),
+                                .wrap_anywhere(),
                         )
                         .child(
                             text(format!(
@@ -3320,12 +3366,17 @@ fn access_panel(s: &AppState, pal: &'static Colors) -> El {
                             .wrap(),
                         ),
                 )
-                .child(secondary_button(
+                .child(compact_button(
                     format!("revoke-{id}"),
                     "Revoke access",
+                    format!("Revoke access for {label}"),
                     s.devices_busy,
+                    true,
                     pal,
-                    move |s, _| s.update_devices(Some(id.clone())),
+                    move |s, _| {
+                        s.confirm_invite = None;
+                        s.confirm_device = Some(id.clone());
+                    },
                 )),
         );
     }
@@ -3482,6 +3533,7 @@ fn access_panel(s: &AppState, pal: &'static Colors) -> El {
                     true,
                     pal,
                     move |s, _| {
+                        s.confirm_device = None;
                         s.invites_message.clear();
                         s.confirm_invite = Some(id.clone());
                     },

@@ -538,21 +538,22 @@ impl IntegrationSettings {
 
         let writer = self.guard.write().await;
         {
-            let mut conn = Connection::open(&self.path)
-                .map_err(|e| format!("Could not open integrations database: {e}"))?;
-            let tx = conn
-                .transaction()
-                .map_err(|e| format!("Could not save integrations: {e}"))?;
+            // This text reaches the Settings screen, so leave out database details.
+            let failed = |_: rusqlite::Error| {
+                "Could not save connection settings. Try again, or restart Couch Cue if it keeps happening."
+                    .to_string()
+            };
+            let mut conn = Connection::open(&self.path).map_err(failed)?;
+            let tx = conn.transaction().map_err(failed)?;
             for (k, v) in &updates {
                 let encoded = serde_json::to_string(v).unwrap();
                 tx.execute(
                     "INSERT OR REPLACE INTO integrations (key, value) VALUES (?1, ?2)",
                     rusqlite::params![k, encoded],
                 )
-                .map_err(|e| format!("Could not write integration setting: {e}"))?;
+                .map_err(failed)?;
             }
-            tx.commit()
-                .map_err(|e| format!("Could not commit integration settings: {e}"))?;
+            tx.commit().map_err(failed)?;
             *self.db_cache.lock() = None;
         }
         let _reader = writer.downgrade();
@@ -695,6 +696,26 @@ mod tests {
         drop(guard);
         assert_eq!(save.await.unwrap().release_provider, "yts");
         assert!(settings.lock_generation(&current.generation).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_save_hides_database_details() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings =
+            IntegrationSettings::with_hooks(tmp.path(), Arc::new(|_, _| false), Arc::new(|_| None))
+                .unwrap();
+        Connection::open(&settings.path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_save BEFORE INSERT ON integrations
+                 BEGIN SELECT RAISE(ABORT, 'raw database detail'); END;",
+            )
+            .unwrap();
+        let payload = Map::from_iter([("releaseProvider".into(), Value::from("yts"))]);
+        assert_eq!(
+            settings.save(&payload).await.unwrap_err(),
+            "Could not save connection settings. Try again, or restart Couch Cue if it keeps happening."
+        );
     }
 
     #[tokio::test]

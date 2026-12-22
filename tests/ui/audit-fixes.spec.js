@@ -743,3 +743,27 @@ test('compact download actions fit long releases without folder browsing', async
   await page.getByRole('button', { name: /Folder locations/ }).click();
   await expect(page.getByRole('button', { name: 'Browse PC' })).toHaveCount(0);
 });
+
+test('returning to the tab during a refresh keeps a single Downloads poll', async ({ page }) => {
+  let polls = 0;
+  await start(page, async url => {
+    if (url.pathname === '/api/downloads') {
+      polls++;
+      await new Promise(resolve => setTimeout(resolve, 400));
+      return reply({ items: [], total: 0 });
+    }
+  });
+  await page.getByRole('navigation').getByRole('button', { name: 'Downloads' }).click();
+  await expect(page.getByText('Your download queue is empty.')).toBeVisible();
+  for (let i = 0; i < 5; i++) {
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForTimeout(50);
+  }
+  await expect(page.getByText('Your download queue is empty.')).toBeVisible();
+  await page.waitForTimeout(1000);
+  polls = 0;
+  await page.waitForTimeout(5000);
+  // One loop polls about every 2.4 seconds.
+  expect(polls).toBeGreaterThan(0);
+  expect(polls).toBeLessThanOrEqual(3);
+});
