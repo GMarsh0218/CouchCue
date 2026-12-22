@@ -1,14 +1,16 @@
 //! Headless Rune UI tests and live in-process Rust backend integration tests.
 
 use std::fs;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use couch_core::ServerOptions;
+use couch_core::server::PhoneHostDetector;
 use rune::{Env, Runtime};
 
 use crate::api::{self, SecretAction, ServerStatusData, TorrentItem};
-use crate::backend::BackendProcess;
+use crate::backend::{BackendEvent, BackendProcess, PhoneWatch};
 use crate::state::{
     AppState, ConfirmDownloadAction, ConnectionsScope, DropdownId, OptionsScope, SettingsTab,
     ThemePreference, ViewTab, validate_open_directory,
@@ -928,6 +930,221 @@ fn suggestion_links_can_be_listed_kept_and_revoked() {
 }
 
 #[test]
+fn paired_devices_revoke_requires_confirmation() {
+    let mut state = AppState::default_scene();
+    state.scene_settings(SettingsTab::Root);
+    state.devices = vec![
+        couch_core::device_auth::DeviceRecord {
+            device_id: "dev-phone".to_string(),
+            label: "Living room iPhone with an unusually long device label that must wrap cleanly at narrow widths".to_string(),
+            created_at: "2026-12-18T19:30:00.000Z".to_string(),
+            last_seen_at: "2026-12-20T01:15:00.000Z".to_string(),
+        },
+        couch_core::device_auth::DeviceRecord {
+            device_id: "dev-tablet".to_string(),
+            label: "Kitchen iPad".to_string(),
+            created_at: "2026-12-19T12:00:00.000Z".to_string(),
+            last_seen_at: "2026-12-20T02:00:00.000Z".to_string(),
+        },
+    ];
+    let mut rt = Runtime::new(state, view, (420.0, 1200.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    tap(&mut rt, "overview-tile-access", 0.1);
+
+    // Tapping Revoke access opens inline confirmation without revoking yet.
+    tap(&mut rt, "revoke-dev-phone", 0.2);
+    assert!(
+        rt.find("confirm-device-banner").is_some(),
+        "tapping Revoke access should open inline confirmation"
+    );
+    assert_eq!(rt.state.devices.len(), 2);
+
+    // Both confirmation buttons remain reachable inside the 420x500 viewport.
+    let revoke_btn = rt
+        .presented("confirm-device-revoke")
+        .expect("confirm button")
+        .0;
+    let cancel_btn = rt
+        .presented("confirm-device-cancel")
+        .expect("cancel button")
+        .0;
+    assert!(revoke_btn[0] + revoke_btn[2] <= 420.0);
+    assert!(cancel_btn[0] + cancel_btn[2] <= 420.0);
+
+    // Cancel dismisses without revoking.
+    tap(&mut rt, "confirm-device-cancel", 0.3);
+    assert!(rt.find("confirm-device-banner").is_none());
+    assert_eq!(rt.state.devices.len(), 2);
+
+    // Escape dismisses when on Settings.
+    tap(&mut rt, "revoke-dev-phone", 0.4);
+    assert!(rt.find("confirm-device-banner").is_some());
+    rt.update(|s, tx| {
+        let esc = rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        assert!(crate::on_key(s, &esc, tx));
+    });
+    rt.frame(0.5);
+    assert!(rt.find("confirm-device-banner").is_none());
+
+    // Confirming revokes only that device.
+    tap(&mut rt, "revoke-dev-phone", 0.6);
+    tap(&mut rt, "confirm-device-revoke", 0.7);
+    assert!(rt.find("confirm-device-banner").is_none());
+    assert_eq!(rt.state.devices.len(), 1);
+    assert_eq!(rt.state.devices[0].device_id, "dev-tablet");
+
+    // Leaving the Access screen clears any pending device confirmation.
+    tap(&mut rt, "revoke-dev-tablet", 0.8);
+    assert!(rt.find("confirm-device-banner").is_some());
+    tap(&mut rt, "settings-back", 0.9);
+    assert!(rt.find("confirm-device-banner").is_none());
+    tap(&mut rt, "overview-tile-access", 1.0);
+    assert!(rt.find("confirm-device-banner").is_none());
+
+    // Switching top-level views also clears any pending device confirmation.
+    tap(&mut rt, "revoke-dev-tablet", 1.1);
+    assert!(rt.find("confirm-device-banner").is_some());
+    rt.update(|s, _| s.switch_view(ViewTab::Downloads));
+    rt.frame(1.2);
+    rt.update(|s, _| s.switch_view(ViewTab::Settings));
+    rt.frame(1.3);
+    assert!(rt.find("confirm-device-banner").is_none());
+
+    // Only one of device or invite confirmation can be open at a time.
+    tap(&mut rt, "revoke-dev-tablet", 1.4);
+    assert!(rt.find("confirm-device-banner").is_some());
+    assert!(rt.find("confirm-invite-banner").is_none());
+    tap(&mut rt, "revoke-invite-sample-family", 1.5);
+    assert!(rt.find("confirm-device-banner").is_none());
+    assert!(rt.find("confirm-invite-banner").is_some());
+    tap(&mut rt, "revoke-dev-tablet", 1.6);
+    assert!(rt.find("confirm-device-banner").is_some());
+    assert!(rt.find("confirm-invite-banner").is_none());
+
+    // Refreshing devices keeps confirmation if the device remains, and clears it if gone.
+    let kept = rt.state.devices.clone();
+    rt.update(|s, _| s.apply_devices(kept));
+    rt.frame(1.7);
+    assert!(rt.find("confirm-device-banner").is_some());
+    rt.update(|s, _| s.apply_devices(Vec::new()));
+    rt.frame(1.8);
+    assert!(rt.find("confirm-device-banner").is_none());
+
+    // Clicking while devices_busy must not lose or misapply the confirmation.
+    rt.update(|s, _| {
+        s.devices = vec![couch_core::device_auth::DeviceRecord {
+            device_id: "dev-busy".to_string(),
+            label: "Busy Phone".to_string(),
+            created_at: "2026-12-18T19:30:00.000Z".to_string(),
+            last_seen_at: "2026-12-20T01:15:00.000Z".to_string(),
+        }];
+        s.confirm_device = Some("dev-busy".to_string());
+        s.devices_busy = true;
+    });
+    rt.frame(1.9);
+    tap(&mut rt, "confirm-device-revoke", 2.0);
+    tap(&mut rt, "confirm-device-cancel", 2.1);
+    rt.update(|s, _| s.update_devices(Some("dev-busy".to_string())));
+    assert_eq!(rt.state.confirm_device.as_deref(), Some("dev-busy"));
+    assert_eq!(rt.state.devices.len(), 1);
+}
+
+#[test]
+fn download_poster_retries_after_cooldown_and_skips_loading_or_ready() {
+    use std::time::{Duration, Instant};
+
+    let mut state = AppState::default_scene();
+    state.scene_downloads(false);
+    let url_failed = "https://image.tmdb.org/t/p/w342/failed.jpg";
+    let url_loading = "https://image.tmdb.org/t/p/w342/loading.jpg";
+    let url_ready = "https://image.tmdb.org/t/p/w342/ready.jpg";
+
+    state.downloads.items[0].poster = format!("  {url_failed}  ");
+    state.downloads.items[1].poster = url_loading.to_string();
+    let mut item2 = state.downloads.items[0].clone();
+    item2.torrent_id = "cccccccccccccccccccccccccccccccccccccccc".to_string();
+    item2.poster = url_ready.to_string();
+    let mut item3 = state.downloads.items[0].clone();
+    item3.torrent_id = "dddddddddddddddddddddddddddddddddddddddd".to_string();
+    item3.poster = url_failed.to_string();
+    state.downloads.items.push(item2);
+    state.downloads.items.push(item3);
+
+    let mut png_bytes = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 3, image::Rgba([0x20, 0x3b, 0x2d, 0xff]))
+        .write_to(&mut png_bytes, image::ImageFormat::Png)
+        .unwrap();
+    let px = crate::qr::decode_poster_pixels(&png_bytes.into_inner()).unwrap();
+
+    let t0 = Instant::now();
+    state.downloads.posters.insert(
+        url_failed.to_string(),
+        crate::state::PosterLoadState::Failed(t0),
+    );
+    state.downloads.posters.insert(
+        url_loading.to_string(),
+        crate::state::PosterLoadState::Loading,
+    );
+    state.downloads.posters.insert(
+        url_ready.to_string(),
+        crate::state::PosterLoadState::Ready(px),
+    );
+
+    // Fallback artwork remains shown for failed and loading posters; ready poster renders.
+    assert!(
+        state
+            .downloads
+            .poster_pixels(&state.downloads.items[0].poster)
+            .is_none()
+    );
+    assert!(state.downloads.poster_pixels(url_loading).is_none());
+    assert!(state.downloads.poster_pixels(url_ready).is_some());
+
+    // During cooldown, failed poster is skipped; loading and ready are also skipped.
+    let during_cooldown = t0 + crate::state::POSTER_RETRY_COOLDOWN - Duration::from_secs(1);
+    assert!(
+        state
+            .downloads
+            .pending_poster_urls(during_cooldown)
+            .is_empty()
+    );
+
+    // After cooldown, only the failed URL is eligible, and only once even with two items sharing it.
+    let after_cooldown = t0 + crate::state::POSTER_RETRY_COOLDOWN;
+    let pending = state.downloads.pending_poster_urls(after_cooldown);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].1, url_failed);
+
+    // Loading and ready posters remain ineligible after cooldown.
+    assert!(
+        !state
+            .downloads
+            .should_request_poster(url_loading, after_cooldown)
+    );
+    assert!(
+        !state
+            .downloads
+            .should_request_poster(url_ready, after_cooldown)
+    );
+
+    // Over-64 cache cleanup trims item URLs the same way loading does.
+    for i in 0..70 {
+        state.downloads.posters.insert(
+            format!("https://image.tmdb.org/t/p/w342/stale-{i}.jpg"),
+            crate::state::PosterLoadState::Failed(t0),
+        );
+    }
+    state.ensure_download_posters_at(during_cooldown);
+    assert!(state.downloads.posters.contains_key(url_failed));
+    assert!(state.downloads.posters.contains_key(url_loading));
+    assert!(state.downloads.posters.contains_key(url_ready));
+    assert_eq!(state.downloads.posters.len(), 3);
+}
+
+#[test]
 fn timestamps_are_readable_and_tolerate_bad_values() {
     let shown = api::format_timestamp("2026-12-15T12:00:00.000Z");
     assert!(
@@ -935,4 +1152,109 @@ fn timestamps_are_readable_and_tolerate_bad_values() {
         "{shown}"
     );
     assert_eq!(api::format_timestamp("unknown"), "unknown");
+}
+
+#[test]
+fn phone_watch_updates_the_connect_screen_only_when_the_address_changes() {
+    let found = Arc::new(Mutex::new(Err::<String, String>("No network".to_string())));
+    let (probed_tx, probed) = mpsc::channel();
+    let (events_tx, events) = mpsc::channel();
+    let current = Arc::clone(&found);
+    let watch = PhoneWatch::spawn(
+        Duration::from_secs(3600),
+        move || {
+            let value = current.lock().unwrap().clone();
+            let _ = probed_tx.send(());
+            Some(value)
+        },
+        move |event| {
+            let _ = events_tx.send(event);
+        },
+    );
+    let mut state = AppState::new(None, Default::default(), Default::default());
+    state.apply_backend_event(BackendEvent::Phone {
+        link: String::new(),
+        qr: String::new(),
+        error: "No network".to_string(),
+    });
+    watch.started(Err("No network".to_string()));
+
+    // Each check is followed by a second one, so the first is fully handled.
+    let mut check = |value: Result<&str, &str>| {
+        *found.lock().unwrap() = value.map(str::to_string).map_err(str::to_string);
+        for _ in 0..2 {
+            watch.check();
+            probed.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        let changes: Vec<_> = events.try_iter().collect();
+        assert!(changes.len() <= 1);
+        let changed = !changes.is_empty();
+        for event in changes {
+            state.apply_backend_event(event);
+        }
+        (
+            changed,
+            state.phone_link.clone(),
+            state.qr_bits.clone(),
+            state.phone_error.clone(),
+        )
+    };
+
+    assert!(!check(Err("No network")).0);
+    let (changed, link, first_qr, error) = check(Ok("http://192.0.2.10:8765/"));
+    assert!(changed && !first_qr.is_empty() && error.is_empty());
+    assert_eq!(link, "http://192.0.2.10:8765/");
+    assert!(!check(Ok("http://192.0.2.10:8765/")).0);
+    let (changed, link, second_qr, _) = check(Ok("http://192.0.2.20:8765/"));
+    assert!(changed && second_qr != first_qr);
+    assert_eq!(link, "http://192.0.2.20:8765/");
+    let (changed, link, qr, error) = check(Err("No network"));
+    assert!(changed && link.is_empty() && qr.is_empty());
+    assert_eq!(error, "No network");
+    assert!(state.qr_pixels.is_none());
+
+    drop(watch);
+    assert!(probed.recv_timeout(Duration::from_secs(5)).is_err());
+}
+
+#[test]
+fn explicit_phone_host_is_never_re_detected() {
+    let fixture = tempfile_dir("explicit-phone");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let mut opts = ServerOptions::for_root(fixture.clone());
+    opts.data_dir = Some(fixture.join("data"));
+    opts.bind_host = "127.0.0.1".to_string();
+    opts.port = 0;
+    opts.pairing_code = Some("123456".to_string());
+    opts.phone_host = Some("192.0.2.10".to_string());
+    opts.phone_host_detector = Some(PhoneHostDetector::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Some("192.0.2.99".to_string())
+    }));
+    opts.start_torrent_engine = false;
+    opts.discover_media_libraries = false;
+
+    let (tx, rx) = mpsc::channel();
+    let backend = BackendProcess::start_with_options(opts, move |event| {
+        let _ = tx.send(event);
+    });
+    let link = loop {
+        match rx.recv_timeout(Duration::from_secs(15)).unwrap() {
+            BackendEvent::Phone { link, .. } => break link,
+            _ => continue,
+        }
+    };
+    assert!(link.starts_with("http://192.0.2.10:"));
+    backend.refresh_phone();
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    backend.shutdown_graceful(Duration::from_secs(10));
+    let _ = fs::remove_dir_all(&fixture);
+}
+
+fn tempfile_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("couch-cue-{name}-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
 }

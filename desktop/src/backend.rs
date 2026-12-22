@@ -3,9 +3,12 @@
 use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use couch_core::qr_encode::encode_qr_bits;
+use couch_core::server::{PhoneHostDetector, PhoneProbe};
 use couch_core::{EmbeddedServer, ServerOptions, resolve_runtime_paths, validate_pairing_code};
 
 use crate::api::validate_desktop_origin;
@@ -14,9 +17,12 @@ use crate::win32::preferred_phone_host;
 #[derive(Clone, Debug)]
 pub enum BackendEvent {
     DesktopOrigin(String),
-    PhoneLink(String),
-    PhoneQr(String),
-    PhoneError(String),
+    /// The whole phone connection at once; empty fields replace what was shown before.
+    Phone {
+        link: String,
+        qr: String,
+        error: String,
+    },
     PairingCode(String),
     Failed(String),
 }
@@ -25,7 +31,88 @@ pub struct BackendProcess {
     inner: Arc<BackendInner>,
 }
 
+/// How often the LAN address is checked while the app runs. Opening Connect also checks.
+const PHONE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+type PhoneLookup = Result<String, String>;
+
+enum PhoneSignal {
+    /// What startup already showed, so an unchanged address emits nothing.
+    Started(PhoneLookup),
+    Check,
+    Stop,
+}
+
+/// Background thread that reports changes to the phone link.
+pub(crate) struct PhoneWatch {
+    signal: mpsc::Sender<PhoneSignal>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PhoneWatch {
+    pub(crate) fn spawn(
+        interval: Duration,
+        probe: impl Fn() -> Option<PhoneLookup> + Send + 'static,
+        emit: impl Fn(BackendEvent) + Send + 'static,
+    ) -> Self {
+        let (signal, signals) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("couch-phone-watch".into())
+            .spawn(move || {
+                let mut shown: Option<PhoneLookup> = None;
+                loop {
+                    match signals.recv_timeout(interval) {
+                        Ok(PhoneSignal::Started(initial)) => shown = Some(initial),
+                        Ok(PhoneSignal::Check) | Err(RecvTimeoutError::Timeout) => {
+                            if shown.is_none() {
+                                continue;
+                            }
+                            let Some(current) = probe() else { continue };
+                            if shown.as_ref() != Some(&current) {
+                                emit(phone_event(&current));
+                                shown = Some(current);
+                            }
+                        }
+                        Ok(PhoneSignal::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .ok();
+        Self { signal, thread }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn started(&self, initial: Result<String, String>) {
+        let _ = self.signal.send(PhoneSignal::Started(initial));
+    }
+
+    pub(crate) fn check(&self) {
+        let _ = self.signal.send(PhoneSignal::Check);
+    }
+}
+
+impl Drop for PhoneWatch {
+    fn drop(&mut self) {
+        let _ = self.signal.send(PhoneSignal::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn phone_event(lookup: &PhoneLookup) -> BackendEvent {
+    let (link, qr, error) = match lookup {
+        Ok(link) => match encode_qr_bits(link) {
+            Ok(qr) => (link.clone(), qr, String::new()),
+            Err(err) => (link.clone(), String::new(), err),
+        },
+        Err(err) => (String::new(), String::new(), err.clone()),
+    };
+    BackendEvent::Phone { link, qr, error }
+}
+
 struct BackendInner {
+    phone_watch: Mutex<Option<PhoneWatch>>,
     server: Mutex<Option<EmbeddedServer>>,
     stopped: AtomicBool,
 }
@@ -46,6 +133,7 @@ impl BackendProcess {
     pub fn idle() -> Self {
         Self {
             inner: Arc::new(BackendInner {
+                phone_watch: Mutex::new(None),
                 server: Mutex::new(None),
                 stopped: AtomicBool::new(true),
             }),
@@ -98,18 +186,16 @@ impl BackendProcess {
                 })?;
             opts.bind_host = ip.to_string();
         }
-        let explicit_phone_host = std::env::var("COUCH_PHONE_HOST")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        let phone_host = explicit_phone_host.or_else(|| {
-            if opts.bind_host == "127.0.0.1" {
-                None
-            } else {
-                preferred_phone_host()
-            }
-        });
         opts.port = port;
-        opts.phone_host = phone_host;
+        // Only an explicit address is fixed. A loopback value was never usable by a phone.
+        opts.phone_host = std::env::var("COUCH_PHONE_HOST")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.starts_with("127."));
+        // Elsewhere there is no adapter filter, so the server's route lookup applies.
+        if cfg!(windows) {
+            opts.phone_host_detector = Some(PhoneHostDetector::new(preferred_phone_host));
+        }
         Ok(opts)
     }
 
@@ -132,6 +218,7 @@ impl BackendProcess {
     ) -> Self {
         let emit = Arc::new(emit);
         let inner = Arc::new(BackendInner {
+            phone_watch: Mutex::new(None),
             server: Mutex::new(None),
             stopped: AtomicBool::new(false),
         });
@@ -141,6 +228,16 @@ impl BackendProcess {
 
         let inner_cb = Arc::clone(&inner);
         let emit_cb = Arc::clone(&emit);
+        // The probe exists only once the server object does, so hand it over through a slot.
+        let probe_slot = Arc::new(OnceLock::<PhoneProbe>::new());
+        let probe = Arc::clone(&probe_slot);
+        let emit_watch = Arc::clone(&emit);
+        let watch = PhoneWatch::spawn(
+            PHONE_CHECK_INTERVAL,
+            move || probe.get()?.link(),
+            move |event| emit_watch(event),
+        );
+        let started = watch.signal.clone();
         let embedded = EmbeddedServer::start(opts, move |result| match result {
             Ok(info) => {
                 if let Some(origin) = validate_desktop_origin(&info.desktop_origin) {
@@ -149,15 +246,16 @@ impl BackendProcess {
                 if !info.pairing_code.is_empty() {
                     emit_cb(BackendEvent::PairingCode(info.pairing_code));
                 }
-                if let Some(link) = info.phone_link {
-                    emit_cb(BackendEvent::PhoneLink(link));
-                }
-                if let Some(qr) = info.phone_qr {
-                    emit_cb(BackendEvent::PhoneQr(qr));
-                }
-                if let Some(err) = info.phone_error {
-                    emit_cb(BackendEvent::PhoneError(err));
-                }
+                let initial = match &info.phone_link {
+                    Some(link) => Ok(link.clone()),
+                    None => Err(info.phone_error.clone().unwrap_or_default()),
+                };
+                emit_cb(BackendEvent::Phone {
+                    link: info.phone_link.unwrap_or_default(),
+                    qr: info.phone_qr.unwrap_or_default(),
+                    error: info.phone_error.unwrap_or_default(),
+                });
+                let _ = started.send(PhoneSignal::Started(initial));
             }
             Err(err) => {
                 inner_cb.stopped.store(true, Ordering::Release);
@@ -165,8 +263,18 @@ impl BackendProcess {
             }
         });
 
+        let _ = probe_slot.set(embedded.phone_probe());
+        *inner.phone_watch.lock().unwrap_or_else(|e| e.into_inner()) = Some(watch);
         *inner.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(embedded);
         proc
+    }
+
+    /// Asks for an address check now, without blocking the caller.
+    pub fn refresh_phone(&self) {
+        let watch = self.inner.phone_watch.lock();
+        if let Some(watch) = watch.unwrap_or_else(|e| e.into_inner()).as_ref() {
+            watch.check();
+        }
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -179,6 +287,13 @@ impl BackendProcess {
 
     /// Requests graceful shutdown of the embedded HTTP server and torrent engine.
     pub fn shutdown_graceful(&self, timeout: Duration) {
+        let watch = self
+            .inner
+            .phone_watch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(watch);
         let server = self
             .inner
             .server
@@ -279,6 +394,7 @@ mod tests {
         assert_eq!(opts.bind_host, "127.0.0.1");
         assert_eq!(opts.pairing_code.as_deref(), Some("FreshNew"));
         assert_eq!(opts.phone_host, None);
+        assert_eq!(opts.phone_host_detector.is_some(), cfg!(windows));
 
         // Non-loopback / IPv6-only BIND_HOST must be rejected for desktop so 127.0.0.1 stays reachable.
         for k in keys {
