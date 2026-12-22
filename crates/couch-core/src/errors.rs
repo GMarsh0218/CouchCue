@@ -55,6 +55,9 @@ pub enum ApiFailure {
     BadRequest(String),
     Forbidden(String),
     NotFound(String),
+    /// A local failure with a message written for users.
+    Failed(&'static str),
+    /// Raw diagnostic text. It can hold paths, SQL or panic messages, so it is never shown.
     Internal(String),
 }
 

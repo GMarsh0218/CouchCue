@@ -1,8 +1,11 @@
 use super::*;
-use crate::server::AppBackend;
+use crate::server::{AppBackend, RunningServer, ServerOptions};
 use sha1::{Digest, Sha1};
 use std::{fs, path::Path};
-use tokio::time::{sleep, timeout};
+use tokio::{
+    io::AsyncWriteExt,
+    time::{sleep, timeout},
+};
 
 const FAIL_UPDATE: &str = "CREATE TRIGGER fail_update BEFORE UPDATE ON torrents
     BEGIN SELECT RAISE(ABORT, 'update failed'); END;";
@@ -504,5 +507,216 @@ async fn failed_retry_preserves_error_and_retry_action() {
         );
         assert_eq!(engine.session().with_torrents(|it| it.count()), 0);
     }
+    engine.close().await;
+}
+
+#[tokio::test]
+async fn restart_clears_an_error_once_the_torrent_is_restored() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let engine = isolated(root, "unlimited").await;
+    let (id, file) = completed(&engine, root).await;
+    engine.close().await;
+    let db = Connection::open(root.join("torrents.sqlite3")).unwrap();
+    let set_path = |path: &Path| {
+        db.execute(
+            "UPDATE torrents SET record=json_set(record, '$.path', ?1)",
+            [path.to_str().unwrap()],
+        )
+        .unwrap();
+    };
+    let saved: String = db
+        .query_row(
+            "SELECT json_extract(record, '$.path') FROM torrents",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // Stands in for a drive that was not connected at startup.
+    let blocker = root.join("not-a-folder");
+    fs::write(&blocker, b"").unwrap();
+    set_path(&blocker.join("missing"));
+    let offline = isolated(root, "unlimited").await;
+    let row = offline.list_torrents(1, 0).unwrap().items.remove(0);
+    assert_eq!(row.state, "Error");
+    assert!(row.error.starts_with("Recovery failed:"), "{}", row.error);
+    offline.close().await;
+
+    set_path(Path::new(&saved));
+    let online = isolated(root, "unlimited").await;
+    assert!(initialized(&online).await);
+    let row = online.list_torrents(1, 0).unwrap().items.remove(0);
+    assert_eq!((row.state.as_str(), row.error.as_str()), ("Seeding", ""));
+    online.close().await;
+
+    // A failed deletion still needs the user's decision after any number of restarts.
+    db.execute(
+        "UPDATE torrents SET record=json_set(record, '$.deletion_pending', json('true'))",
+        [],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let engine = isolated(root, "unlimited").await;
+        let row = engine.list_torrents(1, 0).unwrap().items.remove(0);
+        assert_eq!(row.torrent_id, id);
+        assert!(row.error.starts_with("Deletion was interrupted."));
+        engine.close().await;
+    }
+    assert!(file.exists());
+}
+
+/// Sends a download action, then closes the connection while its first database write is blocked.
+async fn disconnect_during(
+    server: &RunningServer,
+    db: &Connection,
+    path: &str,
+    body: Value,
+    started: impl Fn() -> bool,
+) {
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", server.port))
+        .await
+        .unwrap();
+    let body = body.to_string();
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n\
+         X-Pairing-Code: Leave123\r\nContent-Length: {}\r\n\r\n{body}",
+        server.port,
+        body.len()
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !started() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("action did not start");
+    drop(client);
+    // Let the server notice the closed connection before the write can finish.
+    sleep(Duration::from_millis(200)).await;
+    db.execute_batch("ROLLBACK").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_disconnect_does_not_strand_a_move_or_deletion() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let server = RunningServer::start(ServerOptions {
+        root: root.to_path_buf(),
+        data_dir: Some(root.to_path_buf()),
+        dist_dir: None,
+        bind_host: "127.0.0.1".into(),
+        port: 0,
+        pairing_code: Some("Leave123".into()),
+        phone_host: None,
+        phone_host_detector: None,
+        start_torrent_engine: true,
+        isolated_torrent_engine: true,
+        discover_media_libraries: false,
+    })
+    .await
+    .unwrap();
+    let engine = Arc::clone(server.backend.engine.as_ref().unwrap());
+    engine
+        .update_settings(DownloadOptions {
+            download_folder: root.join("downloads").to_string_lossy().into_owned(),
+            seeding_mode: "unlimited".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (id, file) = completed(&engine, root).await;
+    let dest = root.join("moved");
+    fs::create_dir(&dest).unwrap();
+    let db = Connection::open(root.join("torrents.sqlite3")).unwrap();
+    let list = || engine.list_torrents(1, 0).unwrap().items;
+
+    disconnect_during(
+        &server,
+        &db,
+        "/api/downloads/move",
+        json!({"torrentId": id, "folder": "custom", "destination": dest}),
+        || list()[0].moving,
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        while list()[0].moving || !list()[0].is_finished {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("move was stranded");
+    assert!(!file.exists() && dest.join("done.bin").exists());
+
+    disconnect_during(
+        &server,
+        &db,
+        "/api/downloads/remove",
+        json!({"torrentId": id, "deleteFiles": true}),
+        || list()[0].deletion_pending,
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        while !list().is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("deletion was stranded");
+    assert!(!dest.join("done.bin").exists());
+    drop(db);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_list_responds_while_move_destination_is_checked() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let engine = isolated(root, "unlimited").await;
+    let (id, file) = completed(&engine, root).await;
+    let dest = root.join("moved");
+    fs::create_dir(&dest).unwrap();
+
+    // Stands in for a slow drive: the checks do not finish until released.
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    engine.on_next_move_check(move || {
+        let _ = entered_tx.send(());
+        // Bounded, so a regression fails this test instead of hanging it.
+        let _ = released.recv_timeout(Duration::from_secs(10));
+    });
+    let relocate = tokio::spawn({
+        let (engine, id, dest) = (Arc::clone(&engine), id.clone(), dest.clone());
+        async move { engine.relocate(&id, dest.to_str().unwrap()).await }
+    });
+    timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("destination checks did not start")
+        .unwrap();
+
+    let list = tokio::task::spawn_blocking({
+        let engine = Arc::clone(&engine);
+        move || engine.list_torrents(1, 0).unwrap()
+    });
+    let row = timeout(Duration::from_secs(5), list)
+        .await
+        .expect("list_torrents waited for the destination checks")
+        .unwrap()
+        .items
+        .remove(0);
+    assert!(!row.moving && !relocate.is_finished());
+
+    release.send(()).unwrap();
+    relocate.await.unwrap().unwrap();
+    timeout(Duration::from_secs(5), async {
+        while engine.list_torrents(1, 0).unwrap().items[0].moving {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("move did not finish");
+    assert!(!file.exists() && dest.join("done.bin").exists());
     engine.close().await;
 }

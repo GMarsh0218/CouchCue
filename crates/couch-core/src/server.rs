@@ -6,7 +6,7 @@ use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::Router;
@@ -94,6 +94,16 @@ fn year4_re() -> &'static Regex {
 fn rating_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^(?:10(?:\.0)?|[0-9](?:\.[0-9])?)$").unwrap())
+}
+
+const INTERNAL_ERROR: &str =
+    "Something went wrong on your computer. Try again, or restart Couch Cue if it keeps happening.";
+const CATALOG_UNREACHABLE: &str = "Could not reach the catalog. Please try again.";
+const DOWNLOAD_UNVERIFIED: &str =
+    "Could not verify this title or start the download. Please retry.";
+
+fn catalog_unreachable() -> ApiFailure {
+    IntegrationError::upstream(CATALOG_UNREACHABLE).into()
 }
 
 pub fn post_body_limit(path: &str) -> Option<usize> {
@@ -213,6 +223,22 @@ struct PosterCache {
     order: Vec<String>,
 }
 
+/// Finds the LAN address at runtime when there is no explicit `phone_host` override.
+#[derive(Clone)]
+pub struct PhoneHostDetector(Arc<dyn Fn() -> Option<String> + Send + Sync>);
+
+impl PhoneHostDetector {
+    pub fn new(detect: impl Fn() -> Option<String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(detect))
+    }
+}
+
+impl std::fmt::Debug for PhoneHostDetector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PhoneHostDetector")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ServerOptions {
     pub root: PathBuf,
@@ -221,7 +247,10 @@ pub struct ServerOptions {
     pub bind_host: String,
     pub port: u16,
     pub pairing_code: Option<String>,
+    /// Explicit address override. It never changes while the server runs.
     pub phone_host: Option<String>,
+    /// Used on each lookup when `phone_host` is None; without it the UDP route lookup is used.
+    pub phone_host_detector: Option<PhoneHostDetector>,
     pub start_torrent_engine: bool,
     pub isolated_torrent_engine: bool,
     pub discover_media_libraries: bool,
@@ -243,6 +272,7 @@ impl ServerOptions {
             port,
             pairing_code,
             phone_host: None,
+            phone_host_detector: None,
             start_torrent_engine: true,
             isolated_torrent_engine: false,
             discover_media_libraries: !cfg!(test),
@@ -254,9 +284,14 @@ struct LanEndpointConfig {
     bound_ip: IpAddr,
     port: u16,
     phone_host: Option<String>,
+    detector: Option<PhoneHostDetector>,
 }
 
-fn resolve_lan_host(bound_ip: IpAddr, phone_host: Option<&str>) -> Result<String, String> {
+fn resolve_lan_host(
+    bound_ip: IpAddr,
+    phone_host: Option<&str>,
+    detector: Option<&PhoneHostDetector>,
+) -> Result<String, String> {
     if phone_host.is_some() {
         detect_phone_host(phone_host)
     } else if bound_ip.is_loopback() {
@@ -268,6 +303,10 @@ fn resolve_lan_host(bound_ip: IpAddr, phone_host: Option<&str>) -> Result<String
         Ok(match bound_ip {
             IpAddr::V4(v4) => v4.to_string(),
             IpAddr::V6(v6) => format!("[{v6}]"),
+        })
+    } else if let Some(detector) = detector {
+        (detector.0)().ok_or_else(|| {
+            "Connect the computer to Wi-Fi or Ethernet. This screen updates on its own.".to_string()
         })
     } else {
         detect_phone_host(None)
@@ -1053,14 +1092,17 @@ impl AppBackend {
     async fn title_reference(
         &self,
         payload: &Map<String, Value>,
-    ) -> Result<(Value, BindingKey), String> {
+    ) -> Result<(Value, BindingKey), ApiFailure> {
+        let invalid = |message: &str| ApiFailure::BadRequest(message.to_string());
         if let Some(receipt_val) = payload.get("receiptId") {
             let Some(receipt_id) = receipt_val.as_str().filter(|s| receipt_re().is_match(s)) else {
-                return Err("Invalid saved selection.".to_string());
+                return Err(invalid("Invalid saved selection."));
             };
             for forbidden in ["source", "kind", "id", "seasonId"] {
                 if payload.contains_key(forbidden) {
-                    return Err("Use either a saved selection or a catalog reference.".to_string());
+                    return Err(invalid(
+                        "Use either a saved selection or a catalog reference.",
+                    ));
                 }
             }
             let id = receipt_id.to_owned();
@@ -1072,12 +1114,13 @@ impl AppBackend {
                     .optional()
                     .map_err(|e| e.to_string())
                 })
-                .await?;
+                .await
+                .map_err(ApiFailure::Internal)?;
             let Some(json_str) = row else {
-                return Err("This saved selection is no longer available.".to_string());
+                return Err(invalid("This saved selection is no longer available."));
             };
-            let item: Value = serde_json::from_str(&json_str)
-                .map_err(|_| "Invalid saved selection.".to_string())?;
+            let item: Value =
+                serde_json::from_str(&json_str).map_err(|_| invalid("Invalid saved selection."))?;
             let k = selection_key(&item);
             return Ok((item, (k.0, k.1, k.2, k.3, receipt_id.to_string())));
         }
@@ -1090,14 +1133,14 @@ impl AppBackend {
             _ => false,
         };
         if !valid_pair {
-            return Err("Choose a title from the current catalog.".to_string());
+            return Err(invalid("Choose a title from the current catalog."));
         }
         let Some(item_id) = payload
             .get("id")
             .and_then(Value::as_str)
             .filter(|s| num_re().is_match(s))
         else {
-            return Err("Invalid title ID.".to_string());
+            return Err(invalid("Invalid title ID."));
         };
         let norm_id = normalize_numeric_str(item_id);
 
@@ -1106,7 +1149,7 @@ impl AppBackend {
             Some(Value::String(s)) if kind == "tv" && num_re().is_match(s) => {
                 Some(normalize_numeric_str(s))
             }
-            _ => return Err("Invalid season selection.".to_string()),
+            _ => return Err(invalid("Invalid season selection.")),
         };
 
         let mut item = json!({
@@ -1128,10 +1171,7 @@ impl AppBackend {
         payload: &Map<String, Value>,
         for_release: bool,
     ) -> Result<(Value, Option<Value>, BindingKey), ApiFailure> {
-        let (reference, binding) = self
-            .title_reference(payload)
-            .await
-            .map_err(ApiFailure::BadRequest)?;
+        let (reference, binding) = self.title_reference(payload).await?;
         let (ref source, ref kind, ref item_id, ref season_id, ref receipt_id) = binding;
 
         let mut item = if source == "yts" {
@@ -1207,7 +1247,7 @@ impl AppBackend {
             let raw = self
                 .remote_json(&url)
                 .await
-                .map_err(|_| ApiFailure::Internal("Could not reach the catalog.".to_string()))?;
+                .map_err(|_| catalog_unreachable())?;
             tv_item(&raw)
         };
 
@@ -1240,7 +1280,11 @@ impl AppBackend {
         let Some(cfg) = self.lan_config.get() else {
             return (None, None);
         };
-        match resolve_lan_host(cfg.bound_ip, cfg.phone_host.as_deref()) {
+        match resolve_lan_host(
+            cfg.bound_ip,
+            cfg.phone_host.as_deref(),
+            cfg.detector.as_ref(),
+        ) {
             Ok(host) => (Some(format!("http://{host}:{}", cfg.port)), None),
             Err(err) if cfg.bound_ip.is_loopback() => (None, Some(err)),
             Err(_) => (
@@ -1256,7 +1300,7 @@ impl AppBackend {
     async fn validated_season(&self, show_id: &str, season_id: &str) -> Result<Value, ApiFailure> {
         self.show_seasons(show_id)
             .await
-            .map_err(|_| ApiFailure::Internal("Could not reach the catalog.".into()))?
+            .map_err(|_| catalog_unreachable())?
             .into_iter()
             .find(|s| s["id"] == season_id)
             .ok_or_else(|| {
@@ -1299,10 +1343,7 @@ impl AppBackend {
             return Err(ApiFailure::BadRequest("Invalid suggestion fields.".into()));
         }
         // Validate and normalize the catalog reference without fetching it on a retry.
-        let (reference, _) = self
-            .title_reference(&catalog)
-            .await
-            .map_err(ApiFailure::BadRequest)?;
+        let (reference, _) = self.title_reference(&catalog).await?;
         let id = request_id.clone();
         let invite = invite_id.clone();
         if let Some(retry) = self
@@ -1377,22 +1418,26 @@ impl AppBackend {
         .response()
     }
 
-    async fn selection_retry(&self, payload: &Map<String, Value>) -> Result<Option<Value>, String> {
+    async fn selection_retry(
+        &self,
+        payload: &Map<String, Value>,
+    ) -> Result<Option<Value>, ApiFailure> {
         let payload = payload.to_owned();
         self.with_inbox(move |conn| Self::selection_retry_db(conn, &payload))
             .await
+            .map_err(ApiFailure::Internal)?
     }
 
     fn selection_retry_db(
         conn: &mut Connection,
         payload: &Map<String, Value>,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Result<Option<Value>, ApiFailure>, String> {
         let Some(request_id) = payload
             .get("requestId")
             .and_then(Value::as_str)
             .filter(|s| request_id_re().is_match(s))
         else {
-            return Err("Invalid request ID".to_string());
+            return Ok(Err(ApiFailure::BadRequest("Invalid request ID".into())));
         };
         let prior: Option<(String, String, Option<String>)> = conn
             .query_row(
@@ -1403,8 +1448,9 @@ impl AppBackend {
             .optional()
             .map_err(|e| e.to_string())?;
         if let Some((old_json, status, warning)) = prior {
-            let old: Value =
-                serde_json::from_str(&old_json).map_err(|_| "Corrupt selection".to_string())?;
+            let Ok(old) = serde_json::from_str::<Value>(&old_json) else {
+                return Ok(Err(ApiFailure::BadRequest("Corrupt selection".into())));
+            };
             let mut candidate = Value::Object(payload.clone());
             if let Some(obj) = candidate.as_object_mut() {
                 if !obj.contains_key("source") {
@@ -1419,30 +1465,31 @@ impl AppBackend {
                 }
             }
             if selection_key(&candidate) != selection_key(&old) {
-                return Err("Request ID was already used for another title or season".to_string());
+                return Ok(Err(request_id_reused()));
             }
             let mut resp = json!({
                 "receiptId": request_id,
                 "duplicate": true,
             });
             merge_handler_outcome(resp.as_object_mut().unwrap(), &status, warning.as_deref());
-            return Ok(Some(resp));
+            return Ok(Ok(Some(resp)));
         }
-        Ok(None)
+        Ok(Ok(None))
     }
 
-    async fn receive_selection(&self, item: &Value, request_id: &str) -> Result<Value, String> {
+    async fn receive_selection(&self, item: &Value, request_id: &str) -> Result<Value, ApiFailure> {
         let item = item.to_owned();
         let request_id = request_id.to_owned();
         self.with_inbox(move |conn| Self::receive_selection_db(conn, &item, &request_id))
             .await
+            .map_err(ApiFailure::Internal)?
     }
 
     fn receive_selection_db(
         conn: &mut Connection,
         item: &Value,
         request_id: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<Result<Value, ApiFailure>, String> {
         let now = Utc::now().to_rfc3339();
         {
             let prior: Option<(String, String, Option<String>)> = conn
@@ -1454,19 +1501,18 @@ impl AppBackend {
                 .optional()
                 .map_err(|e| e.to_string())?;
             if let Some((old_json, status, warning)) = prior {
-                let old: Value =
-                    serde_json::from_str(&old_json).map_err(|_| "Corrupt selection".to_string())?;
+                let Ok(old) = serde_json::from_str::<Value>(&old_json) else {
+                    return Ok(Err(ApiFailure::BadRequest("Corrupt selection".into())));
+                };
                 if selection_key(&old) != selection_key(item) {
-                    return Err(
-                        "Request ID was already used for another title or season".to_string()
-                    );
+                    return Ok(Err(request_id_reused()));
                 }
                 let mut resp = json!({
                     "receiptId": request_id,
                     "duplicate": true,
                 });
                 merge_handler_outcome(resp.as_object_mut().unwrap(), &status, warning.as_deref());
-                return Ok(resp);
+                return Ok(Ok(resp));
             }
             let encoded = serde_json::to_string(item).map_err(|e| e.to_string())?;
             conn.execute(
@@ -1477,7 +1523,7 @@ impl AppBackend {
         }
         let mut resp = json!({ "receiptId": request_id });
         merge_handler_outcome(resp.as_object_mut().unwrap(), "succeeded", None);
-        Ok(resp)
+        Ok(Ok(resp))
     }
 
     fn inbox_items(conn: &mut Connection) -> Result<Vec<Value>, String> {
@@ -1774,7 +1820,11 @@ impl RunningServer {
             IpAddr::V6(v6) if v6.is_unspecified() => format!("http://[::1]:{actual_port}"),
             IpAddr::V6(v6) => format!("http://[{v6}]:{actual_port}"),
         };
-        let detected_phone = resolve_lan_host(bound_ip, opts.phone_host.as_deref());
+        let detected_phone = resolve_lan_host(
+            bound_ip,
+            opts.phone_host.as_deref(),
+            opts.phone_host_detector.as_ref(),
+        );
         let (phone_link, phone_qr, phone_error) = match detected_phone {
             Ok(host) => {
                 let link = format!("http://{host}:{actual_port}/");
@@ -1790,6 +1840,7 @@ impl RunningServer {
             bound_ip,
             port: actual_port,
             phone_host: opts.phone_host.clone(),
+            detector: opts.phone_host_detector.clone(),
         });
 
         let cancel = CancellationToken::new();
@@ -1842,12 +1893,34 @@ pub struct EmbeddedStartInfo {
     pub phone_error: Option<String>,
 }
 
+/// Looks up the running server's current phone link from outside its runtime.
+#[derive(Clone, Default)]
+pub struct PhoneProbe(Arc<OnceLock<Weak<AppBackend>>>);
+
+impl PhoneProbe {
+    /// Resolved the same way as new suggestion links. `None` before startup and after shutdown.
+    /// Runs address detection, so keep it off the UI thread.
+    pub fn link(&self) -> Option<Result<String, String>> {
+        let backend = self.0.get()?.upgrade()?;
+        let cfg = backend.lan_config.get()?;
+        Some(
+            resolve_lan_host(
+                cfg.bound_ip,
+                cfg.phone_host.as_deref(),
+                cfg.detector.as_ref(),
+            )
+            .map(|host| format!("http://{host}:{}/", cfg.port)),
+        )
+    }
+}
+
 /// Synchronous wrapper owning a dedicated Tokio runtime thread for embedding `RunningServer`
 /// inside the Rune desktop executable without spawning any subprocesses.
 pub struct EmbeddedServer {
     shutdown_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     stopped: Arc<AtomicBool>,
+    phone: PhoneProbe,
 }
 
 impl EmbeddedServer {
@@ -1858,6 +1931,8 @@ impl EmbeddedServer {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_bg = Arc::clone(&stopped);
+        let phone = PhoneProbe::default();
+        let phone_bg = phone.clone();
 
         let handle = std::thread::Builder::new()
             .name("couch-backend".into())
@@ -1884,6 +1959,7 @@ impl EmbeddedServer {
                                 phone_qr: server.phone_qr.clone(),
                                 phone_error: server.phone_error.clone(),
                             };
+                            let _ = phone_bg.0.set(Arc::downgrade(&server.backend));
                             on_result(Ok(info));
                             let _ = rx.await;
                             server.shutdown().await;
@@ -1901,7 +1977,12 @@ impl EmbeddedServer {
             shutdown_tx: Mutex::new(Some(tx)),
             thread: Mutex::new(handle),
             stopped,
+            phone,
         }
+    }
+
+    pub fn phone_probe(&self) -> PhoneProbe {
+        self.phone.clone()
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -2075,11 +2156,7 @@ async fn handle_get(
         };
         let can_manage = can_manage && !matches!(auth, AuthContext::Guest(_));
         if matches!(auth, AuthContext::Guest(_)) && !guest_allowed(&Method::GET, path) {
-            return api_failure_response(
-                ApiFailure::Forbidden(GUEST_FORBIDDEN.into()),
-                accepts_gz,
-                false,
-            );
+            return api_failure_response(ApiFailure::Forbidden(GUEST_FORBIDDEN.into()), accepts_gz);
         }
         let args = parse_query_map(query);
         if path == "/api/downloads/poster" {
@@ -2088,7 +2165,7 @@ async fn handle_get(
         let outcome = handle_api_get(state, path, &args, can_manage, auth).await;
         return match outcome {
             Ok(val) => json_response(StatusCode::OK, &val, accepts_gz),
-            Err(err) => api_failure_response(err, accepts_gz, false),
+            Err(err) => api_failure_response(err, accepts_gz),
         };
     }
 
@@ -2112,18 +2189,16 @@ async fn handle_download_poster(
         return api_failure_response(
             ApiFailure::BadRequest("Select a valid torrent.".to_string()),
             accepts_gz,
-            false,
         );
     };
     let eng = match state.require_engine() {
         Ok(eng) => eng,
-        Err(err) => return api_failure_response(ApiFailure::Torrent(err), accepts_gz, false),
+        Err(err) => return api_failure_response(ApiFailure::Torrent(err), accepts_gz),
     };
     let Some(url) = eng.poster_url(torrent_id) else {
         return api_failure_response(
             ApiFailure::NotFound("Poster not found.".to_string()),
             accepts_gz,
-            false,
         );
     };
     match state.fetch_poster_image(&url).await {
@@ -2144,7 +2219,7 @@ async fn handle_download_poster(
             );
             resp
         }
-        Err(err) => api_failure_response(err, accepts_gz, false),
+        Err(err) => api_failure_response(err, accepts_gz),
     }
 }
 
@@ -2353,7 +2428,7 @@ async fn handle_api_get(
             let seasons = state
                 .show_seasons(show_id)
                 .await
-                .map_err(|_| ApiFailure::Internal("Could not reach the catalog.".to_string()))?;
+                .map_err(|_| catalog_unreachable())?;
             Ok(json!({ "items": seasons }))
         }
         "/api/search" => {
@@ -2403,11 +2478,7 @@ async fn handle_post(
     };
     let can_manage = can_manage && !matches!(auth, AuthContext::Guest(_));
     if matches!(auth, AuthContext::Guest(_)) && !guest_allowed(&Method::POST, path) {
-        return api_failure_response(
-            ApiFailure::Forbidden(GUEST_FORBIDDEN.into()),
-            accepts_gz,
-            false,
-        );
+        return api_failure_response(ApiFailure::Forbidden(GUEST_FORBIDDEN.into()), accepts_gz);
     }
     let Some(limit) = post_body_limit(path) else {
         return json_response(
@@ -2471,10 +2542,21 @@ async fn handle_post(
         }
     };
 
-    let outcome = handle_api_post(state, path, &payload, can_manage, auth).await;
+    // Hyper drops this future when the client disconnects. Finish accepted changes in
+    // their own task so a closed tab or timeout can't leave one half done.
+    let task = {
+        let state = Arc::clone(state);
+        let path = path.to_owned();
+        tokio::spawn(
+            async move { handle_api_post(&state, &path, &payload, can_manage, auth).await },
+        )
+    };
+    let outcome = task
+        .await
+        .unwrap_or_else(|e| Err(ApiFailure::Internal(e.to_string())));
     match outcome {
         Ok(val) => json_response(StatusCode::OK, &val, accepts_gz),
-        Err(err) => api_failure_response(err, accepts_gz, path == "/api/downloads"),
+        Err(err) => api_failure_response(err, accepts_gz),
     }
 }
 
@@ -2570,7 +2652,7 @@ async fn handle_api_post(
             tokio::task::spawn_blocking(move || store.revoke(&target))
                 .await
                 .map_err(|e| ApiFailure::Internal(e.to_string()))?
-                .map_err(|_| ApiFailure::Internal("Could not revoke suggestion link.".into()))?;
+                .map_err(|_| ApiFailure::Failed("Could not revoke suggestion link."))?;
             Ok(json!({"revoked":true,"inviteId":id}))
         }
         "/api/suggestions" => {
@@ -2701,7 +2783,7 @@ async fn handle_api_post(
             tokio::task::spawn_blocking(move || store.revoke(&target))
                 .await
                 .map_err(|e| ApiFailure::Internal(e.to_string()))?
-                .map_err(|_| ApiFailure::Internal("Could not revoke device.".into()))?;
+                .map_err(|_| ApiFailure::Failed("Could not revoke device."))?;
             Ok(if forget {
                 json!({"forgotten":true})
             } else {
@@ -3016,7 +3098,15 @@ async fn handle_api_post(
                     })?;
                 let validated =
                     tv_magnet(raw_magnet, "TV selection").map_err(ApiFailure::BadRequest)?;
-                let (item, season, binding) = state.resolved_reference(payload, false).await?;
+                let (item, season, binding) = state
+                    .resolved_reference(payload, false)
+                    .await
+                    .map_err(|err| match err {
+                        ApiFailure::Integration(e) if e.message == CATALOG_UNREACHABLE => {
+                            IntegrationError::upstream(DOWNLOAD_UNVERIFIED).into()
+                        }
+                        other => other,
+                    })?;
                 let base_title = crate::releases::display_title(
                     item.get("title").and_then(Value::as_str).unwrap_or("TV"),
                 );
@@ -3058,10 +3148,7 @@ async fn handle_api_post(
                     .get("releaseId")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let (_, binding) = state
-                    .title_reference(payload)
-                    .await
-                    .map_err(ApiFailure::BadRequest)?;
+                let (_, binding) = state.title_reference(payload).await?;
                 let kind = binding.1.clone();
                 let catalog = state.releases.catalog(release_id, &binding)?;
                 state
@@ -3112,11 +3199,7 @@ async fn handle_api_post(
                     ));
                 }
             }
-            if let Some(retry) = state
-                .selection_retry(payload)
-                .await
-                .map_err(ApiFailure::BadRequest)?
-            {
+            if let Some(retry) = state.selection_retry(payload).await? {
                 return Ok(retry);
             }
             let request_id = payload
@@ -3124,10 +3207,7 @@ async fn handle_api_post(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let (item, _, _) = state.resolved_reference(payload, false).await?;
-            state
-                .receive_selection(&item, request_id)
-                .await
-                .map_err(ApiFailure::BadRequest)
+            state.receive_selection(&item, request_id).await
         }
         _ => Err(ApiFailure::NotFound("Endpoint not found".to_string())),
     }
@@ -3253,7 +3333,7 @@ pub(crate) fn serve_static(
     builder.body(Body::from(body)).unwrap()
 }
 
-fn api_failure_response(err: ApiFailure, accepts_gz: bool, is_downloads_post: bool) -> Response {
+fn api_failure_response(err: ApiFailure, accepts_gz: bool) -> Response {
     match err {
         ApiFailure::Integration(e) => {
             let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -3279,18 +3359,16 @@ fn api_failure_response(err: ApiFailure, accepts_gz: bool, is_downloads_post: bo
         ApiFailure::NotFound(msg) => {
             json_response(StatusCode::NOT_FOUND, &json!({ "error": msg }), accepts_gz)
         }
-        ApiFailure::Internal(_) => {
-            let msg = if is_downloads_post {
-                "Could not verify this title or start the download. Please retry."
-            } else {
-                "Could not reach the catalog. Please try again."
-            };
-            json_response(
-                StatusCode::BAD_GATEWAY,
-                &json!({ "error": msg }),
-                accepts_gz,
-            )
-        }
+        ApiFailure::Failed(msg) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": msg }),
+            accepts_gz,
+        ),
+        ApiFailure::Internal(_) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": INTERNAL_ERROR }),
+            accepts_gz,
+        ),
     }
 }
 
@@ -3547,9 +3625,7 @@ impl SuggestionOutcome {
             Self::Pending(id) => {
                 Ok(json!({"suggestionId":id,"duplicate":true,"alreadyPending":true}))
             }
-            Self::Conflict => Err(ApiFailure::BadRequest(
-                "Request ID was already used for another title or season".into(),
-            )),
+            Self::Conflict => Err(request_id_reused()),
             Self::InviteFull => Err(ApiFailure::BadRequest(
                 "You have too many pending suggestions. Ask the host to review them first.".into(),
             )),
@@ -3558,6 +3634,10 @@ impl SuggestionOutcome {
             )),
         }
     }
+}
+
+fn request_id_reused() -> ApiFailure {
+    ApiFailure::BadRequest("Request ID was already used for another title or season".into())
 }
 
 fn suggestion_retry(
@@ -4056,6 +4136,80 @@ mod hot_path_tests {
             "https://api.tvmaze.com/shows?page=0".into(),
             (expires, json!([show])),
         );
+    }
+
+    #[tokio::test]
+    async fn detected_address_is_shared_by_the_connect_link_and_new_suggestion_links() {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let address = Arc::new(Mutex::new(None::<String>));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let detector = {
+            let (address, calls) = (Arc::clone(&address), Arc::clone(&calls));
+            PhoneHostDetector::new(move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                address.lock().clone()
+            })
+        };
+        let start = async |name: &str, bound_ip: &str, phone_host: Option<&str>| {
+            let state = backend(&tmp.path().join(name)).await;
+            let _ = state.lan_config.set(LanEndpointConfig {
+                bound_ip: bound_ip.parse().unwrap(),
+                port: 8765,
+                phone_host: phone_host.map(str::to_string),
+                detector: Some(detector.clone()),
+            });
+            let probe = PhoneProbe::default();
+            let _ = probe.0.set(Arc::downgrade(&state));
+            (state, probe)
+        };
+
+        let (state, probe) = start("detected", "0.0.0.0", None).await;
+        // Nothing, then found, then changed, then lost again.
+        for found in [None, Some("192.0.2.10"), Some("192.0.2.20"), None] {
+            *address.lock() = found.map(str::to_string);
+            let link = probe.link().unwrap();
+            let invite = device_request(&state, false, None, "invites", Some(json!({})), 200).await;
+            match found {
+                Some(host) => {
+                    let base = format!("http://{host}:8765");
+                    assert_eq!(link, Ok(format!("{base}/")));
+                    assert_eq!(invite["lanBaseUrl"], base);
+                    assert!(invite["shareUrl"].as_str().unwrap().starts_with(&base));
+                }
+                None => {
+                    assert!(link.unwrap_err().contains("Wi-Fi or Ethernet"));
+                    assert!(invite["shareUrl"].is_null());
+                    assert!(invite["lanError"].as_str().is_some());
+                }
+            }
+        }
+
+        let used = calls.load(Ordering::Relaxed);
+        *address.lock() = Some("192.0.2.30".into());
+        for (name, bound_ip, phone_host, expected) in [
+            (
+                "explicit",
+                "0.0.0.0",
+                Some("192.0.2.40"),
+                Some("192.0.2.40"),
+            ),
+            ("specific", "192.0.2.50", None, Some("192.0.2.50")),
+            ("loopback", "127.0.0.1", None, None),
+        ] {
+            let (_state, probe) = start(name, bound_ip, phone_host).await;
+            assert_eq!(
+                probe.link().unwrap().ok(),
+                expected.map(|host| format!("http://{host}:8765/")),
+                "{name}"
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), used);
+
+        state.shutdown().await;
+        drop(state);
+        assert!(probe.link().is_none());
     }
 
     #[tokio::test]
@@ -5115,6 +5269,163 @@ mod hot_path_tests {
             std::os::unix::fs::symlink("../outside.html", &index).unwrap();
             assert_eq!(page(false).status(), StatusCode::FORBIDDEN);
         }
+    }
+
+    const INTERNAL: &str = "Something went wrong on your computer. Try again, or restart Couch Cue if it keeps happening.";
+    const CATALOG: &str = "Could not reach the catalog. Please try again.";
+
+    /// Answers the next fetch of `url` with a failure, without touching the network.
+    async fn with_failing_catalog<T>(
+        state: &AppBackend,
+        url: &str,
+        request: impl std::future::Future<Output = T>,
+    ) -> T {
+        let (tx, _) = broadcast::channel(4);
+        state
+            .remote_cache
+            .lock()
+            .inflight
+            .insert(url.to_string(), (0, tx.clone()));
+        let fail = async {
+            while tx.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            let _ = tx.send(Err(JsonHttpError::Other("raw upstream detail".into())));
+        };
+        tokio::join!(request, fail).0
+    }
+
+    #[tokio::test]
+    async fn local_database_failures_are_not_blamed_on_the_catalog_or_exposed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = backend(tmp.path()).await;
+        state
+            .with_inbox(|db| {
+                db.execute_batch("DROP TABLE selections; DROP TABLE suggestions;")
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap();
+        let magnet = format!("magnet:?xt=urn:btih:{}", "b".repeat(40));
+        for (path, body) in [
+            ("status", None),
+            ("inbox", None),
+            ("details?receiptId=abc", None),
+            ("inbox/remove", Some(json!({"receiptId":"abc"}))),
+            (
+                "selections",
+                Some(
+                    json!({"source":"tvmaze","kind":"tv","id":"7","requestId":"selection-request-7"}),
+                ),
+            ),
+            (
+                "downloads",
+                Some(json!({"suggestionId":"abc","magnetUri":magnet})),
+            ),
+        ] {
+            let failed = device_request(&state, false, None, path, body, 500).await;
+            assert_eq!(failed, json!({"error":INTERNAL}), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_revokes_keep_their_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = backend(tmp.path()).await;
+        let (device, _) = state.devices.pair("Phone").unwrap();
+        let (invite, _) = state.guest_invites.create("Guest").unwrap();
+        Connection::open(state.data_dir.join("devices.sqlite3"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_device BEFORE DELETE ON paired_devices
+                 BEGIN SELECT RAISE(ABORT, 'raw database detail'); END;
+                 CREATE TRIGGER fail_invite BEFORE DELETE ON guest_invites
+                 BEGIN SELECT RAISE(ABORT, 'raw database detail'); END;",
+            )
+            .unwrap();
+        for (path, body, message) in [
+            (
+                "devices/revoke",
+                json!({"deviceId":device.device_id}),
+                "Could not revoke device.",
+            ),
+            (
+                "invites/revoke",
+                json!({"inviteId":invite.invite_id}),
+                "Could not revoke suggestion link.",
+            ),
+        ] {
+            let failed = device_request(&state, false, None, path, Some(body), 500).await;
+            assert_eq!(failed, json!({"error":message}), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_failures_keep_the_catalog_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = backend(tmp.path()).await;
+        let show = "https://api.tvmaze.com/shows/7";
+        let seasons = "https://api.tvmaze.com/shows/7/seasons";
+        let expected = json!({"error":CATALOG,"code":"upstream_unavailable"});
+        for (url, path, body) in [
+            (seasons, "seasons?showId=7", None),
+            (show, "details?source=tvmaze&kind=tv&id=7", None),
+            (
+                show,
+                "selections",
+                Some(
+                    json!({"source":"tvmaze","kind":"tv","id":"7","requestId":"selection-request-7"}),
+                ),
+            ),
+        ] {
+            let request = device_request(&state, false, None, path, body, 502);
+            assert_eq!(
+                with_failing_catalog(&state, url, request).await,
+                expected,
+                "{path}"
+            );
+        }
+        // The season lookup that follows a successful show lookup.
+        cache_show(&state, 7);
+        state.remote_cache.lock().entries.remove(seasons);
+        let path = "details?source=tvmaze&kind=tv&id=7&seasonId=10";
+        let request = device_request(&state, false, None, path, None, 502);
+        assert_eq!(
+            with_failing_catalog(&state, seasons, request).await,
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn download_title_verification_failure_keeps_the_download_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = backend(tmp.path()).await;
+        let opts = DownloadOptions {
+            download_folder: tmp.path().join("downloads").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let engine = TorrentEngine::start_with_config(
+            tmp.path(),
+            opts,
+            EngineConfig {
+                isolated: true,
+                stall_grace: Duration::from_secs(60),
+            },
+        )
+        .await
+        .unwrap();
+        Arc::get_mut(&mut state).unwrap().engine = Some(engine.clone());
+        let body = json!({"kind":"tv","source":"tvmaze","id":"7",
+            "magnetUri":format!("magnet:?xt=urn:btih:{}", "b".repeat(40))});
+        let request = device_request(&state, false, None, "downloads", Some(body), 502);
+        let failed = with_failing_catalog(&state, "https://api.tvmaze.com/shows/7", request).await;
+        assert_eq!(
+            failed,
+            json!({"error":"Could not verify this title or start the download. Please retry.",
+                "code":"upstream_unavailable"})
+        );
+        assert!(engine.list_torrents(10, 0).unwrap().items.is_empty());
+        state.shutdown().await;
     }
 
     #[tokio::test]

@@ -349,6 +349,177 @@ async fn prowlarr_search_fallback_and_redirect_security() {
     assert!(client3.resolve(&out.items[0]).await.is_err());
 }
 
+/// Fake Prowlarr that waits before answering each search. Other requests are
+/// immediate unless `stall_setup` is set.
+struct SlowProwlarrTransport {
+    inner: Arc<FakeProwlarrTransport>,
+    search_delay: Duration,
+    stall_setup: bool,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl SlowProwlarrTransport {
+    fn new(search_delay: Duration, searches: Vec<Value>) -> Self {
+        let mut responses = prowlarr_setup_responses();
+        responses.extend(searches.into_iter().map(json_ok));
+        Self {
+            inner: FakeProwlarrTransport::new(responses),
+            search_delay,
+            stall_setup: false,
+            dropped: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn search_calls(&self) -> usize {
+        let calls = self.inner.calls.lock();
+        calls
+            .iter()
+            .filter(|c| c.0.contains("/api/v1/search"))
+            .count()
+    }
+}
+
+impl ProwlarrTransport for SlowProwlarrTransport {
+    fn request<'a>(
+        &'a self,
+        url: &'a str,
+        headers: HashMap<String, String>,
+        max_bytes: usize,
+        external: bool,
+        allowed_hosts: &'a HashSet<String>,
+    ) -> TransportFuture<'a> {
+        let delay = if url.contains("/api/v1/search") {
+            self.search_delay
+        } else if self.stall_setup {
+            Duration::from_secs(30)
+        } else {
+            Duration::ZERO
+        };
+        let response = self
+            .inner
+            .request(url, headers, max_bytes, external, allowed_hosts);
+        let dropped = Arc::clone(&self.dropped);
+        Box::pin(async move {
+            let guard = crate::ScopeGuard::new(move || {
+                dropped.fetch_add(1, Ordering::SeqCst);
+            });
+            tokio::time::sleep(delay).await;
+            guard.disarm();
+            response.await
+        })
+    }
+}
+
+fn slow_client(
+    transport: &Arc<SlowProwlarrTransport>,
+    request: Duration,
+    search: Duration,
+) -> ProwlarrClient {
+    ProwlarrClient::with_transport(
+        "http://localhost:9696",
+        "topsecret",
+        &[],
+        &[],
+        Some(transport.clone()),
+    )
+    .unwrap()
+    .with_timeouts(request, search)
+}
+
+fn one_release() -> Value {
+    json!([{"indexerId": 1, "protocol": "torrent", "title": "Example.2024.1080p",
+            "downloadUrl": "http://localhost:9696/1/download?link=secret"}])
+}
+
+#[tokio::test]
+async fn prowlarr_search_may_outlast_the_ordinary_request_limit() {
+    let transport = Arc::new(SlowProwlarrTransport::new(
+        Duration::from_millis(400),
+        vec![one_release()],
+    ));
+    let client = slow_client(
+        &transport,
+        Duration::from_millis(100),
+        Duration::from_secs(10),
+    );
+    let out = client
+        .search(&json!({"title": "Example"}), None)
+        .await
+        .unwrap();
+    assert_eq!(out.items.len(), 1);
+}
+
+#[tokio::test]
+async fn prowlarr_search_queries_share_one_budget_and_report_a_timeout() {
+    // Each query fits the budget alone, but the two together do not.
+    let transport = Arc::new(SlowProwlarrTransport::new(
+        Duration::from_millis(600),
+        vec![json!([]), one_release()],
+    ));
+    let client = slow_client(&transport, Duration::from_secs(5), Duration::from_secs(1));
+    let item = json!({"title": "Example", "imdbId": "tt1234567"});
+    let err = client.search(&item, None).await.unwrap_err();
+    assert_eq!(
+        err,
+        IntegrationError::upstream(
+            "Prowlarr took too long to search. Try again, or check for slow indexers in Prowlarr."
+        )
+    );
+    assert_eq!(transport.search_calls(), 2);
+    assert_eq!(transport.dropped.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn prowlarr_connection_failures_keep_their_message() {
+    let unreachable = IntegrationError::upstream("Could not reach Prowlarr or its indexer.");
+
+    // A search that fails outright is not reported as a timeout.
+    let mut responses = prowlarr_setup_responses();
+    responses.push(Err(unreachable.clone()));
+    let client = ProwlarrClient::with_transport(
+        "http://localhost:9696",
+        "topsecret",
+        &[],
+        &[],
+        Some(FakeProwlarrTransport::new(responses)),
+    )
+    .unwrap();
+    let err = client.search(&json!({"title": "Example"}), None).await;
+    assert_eq!(err.unwrap_err(), unreachable);
+
+    // Status and indexer requests keep the ordinary limit, even before a search.
+    let mut stalled = SlowProwlarrTransport::new(Duration::ZERO, Vec::new());
+    stalled.stall_setup = true;
+    let stalled = Arc::new(stalled);
+    let client = slow_client(
+        &stalled,
+        Duration::from_millis(100),
+        Duration::from_secs(10),
+    );
+    assert_eq!(client.test_connection().await.unwrap_err(), unreachable);
+    let err = client.search(&json!({"title": "Example"}), None).await;
+    assert_eq!(err.unwrap_err(), unreachable);
+    assert_eq!(stalled.search_calls(), 0);
+}
+
+#[tokio::test]
+async fn prowlarr_dropping_a_search_drops_its_request() {
+    let transport = Arc::new(SlowProwlarrTransport::new(
+        Duration::from_secs(30),
+        vec![one_release()],
+    ));
+    let client = slow_client(&transport, Duration::from_secs(5), Duration::from_secs(20));
+    let item = json!({"title": "Example"});
+    let search = client.search(&item, None);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), search)
+            .await
+            .is_err()
+    );
+    assert_eq!(transport.search_calls(), 1);
+    assert_eq!(transport.dropped.load(Ordering::SeqCst), 1);
+}
+
 // =========================================================================
 // TMDB, YTS, ReleaseBroker & Catalog Filter tests
 // =========================================================================
@@ -885,6 +1056,7 @@ async fn server_auth_rate_limit_origin_static_and_options_api() {
         port: 0,
         pairing_code: Some("Test99".into()),
         phone_host: Some("192.0.2.10".into()),
+        phone_host_detector: None,
         start_torrent_engine: false,
         isolated_torrent_engine: true,
         discover_media_libraries: false,
@@ -1889,6 +2061,7 @@ async fn loopback_bind_without_override_does_not_advertise_lan_phone_link() {
         port: 0,
         pairing_code: Some("Local123".into()),
         phone_host: None,
+        phone_host_detector: None,
         start_torrent_engine: false,
         isolated_torrent_engine: true,
         discover_media_libraries: false,
@@ -2085,6 +2258,7 @@ async fn download_poster_endpoint_proxies_stored_poster_and_validates_id() {
         port: 0,
         pairing_code: Some("Poster123".into()),
         phone_host: None,
+        phone_host_detector: None,
         start_torrent_engine: true,
         isolated_torrent_engine: true,
         discover_media_libraries: false,

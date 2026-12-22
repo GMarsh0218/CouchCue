@@ -609,6 +609,7 @@ fn live_embedded_rust_backend_lifecycle_settings_and_graceful_shutdown() {
         port: 0,
         pairing_code: Some("123456".to_string()),
         phone_host: Some("192.0.2.10".to_string()),
+        phone_host_detector: None,
         start_torrent_engine: true,
         isolated_torrent_engine: true,
         discover_media_libraries: false,
