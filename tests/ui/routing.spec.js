@@ -127,15 +127,15 @@ test('a Discover link restores the search, type, sort and filters', async ({ pag
   await expect(page.getByLabel('Search movies and TV shows')).toHaveValue('space');
   await expect(page.getByRole('button', { name: 'TV shows', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByLabel('Sort results')).toHaveValue('newest');
-  await page.getByRole('button', { name: 'Filters · Active' }).click();
-  await expect(page.getByLabel('Genre')).toHaveValue('Drama');
-  await expect(page.getByLabel('From year')).toHaveValue('2000');
+  await expect(page.getByRole('button', { name: 'Genre: Drama' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Year: From 2000' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Rating: ★ 7+' })).toBeVisible();
   expect(searches[0]).toEqual({ q: 'space', kind: 'tv', sort: 'newest', page: '1', genre: 'Drama', yearFrom: '2000', yearTo: '', minRating: '7' });
   await nav(page, 'Inbox').click();
   await expect(page).toHaveURL('/inbox');
   await nav(page, 'Discover').click();
   await expect(page).toHaveURL(link);
-  await page.getByRole('button', { name: 'Clear filters' }).click();
+  await page.getByRole('button', { name: 'Clear all' }).click();
   await expect(page).toHaveURL('/?q=space&kind=tv&sort=newest');
 });
 

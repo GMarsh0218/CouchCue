@@ -6,7 +6,8 @@ import { OptionsPage, MoveTorrent } from './FolderOptions';
 import { CreateSuggestionLink } from './GuestInvites';
 import RescueReleaseDialog from './RescueReleaseDialog';
 import ReleasePicker from './ReleasePicker';
-import { genres, noFilters, parseTitleRef, ratings, titleRef, years } from './catalog';
+import { noFilters, parseTitleRef, titleRef } from './catalog';
+import CatalogFilters from './CatalogFilters';
 import { leaveTitle, linkedTitle, useRoute, useTitleHistory } from './router';
 
 const paths = {
@@ -739,9 +740,7 @@ function Session() {
   const view = isGuest ? 'discover' : routeView;
   const [shown, setShown] = useState({ view, catalogKey, searchQuery });
   const [query, setQuery] = useState(searchQuery);
-  const [filtersOpen, setFiltersOpen] = useState(false);
   const filtersActive = Object.values(filters).some(Boolean);
-  const updateFilter = (name, value) => changeCatalog({ filters: { ...filters, [name]: value } }, { replace: true });
   const [items, setItems] = useState([]);
   const [page, setPage] = useState(1);
   const [more, setMore] = useState(false);
@@ -1187,18 +1186,12 @@ function Session() {
       {!connected ? <div className="empty connect-empty"><span className="empty-icon"><Icon name="computer" size={32}/></span><h3>Connect to your computer</h3><p>Enter your computer’s connection code to browse movies and series and manage downloads.</p><button className="primary" onClick={() => { setPairError(''); setPairOpen(true); }}>Enter connection code <Icon name="arrow" size={18}/></button></div> : view === 'options' ? <OptionsPage requestedScreen={settingsScreen} onScreenChange={screen => navigate('options', screen)} showAdvanced={showAdvanced} toggleAdvanced={toggleAdvanced} api={api} canManageFolders={canManageFolders} onIntegrationsChanged={clearCaches} deviceStatus={deviceStatus} computer={computer} themeMode={themeMode} onThemeModeChange={setThemeMode} onForget={forget} onDisconnect={disconnect} onOpenInbox={() => changeView('inbox')}/> : view === 'torrents' ? <DownloadsPage showAdvanced={showAdvanced} api={api} canManageFolders={canManageFolders} code={code} configured={engineReady} engineError={engineError}/> : <>
       {view === 'discover' ? <>
         <form className="search" onSubmit={e => { e.preventDefault(); searchRef.current?.blur(); changeCatalog({ searchQuery: query.trim() }); setPage(1); setCatalogRefresh(r => r + 1); }}><Icon name="search" size={23}/><input ref={searchRef} value={query} onChange={e => setQuery(e.target.value)} placeholder="Search movies and TV shows…" aria-label="Search movies and TV shows" enterKeyHint="search" maxLength={200}/>{query && <button type="button" className="icon-button" aria-label="Clear search" onClick={() => { setQuery(''); changeCatalog({ searchQuery: '' }); }}><Icon name="close" size={17}/></button>}<button className="search-submit" aria-label="Search">Search<Icon name="arrow" size={18}/></button></form>
-        <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => changeCatalog({ kind: value, filters: { ...filters, genre: '' } })}>{label}</button>)}</div><label className="sort"><span>Sort by</span><select aria-label="Sort results" aria-describedby={sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) ? 'catalog-sort-scope' : undefined} value={sort} onChange={e => changeCatalog({ sort: e.target.value }, { replace: true })}><option value="popular">Catalog order</option><option value="rating">{kind === 'movie' && !searchQuery ? 'Top rated' : 'Rating (loaded)'}</option><option value="newest">{kind === 'movie' && !searchQuery ? 'Newest release' : 'Year (loaded)'}</option></select></label></div>
-        <div className="catalog-filters">
-          <button type="button" className="secondary" aria-expanded={filtersOpen} aria-controls="catalog-filter-fields" onClick={() => setFiltersOpen(open => !open)}>Filters{filtersActive ? ' · Active' : ''}</button>
-          {filtersActive && <button type="button" className="text-button" onClick={() => { changeCatalog({ filters: noFilters }, { replace: true }); setPage(1); setCatalogRefresh(r => r + 1); }}>Clear filters</button>}
-          {filtersOpen && <div id="catalog-filter-fields" className="catalog-filter-fields">
-            <label>Genre<select value={filters.genre} onChange={e => updateFilter('genre', e.target.value)}><option value="">All genres</option>{genres[kind].map(genre => <option key={genre}>{genre}</option>)}</select></label>
-            <label>From year<select value={filters.yearFrom} onChange={e => updateFilter('yearFrom', e.target.value)}><option value="">Any year</option>{years.filter(year => !filters.yearTo || year <= Number(filters.yearTo)).map(year => <option key={year} value={year}>{year}</option>)}</select></label>
-            <label>To year<select value={filters.yearTo} onChange={e => updateFilter('yearTo', e.target.value)}><option value="">Any year</option>{years.filter(year => !filters.yearFrom || year >= Number(filters.yearFrom)).map(year => <option key={year} value={year}>{year}</option>)}</select></label>
-            <label>Minimum rating<select value={filters.minRating} onChange={e => updateFilter('minRating', e.target.value)}><option value="">Any rating</option>{ratings.map(rating => <option key={rating} value={rating}>{rating}+</option>)}</select></label>
-          </div>}
-          {filtersActive && <p className="catalog-filter-note">{kind === 'movie' && !searchQuery ? 'Filters apply across TMDB discovery when available; other catalogs filter loaded pages.' : 'Filters apply to returned results. Explore more pages when available to find more matches.'} Titles missing a selected value are excluded.</p>}
-        </div>
+        <div className="catalog-toolbar"><div className="tabs" role="group" aria-label="Catalog type">{[['movie','Movies'],['tv','TV shows']].map(([value,label]) => <button key={value} aria-pressed={kind === value} className={kind === value ? 'active' : ''} onClick={() => changeCatalog({ kind: value, filters: { ...filters, genre: '' } })}>{label}</button>)}</div>
+          <CatalogFilters kind={kind} filters={filters}
+            onChange={changes => changeCatalog({ filters: { ...filters, ...changes } }, { replace: true })}
+            onClear={() => { changeCatalog({ filters: noFilters }, { replace: true }); setPage(1); setCatalogRefresh(r => r + 1); }}/>
+          <label className="sort"><span>Sort by</span><select aria-label="Sort results" aria-describedby={sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) ? 'catalog-sort-scope' : undefined} value={sort} onChange={e => changeCatalog({ sort: e.target.value }, { replace: true })}><option value="popular">{kind === 'movie' && !searchQuery ? 'Popular' : 'Catalog order'}</option><option value="rating">{kind === 'movie' && !searchQuery ? 'Top rated' : 'Rating (loaded)'}</option><option value="newest">{kind === 'movie' && !searchQuery ? 'Newest release' : 'Year (loaded)'}</option></select></label></div>
+        {filtersActive && more && (kind === 'tv' || searchQuery || items.some(item => item.source !== 'tmdb')) && <p className="catalog-filter-note">Filters only check the titles loaded so far. Explore more to find other matches.</p>}
         {searchQuery && <div className="section-heading"><h2>Results for “{searchQuery}”</h2></div>}
         {sort !== 'popular' && (kind !== 'movie' || Boolean(searchQuery)) && <p id="catalog-sort-scope" className="catalog-sort-note" style={{ fontSize: 12, lineHeight: 1.6, margin: '-8px 0 22px' }}>{kind === 'movie' ? 'Movie search results are sorted within the results loaded so far. Load more to compare more titles.' : 'TV titles are sorted within the results loaded so far. Load more to compare more titles.'}</p>}
       </> : <section className="inbox-header">

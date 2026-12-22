@@ -2,7 +2,18 @@ export const genres = {
   movie: ['Action', 'Adventure', 'Animation', 'Comedy', 'Crime', 'Documentary', 'Drama', 'Family', 'Fantasy', 'History', 'Horror', 'Music', 'Mystery', 'Romance', 'Science Fiction', 'TV Movie', 'Thriller', 'War', 'Western'],
   tv: ['Action', 'Adventure', 'Anime', 'Children', 'Comedy', 'Crime', 'DIY', 'Drama', 'Espionage', 'Family', 'Fantasy', 'Food', 'History', 'Horror', 'Legal', 'Medical', 'Music', 'Mystery', 'Nature', 'Romance', 'Science-Fiction', 'Sports', 'Supernatural', 'Thriller', 'Travel', 'War', 'Western'],
 };
-export const years = Array.from({ length: 131 }, (_, i) => 2100 - i);
+export const years = Array.from({ length: 201 }, (_, i) => 2100 - i);
+export const decades = [
+  ...[2020, 2010, 2000, 1990, 1980].map(year => ({ label: `${year}s`, yearFrom: String(year), yearTo: String(year + 9) })),
+  { label: 'Before 1980', yearFrom: '', yearTo: '1979' },
+];
+
+export function yearLabel(yearFrom, yearTo) {
+  const decade = decades.find(option => option.yearFrom === yearFrom && option.yearTo === yearTo);
+  if (decade) return decade.label;
+  if (yearFrom && yearTo) return yearFrom === yearTo ? yearFrom : `${yearFrom}–${yearTo}`;
+  return yearFrom ? `From ${yearFrom}` : yearTo && `Up to ${yearTo}`;
+}
 export const ratings = [5, 6, 7, 8, 9];
 export const noFilters = { genre: '', yearFrom: '', yearTo: '', minRating: '' };
 
