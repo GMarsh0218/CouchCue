@@ -1,4 +1,10 @@
-import { defineConfig } from 'vite';
+import { fileURLToPath } from 'node:url';
+import { defineConfig, normalizePath } from 'vite';
+
+// Cargo output alone is tens of thousands of files. Watching it stalls the first page load.
+const unwatched = ['target', 'desktop-build', 'data']
+  .map(name => `${normalizePath(fileURLToPath(new URL(name, import.meta.url)))}/`.toLowerCase());
+
 export default defineConfig({
   base: './',
   build: {
@@ -11,5 +17,8 @@ export default defineConfig({
       },
     },
   },
-  server: { proxy: { '/api': 'http://127.0.0.1:8765' } },
+  server: {
+    proxy: { '/api': 'http://127.0.0.1:8765' },
+    watch: { ignored: path => unwatched.some(dir => `${normalizePath(path)}/`.toLowerCase().startsWith(dir)) },
+  },
 });

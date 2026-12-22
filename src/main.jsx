@@ -476,25 +476,30 @@ function DownloadsPage({ showAdvanced, api, code, configured, engineError, canMa
   }, [openMenuId]);
   useEffect(() => {
     if (!configured) { setLoading(false); return; }
-    const controller = new AbortController();
+    let controller;
     let timer;
     let first = true;
     async function load(silent = false) {
+      // Replace any request still in flight so only one polling loop survives.
+      controller?.abort();
+      clearTimeout(timer);
+      controller = new AbortController();
+      const { signal } = controller;
       if (!silent) setLoading(true);
       try {
         let offset = 0, total = 0, all = [];
         do {
-          const data = await api(`/downloads?offset=${offset}`, { signal: controller.signal });
+          const data = await api(`/downloads?offset=${offset}`, { signal });
           all.push(...data.items); total = data.total; offset += data.items.length;
           if (!data.items.length) break;
         } while (offset < total);
-        if (!controller.signal.aborted) {
+        if (!signal.aborted) {
           setItems([...new Map(all.map(t => [t.torrent_id, t])).values()]);
           setError('');
         }
-      } catch (err) { if (!controller.signal.aborted) setError(err.message); }
+      } catch (err) { if (!signal.aborted) setError(err.message); }
       finally {
-        if (!controller.signal.aborted) {
+        if (!signal.aborted) {
           if (!silent || first) setLoading(false);
           first = false;
           timer = setTimeout(() => { if (!document.hidden) load(true); }, 2000);
@@ -502,10 +507,7 @@ function DownloadsPage({ showAdvanced, api, code, configured, engineError, canMa
       }
     }
     function onVisibility() {
-      if (!document.hidden && !controller.signal.aborted) {
-        clearTimeout(timer);
-        load(true);
-      }
+      if (!document.hidden) load(true);
     }
     document.addEventListener('visibilitychange', onVisibility);
     load(false);
