@@ -606,13 +606,7 @@ impl ProwlarrClient {
         indexer_ids: &[i64],
         allowed_redirect_hosts: &[String],
     ) -> Result<Self, IntegrationError> {
-        Self::with_transport(
-            url,
-            api_key,
-            indexer_ids,
-            allowed_redirect_hosts,
-            None,
-        )
+        Self::with_transport(url, api_key, indexer_ids, allowed_redirect_hosts, None)
     }
 
     pub fn with_transport(
@@ -629,8 +623,8 @@ impl ProwlarrClient {
                 503,
             ));
         }
-        let normalized = normalize_url(url)
-            .map_err(|msg| IntegrationError::new(msg, "invalid_config", 400))?;
+        let normalized =
+            normalize_url(url).map_err(|msg| IntegrationError::new(msg, "invalid_config", 400))?;
         if api_key.len() > 1024
             || api_key
                 .chars()
@@ -683,14 +677,17 @@ impl ProwlarrClient {
         }
         let resp = self
             .transport
-            .request(url, headers, max_bytes, external, &self.allowed_redirect_hosts)
+            .request(
+                url,
+                headers,
+                max_bytes,
+                external,
+                &self.allowed_redirect_hosts,
+            )
             .await?;
         if resp.body.len() > max_bytes
             || resp.headers.len() > 100
-            || resp
-                .headers
-                .iter()
-                .any(|(k, v)| k.len() + v.len() > 16384)
+            || resp.headers.iter().any(|(k, v)| k.len() + v.len() > 16384)
         {
             return Err(IntegrationError::new(
                 "Prowlarr returned an invalid response.",
@@ -701,7 +698,11 @@ impl ProwlarrClient {
         Ok(resp)
     }
 
-    async fn get_json(&self, path: &str, params: &[(String, String)]) -> Result<Value, IntegrationError> {
+    async fn get_json(
+        &self,
+        path: &str,
+        params: &[(String, String)],
+    ) -> Result<Value, IntegrationError> {
         let mut url = format!("{}{path}", self.url);
         if !params.is_empty() {
             let query = {
@@ -755,14 +756,12 @@ impl ProwlarrClient {
         for row in health_arr.iter().take(1000) {
             if let Some(obj) = row.as_object() {
                 if let Some(id) = obj.get("indexerId").and_then(Value::as_i64) {
-                    let has_disabled = obj
-                        .get("disabledTill")
-                        .is_some_and(|v| match v {
-                            Value::Null => false,
-                            Value::String(s) => !s.is_empty(),
-                            Value::Bool(b) => *b,
-                            _ => true,
-                        });
+                    let has_disabled = obj.get("disabledTill").is_some_and(|v| match v {
+                        Value::Null => false,
+                        Value::String(s) => !s.is_empty(),
+                        Value::Bool(b) => *b,
+                        _ => true,
+                    });
                     if has_disabled {
                         disabled_ids.insert(id);
                     }
@@ -806,8 +805,9 @@ impl ProwlarrClient {
             warnings.push("One or more indexers may be temporarily unavailable.".to_string());
         }
         if indexers.is_empty() {
-            warnings
-                .push("No enabled torrent indexers are available for interactive search.".to_string());
+            warnings.push(
+                "No enabled torrent indexers are available for interactive search.".to_string(),
+            );
         }
 
         let version = status_obj
@@ -885,7 +885,11 @@ impl ProwlarrClient {
         let guard_key = key.clone();
         let guard = crate::ScopeGuard::new(move || {
             let mut cache = conn_cache().lock();
-            if cache.inflight.get(&guard_key).is_some_and(|(id, _)| *id == token) {
+            if cache
+                .inflight
+                .get(&guard_key)
+                .is_some_and(|(id, _)| *id == token)
+            {
                 cache.inflight.remove(&guard_key);
             }
         });
@@ -1146,14 +1150,8 @@ impl ProwlarrClient {
                     (Some(s), Some(l)) => Some(s.saturating_add(l)),
                     _ => None,
                 };
-                let size_bytes = obj
-                    .get("size")
-                    .and_then(Value::as_u64)
-                    .filter(|&v| v > 0);
-                let files = obj
-                    .get("files")
-                    .and_then(Value::as_u64)
-                    .filter(|&v| v > 0);
+                let size_bytes = obj.get("size").and_then(Value::as_u64).filter(|&v| v > 0);
+                let files = obj.get("files").and_then(Value::as_u64).filter(|&v| v > 0);
                 let indexer_flags = obj
                     .get("indexerFlags")
                     .and_then(Value::as_array)
@@ -1222,7 +1220,10 @@ impl ProwlarrClient {
         })
     }
 
-    pub async fn resolve(&self, release: &InternalRelease) -> Result<ResolvedTorrentSource, IntegrationError> {
+    pub async fn resolve(
+        &self,
+        release: &InternalRelease,
+    ) -> Result<ResolvedTorrentSource, IntegrationError> {
         if !self.proxy_valid(&release.source_url, release.indexer_id) {
             return Err(IntegrationError::new(
                 "Invalid release selection.",

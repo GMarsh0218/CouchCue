@@ -73,10 +73,7 @@ pub fn load_env(path: &Path) -> Result<(), String> {
     }
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(".env");
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or(".env");
     let entries = parse_env_str(name, &text)?;
     for (key, value) in entries {
         if std::env::var_os(&key).is_none() {

@@ -198,7 +198,11 @@ impl TMDBClient {
         }
     }
 
-    async fn get(&self, path: &str, params: Vec<(String, String)>) -> Result<Value, IntegrationError> {
+    async fn get(
+        &self,
+        path: &str,
+        params: Vec<(String, String)>,
+    ) -> Result<Value, IntegrationError> {
         if self.token.is_empty() {
             return Err(IntegrationError::new(
                 "Set up TMDB on the computer to browse movies.",
@@ -212,7 +216,10 @@ impl TMDBClient {
         if api_key_re().is_match(&self.token) {
             all_params.push(("api_key".to_string(), self.token.clone()));
         } else {
-            headers.insert("Authorization".to_string(), format!("Bearer {}", self.token));
+            headers.insert(
+                "Authorization".to_string(),
+                format!("Bearer {}", self.token),
+            );
         }
         all_params.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let query = {
@@ -271,7 +278,11 @@ impl TMDBClient {
         let guard_key = key.clone();
         let guard = crate::ScopeGuard::new(move || {
             let mut cache = tmdb_cache().lock();
-            if cache.inflight.get(&guard_key).is_some_and(|(id, _)| *id == token) {
+            if cache
+                .inflight
+                .get(&guard_key)
+                .is_some_and(|(id, _)| *id == token)
+            {
                 cache.inflight.remove(&guard_key);
             }
         });
@@ -322,7 +333,9 @@ impl TMDBClient {
                     }
                 }
                 cache.order.push(key.clone());
-                cache.entries.insert(key, (Instant::now() + ttl, data.clone()));
+                cache
+                    .entries
+                    .insert(key, (Instant::now() + ttl, data.clone()));
             }
         }
         guard.disarm();
@@ -333,7 +346,10 @@ impl TMDBClient {
     async fn artwork(&self) -> Result<(String, String, String, String), IntegrationError> {
         let invalid = || IntegrationError::upstream("TMDB returned an invalid response.");
         let cfg = self.get("/configuration", Vec::new()).await?;
-        let images = cfg.get("images").and_then(Value::as_object).ok_or_else(invalid)?;
+        let images = cfg
+            .get("images")
+            .and_then(Value::as_object)
+            .ok_or_else(invalid)?;
         let base = images
             .get("secure_base_url")
             .and_then(Value::as_str)
@@ -375,7 +391,12 @@ impl TMDBClient {
         let poster = pick_size("poster_sizes", "w500")?;
         let backdrop = pick_size("backdrop_sizes", "w500")?;
         let thumb = pick_size("poster_sizes", "w342")?;
-        Ok((base.trim_end_matches('/').to_string(), poster, backdrop, thumb))
+        Ok((
+            base.trim_end_matches('/').to_string(),
+            poster,
+            backdrop,
+            thumb,
+        ))
     }
 
     async fn genres(&self) -> Result<HashMap<i64, String>, IntegrationError> {
@@ -422,27 +443,29 @@ impl TMDBClient {
         let (base, poster_size, backdrop_size, thumb_size) = artwork;
         let build_image = |val: Option<&Value>, size: &str| -> Value {
             match val.and_then(Value::as_str) {
-                Some(p) if image_path_re().is_match(p) => Value::String(format!("{base}/{size}{p}")),
+                Some(p) if image_path_re().is_match(p) => {
+                    Value::String(format!("{base}/{size}{p}"))
+                }
                 _ => Value::Null,
             }
         };
 
-        let names: Vec<String> = if let Some(genres_arr) = obj.get("genres").and_then(Value::as_array)
-        {
-            genres_arr
-                .iter()
-                .filter_map(|g| g.get("name").and_then(Value::as_str).map(str::to_string))
-                .collect()
-        } else {
-            match obj.get("genre_ids") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(ids)) => ids
+        let names: Vec<String> =
+            if let Some(genres_arr) = obj.get("genres").and_then(Value::as_array) {
+                genres_arr
                     .iter()
-                    .filter_map(|v| v.as_i64().and_then(|id| genre_map.get(&id)).cloned())
-                    .collect(),
-                _ => return Err(invalid()),
-            }
-        };
+                    .filter_map(|g| g.get("name").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            } else {
+                match obj.get("genre_ids") {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(ids)) => ids
+                        .iter()
+                        .filter_map(|v| v.as_i64().and_then(|id| genre_map.get(&id)).cloned())
+                        .collect(),
+                    _ => return Err(invalid()),
+                }
+            };
 
         let rating = match obj.get("vote_average") {
             None | Some(Value::Null) => Value::Null,
@@ -535,7 +558,10 @@ impl TMDBClient {
                     params.push(("with_genres".to_string(), gid.to_string()));
                 }
                 if let Some(yf) = f.year_from {
-                    params.push(("primary_release_date.gte".to_string(), format!("{yf}-01-01")));
+                    params.push((
+                        "primary_release_date.gte".to_string(),
+                        format!("{yf}-01-01"),
+                    ));
                 }
                 if let Some(yt) = f.year_to {
                     let upper = format!("{yt}-12-31");

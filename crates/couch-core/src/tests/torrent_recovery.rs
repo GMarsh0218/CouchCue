@@ -100,7 +100,10 @@ async fn restart_uses_verified_pieces_but_recovery_and_readd_recheck() {
     assert!(initialized(&recovered).await);
     let dest = root.join("moved");
     fs::create_dir(&dest).unwrap();
-    recovered.relocate(&id, dest.to_str().unwrap()).await.unwrap();
+    recovered
+        .relocate(&id, dest.to_str().unwrap())
+        .await
+        .unwrap();
     let dest = resolve_clean_path(&dest).unwrap();
     timeout(Duration::from_secs(5), async {
         loop {
@@ -180,7 +183,10 @@ async fn changed_folder_and_malformed_snapshot_fall_back_to_disk() {
     .unwrap();
     let restarted = isolated(root, "unlimited").await;
     assert!(initialized(&restarted).await);
-    assert_eq!(restarted.list_torrents(1, 0).unwrap().items[0].torrent_id, id);
+    assert_eq!(
+        restarted.list_torrents(1, 0).unwrap().items[0].torrent_id,
+        id
+    );
     restarted.close().await;
 }
 

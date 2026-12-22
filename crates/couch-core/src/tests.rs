@@ -69,8 +69,14 @@ async fn integration_settings_auto_provider_and_probe_caching() {
     settings.clear_probe_cache();
     reachable.store(true, Ordering::SeqCst);
     let before = probe_calls.load(Ordering::SeqCst);
-    assert_eq!(settings.config().await.effective_release_provider, "prowlarr");
-    assert_eq!(settings.config().await.effective_release_provider, "prowlarr");
+    assert_eq!(
+        settings.config().await.effective_release_provider,
+        "prowlarr"
+    );
+    assert_eq!(
+        settings.config().await.effective_release_provider,
+        "prowlarr"
+    );
     assert_eq!(probe_calls.load(Ordering::SeqCst), before + 1);
 }
 
@@ -97,7 +103,10 @@ async fn integration_settings_credentials_redaction_and_env_precedence() {
     .unwrap();
     let local = settings.save(&payload).await.unwrap();
     let remote = settings.snapshot(false).await;
-    assert_eq!(local.prowlarr_url.as_deref(), Some("http://localhost:9696/prefix"));
+    assert_eq!(
+        local.prowlarr_url.as_deref(),
+        Some("http://localhost:9696/prefix")
+    );
     assert_eq!(local.prowlarr_indexer_ids.as_deref(), Some(&[2, 3][..]));
     assert!(remote.prowlarr_url.is_none());
     let serialized = format!(
@@ -129,10 +138,17 @@ async fn integration_settings_credentials_redaction_and_env_precedence() {
     );
     assert_eq!(settings.config().await.prowlarr_api_key, "env-secret");
     let snap = settings.snapshot(true).await;
-    assert!(snap.environment_controlled.contains(&"prowlarrApiKey".to_string()));
+    assert!(
+        snap.environment_controlled
+            .contains(&"prowlarrApiKey".to_string())
+    );
     // Invalid env URL must never echo embedded credentials.
     assert_eq!(snap.prowlarr_url.as_deref(), Some(""));
-    assert!(!serde_json::to_string(&snap).unwrap().contains("sentinel-secret"));
+    assert!(
+        !serde_json::to_string(&snap)
+            .unwrap()
+            .contains("sentinel-secret")
+    );
 
     let edit_env: serde_json::Map<String, Value> =
         serde_json::from_value(json!({"prowlarrApiKey": {"action": "clear"}})).unwrap();
@@ -166,9 +182,7 @@ impl ProwlarrTransport for FakeProwlarrTransport {
         external: bool,
         _allowed_hosts: &'a HashSet<String>,
     ) -> TransportFuture<'a> {
-        self.calls
-            .lock()
-            .push((url.to_string(), headers, external));
+        self.calls.lock().push((url.to_string(), headers, external));
         let next = self
             .responses
             .lock()
@@ -295,9 +309,15 @@ async fn prowlarr_search_fallback_and_redirect_security() {
     )
     .unwrap();
     let resolved = client2.resolve(&out.items[0]).await.unwrap();
-    assert_eq!(resolved.torrent_bytes.as_deref(), Some(b"d4:infodee".as_slice()));
+    assert_eq!(
+        resolved.torrent_bytes.as_deref(),
+        Some(b"d4:infodee".as_slice())
+    );
     let calls = resolve_transport.calls.lock();
-    assert_eq!(calls[0].1.get("X-Api-Key").map(String::as_str), Some("topsecret"));
+    assert_eq!(
+        calls[0].1.get("X-Api-Key").map(String::as_str),
+        Some("topsecret")
+    );
     assert!(calls[1].1.is_empty());
     assert!(calls[1].2);
 
@@ -334,7 +354,8 @@ async fn prowlarr_search_fallback_and_redirect_security() {
 // =========================================================================
 
 struct FakeJsonTransport {
-    handler: Box<dyn Fn(&str, &HashMap<String, String>) -> Result<Value, JsonHttpError> + Send + Sync>,
+    handler:
+        Box<dyn Fn(&str, &HashMap<String, String>) -> Result<Value, JsonHttpError> + Send + Sync>,
 }
 
 impl JsonTransport for FakeJsonTransport {
@@ -390,13 +411,22 @@ async fn tmdb_artwork_validation_and_movies() {
     assert_eq!(items[0]["title"], "Test Film");
     assert_eq!(items[0]["year"], "2024");
     assert_eq!(items[0]["genres"], json!(["Drama"]));
-    assert_eq!(items[0]["poster"], "https://image.tmdb.org/t/p/w500/poster.jpg");
-    assert_eq!(items[0]["posterThumb"], "https://image.tmdb.org/t/p/w342/poster.jpg");
+    assert_eq!(
+        items[0]["poster"],
+        "https://image.tmdb.org/t/p/w500/poster.jpg"
+    );
+    assert_eq!(
+        items[0]["posterThumb"],
+        "https://image.tmdb.org/t/p/w342/poster.jpg"
+    );
 }
 
 #[tokio::test]
 async fn yts_catalog_and_releases() {
-    assert_eq!(plain_html("<p>Tom &amp; Jerry&#39;s <b>Show</b></p>"), "Tom & Jerry's Show");
+    assert_eq!(
+        plain_html("<p>Tom &amp; Jerry&#39;s <b>Show</b></p>"),
+        "Tom & Jerry's Show"
+    );
     let h = "a".repeat(40);
     let h_c = h.clone();
     let transport = Arc::new(FakeJsonTransport {
@@ -491,16 +521,33 @@ async fn release_broker_expires_on_settings_change_and_checks_binding() {
         Arc::new(|_, rel| Box::pin(async move { YTSClient::resolve(&rel) })),
     );
 
-    let binding = ("yts".into(), "movie".into(), "1".into(), String::new(), String::new());
+    let binding = (
+        "yts".into(),
+        "movie".into(),
+        "1".into(),
+        String::new(),
+        String::new(),
+    );
     let found = broker
-        .search(json!({"id": "1", "title": "Movie"}), None, binding.clone(), false)
+        .search(
+            json!({"id": "1", "title": "Movie"}),
+            None,
+            binding.clone(),
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(found.items.len(), 1);
     let rid = found.items[0].release_id.clone();
 
     // Wrong binding must be rejected with 409.
-    let wrong_binding = ("yts".into(), "movie".into(), "2".into(), String::new(), String::new());
+    let wrong_binding = (
+        "yts".into(),
+        "movie".into(),
+        "2".into(),
+        String::new(),
+        String::new(),
+    );
     let wrong_res = broker
         .submit(&rid, wrong_binding, |_| async {
             Ok(AddTorrentAck {
@@ -511,7 +558,10 @@ async fn release_broker_expires_on_settings_change_and_checks_binding() {
         .await;
     assert!(matches!(
         wrong_res,
-        Err(ApiFailure::Integration(IntegrationError { status: 409, .. }))
+        Err(ApiFailure::Integration(IntegrationError {
+            status: 409,
+            ..
+        }))
     ));
 
     // Changing settings invalidates generation.
@@ -528,7 +578,10 @@ async fn release_broker_expires_on_settings_change_and_checks_binding() {
         .await;
     assert!(matches!(
         stale_res,
-        Err(ApiFailure::Integration(IntegrationError { status: 409, .. }))
+        Err(ApiFailure::Integration(IntegrationError {
+            status: 409,
+            ..
+        }))
     ));
 }
 
@@ -543,9 +596,18 @@ fn catalog_filters_validate_and_match() {
 
     let item = json!({"genres": ["Science Fiction"], "year": "2020", "rating": 7.0});
     assert!(matches_filters(&item, &filters));
-    assert!(!matches_filters(&json!({"genres": [], "year": "2020", "rating": 8.0}), &filters));
-    assert!(!matches_filters(&json!({"genres": ["Science Fiction"], "year": "2019", "rating": 8.0}), &filters));
-    assert!(!matches_filters(&json!({"genres": ["Science Fiction"], "year": "2020", "rating": 6.9}), &filters));
+    assert!(!matches_filters(
+        &json!({"genres": [], "year": "2020", "rating": 8.0}),
+        &filters
+    ));
+    assert!(!matches_filters(
+        &json!({"genres": ["Science Fiction"], "year": "2019", "rating": 8.0}),
+        &filters
+    ));
+    assert!(!matches_filters(
+        &json!({"genres": ["Science Fiction"], "year": "2020", "rating": 6.9}),
+        &filters
+    ));
 
     let mut bad = HashMap::new();
     bad.insert("yearFrom".into(), vec!["2024".into()]);
@@ -591,11 +653,8 @@ fn discovers_jellyfin_and_plex_libraries_read_only() {
              CREATE TABLE section_locations (id INTEGER PRIMARY KEY, library_section_id INTEGER, root_path TEXT);",
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO library_sections VALUES (1, 'Shows', 2)",
-            [],
-        )
-        .unwrap();
+        conn.execute("INSERT INTO library_sections VALUES (1, 'Shows', 2)", [])
+            .unwrap();
         conn.execute(
             "INSERT INTO section_locations VALUES (1, 1, ?1)",
             [tv_dir.to_string_lossy().as_ref()],
@@ -607,8 +666,18 @@ fn discovers_jellyfin_and_plex_libraries_read_only() {
     assert!(found.servers.contains(&"Jellyfin".to_string()));
     assert!(found.servers.contains(&"Plex".to_string()));
     assert_eq!(found.items.len(), 2);
-    assert!(found.items.iter().any(|i| i.source == "Jellyfin" && i.kind == "moviesFolder"));
-    assert!(found.items.iter().any(|i| i.source == "Plex" && i.kind == "tvFolder"));
+    assert!(
+        found
+            .items
+            .iter()
+            .any(|i| i.source == "Jellyfin" && i.kind == "moviesFolder")
+    );
+    assert!(
+        found
+            .items
+            .iter()
+            .any(|i| i.source == "Plex" && i.kind == "tvFolder")
+    );
 }
 
 // =========================================================================
@@ -624,9 +693,15 @@ fn pairing_validation_and_loopback_peer_checks() {
     }
     assert!(is_loopback_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     assert!(is_loopback_peer(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-    assert!(is_loopback_peer(IpAddr::V6("::ffff:127.0.0.1".parse().unwrap())));
-    assert!(!is_loopback_peer(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
-    assert!(!is_loopback_peer(IpAddr::V6("::ffff:192.168.1.10".parse().unwrap())));
+    assert!(is_loopback_peer(IpAddr::V6(
+        "::ffff:127.0.0.1".parse().unwrap()
+    )));
+    assert!(!is_loopback_peer(IpAddr::V4(Ipv4Addr::new(
+        192, 168, 1, 10
+    ))));
+    assert!(!is_loopback_peer(IpAddr::V6(
+        "::ffff:192.168.1.10".parse().unwrap()
+    )));
 }
 
 #[tokio::test]
@@ -656,7 +731,13 @@ fn runtime_paths_prefer_cli_then_environment_and_deduplicate_env_files() {
     assert_eq!(paths.dist_dir, Some(root.join("web")));
     assert_eq!(paths.env_files, [root.join("custom.env")]);
 
-    let cli = resolve_paths(None, tmp.path(), get, Some(root.clone()), Some(root.join("ui")));
+    let cli = resolve_paths(
+        None,
+        tmp.path(),
+        get,
+        Some(root.clone()),
+        Some(root.join("ui")),
+    );
     assert_eq!(cli.data_dir, root);
     assert_eq!(cli.dist_dir, Some(root.join("ui")));
 
@@ -688,7 +769,10 @@ fn runtime_paths_preserve_legacy_data_and_prefer_executable_repo() {
     #[cfg(not(any(windows, target_os = "macos")))]
     let expected = tmp.path().join("user/couch-cue");
     assert_eq!(standalone.data_dir, expected);
-    assert_eq!(standalone.env_files, [expected.join(".env"), cwd.join(".env")]);
+    assert_eq!(
+        standalone.env_files,
+        [expected.join(".env"), cwd.join(".env")]
+    );
     assert_eq!(standalone.dist_dir, None);
 
     std::fs::create_dir_all(cwd.join("data")).unwrap();
@@ -722,7 +806,12 @@ async fn embedded_static_cache_gzip_spa_traversal_and_disk_overrides() {
     opts.start_torrent_engine = false;
     let state = AppBackend::initialize(&opts).await.unwrap();
     let get = |path| serve_static(&state, path, &HeaderMap::new(), false);
-    for path in ["/../secret", "/assets/../index.html", "/..\\secret", "/%2e%2e/secret"] {
+    for path in [
+        "/../secret",
+        "/assets/../index.html",
+        "/..\\secret",
+        "/%2e%2e/secret",
+    ] {
         assert_eq!(get(path).status(), 403);
     }
     let page = get("/assets/missing.js");
@@ -742,7 +831,10 @@ async fn embedded_static_cache_gzip_spa_traversal_and_disk_overrides() {
         let response = serve_static(&state, &path, &HeaderMap::new(), true);
         let headers = response.headers();
         assert_eq!(headers["content-encoding"], "gzip");
-        assert_eq!(headers["cache-control"], "public, max-age=31536000, immutable");
+        assert_eq!(
+            headers["cache-control"],
+            "public, max-age=31536000, immutable"
+        );
         assert_eq!(headers["vary"], "Accept-Encoding");
         assert_eq!(headers["x-content-type-options"], "nosniff");
         assert_eq!(headers["referrer-policy"], "no-referrer");
@@ -753,7 +845,9 @@ async fn embedded_static_cache_gzip_spa_traversal_and_disk_overrides() {
         assert_eq!(cached.headers()["etag"], headers["etag"]);
         let gz = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let mut decoded = Vec::new();
-        flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut decoded).unwrap();
+        flate2::read::GzDecoder::new(&gz[..])
+            .read_to_end(&mut decoded)
+            .unwrap();
         assert_eq!(decoded, raw);
     }
 
@@ -776,7 +870,10 @@ async fn server_auth_rate_limit_origin_static_and_options_api() {
     let dist = tmp.path().join("dist");
     let assets = dist.join("assets");
     std::fs::create_dir_all(&assets).unwrap();
-    let index_html = format!("<!doctype html><html><body>{}</body></html>", "hello ".repeat(150));
+    let index_html = format!(
+        "<!doctype html><html><body>{}</body></html>",
+        "hello ".repeat(150)
+    );
     std::fs::write(dist.join("index.html"), &index_html).unwrap();
     std::fs::write(assets.join("app.js"), "console.log('ok');").unwrap();
 
@@ -820,7 +917,13 @@ async fn server_auth_rate_limit_origin_static_and_options_api() {
     // Static asset serves ETag and honors If-None-Match -> 304.
     let page = client.get(format!("{base}/")).send().await.unwrap();
     assert_eq!(page.status().as_u16(), 200);
-    let etag = page.headers().get("etag").unwrap().to_str().unwrap().to_string();
+    let etag = page
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
     assert_eq!(page.text().await.unwrap(), index_html);
     let not_mod = client
         .get(format!("{base}/"))
@@ -1107,7 +1210,10 @@ async fn torrent_engine_local_transfer_move_pause_restart_keep_and_delete() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    assert_eq!(std::fs::read(movies_dir.join("fixture.bin")).unwrap(), payload);
+    assert_eq!(
+        std::fs::read(movies_dir.join("fixture.bin")).unwrap(),
+        payload
+    );
 
     // Conflicting move must fail without overwriting an existing file.
     let conflict_dir = tmp.path().join("conflict");
@@ -1140,7 +1246,10 @@ async fn torrent_engine_local_transfer_move_pause_restart_keep_and_delete() {
     // Remove keeping files -> file stays on disk and kept_torrent_paths remembers location.
     restarted.remove(&expected_v1, false).await.unwrap();
     assert_eq!(restarted.list_torrents(100, 0).unwrap().total, 0);
-    assert_eq!(std::fs::read(movies_dir.join("fixture.bin")).unwrap(), payload);
+    assert_eq!(
+        std::fs::read(movies_dir.join("fixture.bin")).unwrap(),
+        payload
+    );
 
     // Re-add verifies kept files at `movies_dir` without re-downloading.
     let readded = restarted
@@ -1168,7 +1277,10 @@ async fn torrent_engine_local_transfer_move_pause_restart_keep_and_delete() {
             assert_eq!(row.total_payload_download, 0);
             break;
         }
-        assert!(Instant::now() < deadline, "readded torrent did not verify kept files");
+        assert!(
+            Instant::now() < deadline,
+            "readded torrent did not verify kept files"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -1279,7 +1391,9 @@ async fn torrent_engine_interrupted_move_recovery_and_max_downloads_queue() {
     {
         let conn = Connection::open(data_dir.join("torrents.sqlite3")).unwrap();
         let rec: String = conn
-            .query_row("SELECT record FROM torrents WHERE id = ?1", [&t1_id], |r| r.get(0))
+            .query_row("SELECT record FROM torrents WHERE id = ?1", [&t1_id], |r| {
+                r.get(0)
+            })
             .unwrap();
         let mut val: Value = serde_json::from_str(&rec).unwrap();
         val["moving_to"] = Value::String(recovered_dir.to_string_lossy().into_owned());
@@ -1307,7 +1421,10 @@ async fn torrent_engine_interrupted_move_recovery_and_max_downloads_queue() {
     assert!(recovered.resume(&t1_id).await.is_err());
 
     // Choose "destination" -> rechecks and leaves paused (manual), then resume verifies complete!
-    recovered.recover_storage(&t1_id, "destination").await.unwrap();
+    recovered
+        .recover_storage(&t1_id, "destination")
+        .await
+        .unwrap();
     recovered.resume(&t1_id).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1422,12 +1539,8 @@ async fn cancelled_inflight_requests_do_not_block_retries_or_waiters() {
     // 3. Canceled ReleaseBroker::search does not poison pending_searches.
     let tmp = TempDir::new().unwrap();
     let settings = Arc::new(
-        IntegrationSettings::with_hooks(
-            tmp.path(),
-            Arc::new(|_, _| false),
-            Arc::new(|_| None),
-        )
-        .unwrap(),
+        IntegrationSettings::with_hooks(tmp.path(), Arc::new(|_, _| false), Arc::new(|_| None))
+            .unwrap(),
     );
     let search_calls = Arc::new(AtomicUsize::new(0));
     let calls_c = Arc::clone(&search_calls);
@@ -1445,9 +1558,7 @@ async fn cancelled_inflight_requests_do_not_block_retries_or_waiters() {
                 })
             })
         }),
-        Arc::new(|_, _| {
-            Box::pin(async { Err(IntegrationError::upstream("unused")) })
-        }),
+        Arc::new(|_, _| Box::pin(async { Err(IntegrationError::upstream("unused")) })),
     );
 
     let binding = (
@@ -1593,7 +1704,9 @@ async fn torrent_parser_and_delete_align_with_librqbit_name_and_path_fields() {
         .await
         .unwrap();
 
-    let staging_dir = downloads_dir.join(".couchcue-staging").join(&ack.torrent_id);
+    let staging_dir = downloads_dir
+        .join(".couchcue-staging")
+        .join(&ack.torrent_id);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !staging_dir.join("raw.bin").exists() {
         assert!(Instant::now() < deadline, "librqbit did not create raw.bin");
@@ -1998,7 +2111,10 @@ async fn download_poster_endpoint_proxies_stored_poster_and_validates_id() {
     let client = reqwest::Client::new();
     // Invalid torrentId -> 400.
     let bad = client
-        .get(format!("{}/api/downloads/poster?torrentId=not-hex", server.desktop_origin))
+        .get(format!(
+            "{}/api/downloads/poster?torrentId=not-hex",
+            server.desktop_origin
+        ))
         .header("X-Pairing-Code", "Poster123")
         .send()
         .await
@@ -2030,11 +2146,15 @@ async fn download_poster_endpoint_proxies_stored_poster_and_validates_id() {
         .unwrap();
     assert_eq!(ok.status(), 200);
     assert_eq!(
-        ok.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        ok.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
         Some("image/png")
     );
     assert_eq!(
-        ok.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        ok.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
     assert_eq!(ok.bytes().await.unwrap().as_ref(), TINY_PNG);

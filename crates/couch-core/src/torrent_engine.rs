@@ -116,7 +116,11 @@ fn payload_stamp(path: &str, meta: &ParsedTorrentMeta) -> Option<Vec<(u64, Durat
         .iter()
         .map(|rel| {
             let file = std::fs::metadata(Path::new(path).join(rel)).ok()?;
-            let modified = file.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            let modified = file
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?;
             file.is_file().then_some((file.len(), modified))
         })
         .collect()
@@ -447,9 +451,8 @@ impl TorrentEngine {
         settings: DownloadOptions,
         config: EngineConfig,
     ) -> Result<Arc<Self>, TorrentError> {
-        std::fs::create_dir_all(data_dir).map_err(|_| {
-            TorrentError::new("Could not create Couch Cue torrent data directory.")
-        })?;
+        std::fs::create_dir_all(data_dir)
+            .map_err(|_| TorrentError::new("Could not create Couch Cue torrent data directory."))?;
         let data_dir = resolve_clean_path(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
 
         // Acquire exclusive advisory lock on `torrents.lock` (matching torrent_engine.py).
@@ -581,8 +584,9 @@ impl TorrentEngine {
                 row.deletion_pending = false;
                 row.deletion_failed = true;
                 row.pause_reason = "manual".to_string();
-                row.error = "Deletion was interrupted. Files may remain; review them and retry removal."
-                    .to_string();
+                row.error =
+                    "Deletion was interrupted. Files may remain; review them and retry removal."
+                        .to_string();
             }
             let needs_migration = source_opt.is_none();
             let effective_source = source_opt.or_else(|| {
@@ -1176,9 +1180,7 @@ impl TorrentEngine {
             (meta.hashes.clone(), Some(meta), None, Some(bytes))
         } else {
             let magnet = torrent.magnet_uri.unwrap();
-            if magnet.is_empty()
-                || magnet.len() > 16384
-                || magnet.chars().any(|c| (c as u32) < 32)
+            if magnet.is_empty() || magnet.len() > 16384 || magnet.chars().any(|c| (c as u32) < 32)
             {
                 return Err(TorrentError::new("Invalid magnet link."));
             }
@@ -1331,8 +1333,7 @@ impl TorrentEngine {
         };
         let root = resolve_clean_path(&root_raw).unwrap_or(root_raw);
         let staging = root.join(".couchcue-staging").join(&tid);
-        std::fs::create_dir_all(&staging)
-            .map_err(|_| TorrentError::new(generic_engine_error()))?;
+        std::fs::create_dir_all(&staging).map_err(|_| TorrentError::new(generic_engine_error()))?;
         let staging_str = resolve_clean_path(&staging)
             .unwrap_or(staging)
             .to_string_lossy()
@@ -1356,7 +1357,12 @@ impl TorrentEngine {
         let name = torrent
             .title
             .filter(|t| !t.is_empty())
-            .or_else(|| parsed_meta.as_ref().map(|m| m.name.clone()).filter(|n| !n.is_empty()))
+            .or_else(|| {
+                parsed_meta
+                    .as_ref()
+                    .map(|m| m.name.clone())
+                    .filter(|n| !n.is_empty())
+            })
             .unwrap_or_else(|| tid.clone());
         let total_wanted = parsed_meta.as_ref().map(|m| m.total_size).unwrap_or(0);
 
@@ -1972,7 +1978,11 @@ impl TorrentEngine {
         })
     }
 
-    async fn start_move(self: &Arc<Self>, tid: &str, destination: &str) -> Result<(), TorrentError> {
+    async fn start_move(
+        self: &Arc<Self>,
+        tid: &str,
+        destination: &str,
+    ) -> Result<(), TorrentError> {
         let same_path = {
             let mut st = self.state.lock();
             if st.moving_tasks.contains(tid) {
@@ -2064,9 +2074,10 @@ impl TorrentEngine {
             let src_dir = PathBuf::from(&old_path);
             let dst_dir = PathBuf::from(&dest_owned);
             let files = meta.relative_files.clone();
-            let move_res = tokio::task::spawn_blocking(move || move_files_safely(&src_dir, &dst_dir, &files))
-                .await
-                .unwrap_or_else(|_| Err("Move worker panicked".to_string()));
+            let move_res =
+                tokio::task::spawn_blocking(move || move_files_safely(&src_dir, &dst_dir, &files))
+                    .await
+                    .unwrap_or_else(|_| Err("Move worker panicked".to_string()));
 
             // Don't let removal race the gap between clearing moving_to and
             // attaching the handle at its new location.
@@ -2476,7 +2487,11 @@ impl TorrentEngine {
         active
     }
 
-    pub fn list_torrents(&self, limit: usize, offset: usize) -> Result<TorrentListResponse, TorrentError> {
+    pub fn list_torrents(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<TorrentListResponse, TorrentError> {
         self.ensure_running()?;
         let limit = limit.clamp(1, 500);
         let mut st = self.state.lock();
@@ -2560,7 +2575,12 @@ impl TorrentEngine {
             let (num_peers, num_seeds) = stats
                 .as_ref()
                 .and_then(|s| s.live.as_ref())
-                .map(|l| (l.snapshot.peer_stats.live, l.snapshot.peer_stats.live_seeders))
+                .map(|l| {
+                    (
+                        l.snapshot.peer_stats.live,
+                        l.snapshot.peer_stats.live_seeders,
+                    )
+                })
                 .unwrap_or((0, 0));
 
             let progress = if wanted > 0 {
@@ -2659,7 +2679,10 @@ impl TorrentEngine {
             let mut st = self.state.lock();
             Self::sync_counters_locked(&mut st);
             let EngineState {
-                handles, parsed_meta, rows, ..
+                handles,
+                parsed_meta,
+                rows,
+                ..
             } = &mut *st;
             for (tid, entry) in handles {
                 if let (Some(row), Some(meta)) = (rows.get_mut(tid), parsed_meta.get(tid))
@@ -2823,9 +2846,7 @@ fn move_files_safely(
             renamed_all = false;
             let tmp_name = format!(
                 ".{}.couchcue-moving",
-                dst.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("part")
+                dst.file_name().and_then(|n| n.to_str()).unwrap_or("part")
             );
             let tmp = dst.with_file_name(tmp_name);
             std::fs::copy(&src, &tmp).map_err(|e| e.to_string())?;
